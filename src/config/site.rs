@@ -1,12 +1,18 @@
-use serde::{Deserialize, Serialize};
-use sqlite::Connection;
-use uuid::Uuid;
-use crate::config::request_handler::RequestHandler;
-
+use crate::config::binding::{DEFAULT_BINDING_ID, DEFAULT_TLS_BINDING_ID};
+use crate::config::request_handler::{Processor, RequestHandler};
+use crate::core::database_connection::get_database_connection;
+use crate::database::data::site_db::{load_sites_from_db, save_site_to_db};
+use crate::error;
 use crate::error::{
     gruxi_error::GruxiError,
     gruxi_error_enums::{DatabaseError, GruxiErrorKind, SiteError},
 };
+use crate::file::app_paths::get_app_paths;
+use crate::http::request_handlers::processors::static_files_processor::StaticFileProcessor;
+use crate::logging::access_logging::get_access_logging;
+use serde::{Deserialize, Serialize};
+use sqlite::Connection;
+use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeaderKV {
@@ -74,6 +80,17 @@ impl Site {
             force_tls: false,
             force_tls_port: 443,
             canonical_host: String::new(),
+        }
+    }
+
+    pub fn init(&mut self) {
+        self.sanitize();
+
+        // Initialize the access logging (resolve path and notify the access log system)
+        if self.access_log_enabled && !self.access_log_file.is_empty() {
+            if let Err(err) = get_access_logging().update_site_log_path(&self.id, &self.access_log_file) {
+                error!("Failed to initialize access log for site {}: {:?}", self.id, err);
+            }
         }
     }
 
@@ -195,9 +212,12 @@ impl Site {
 
                 // Check if parent directory is valid (if the file doesn't exist yet)
                 if let Some(parent) = access_log_file.parent()
-                    && !parent.as_os_str().is_empty() && parent.exists() && !parent.is_dir() {
-                        errors.push(format!("Access log file parent path '{}' exists but is not a directory", parent.display()));
-                    }
+                    && !parent.as_os_str().is_empty()
+                    && parent.exists()
+                    && !parent.is_dir()
+                {
+                    errors.push(format!("Access log file parent path '{}' exists but is not a directory", parent.display()));
+                }
             }
         }
 
@@ -256,63 +276,46 @@ impl Site {
     }
 
     /// Check existence and write on the same connection to keep the operation atomic.
-    pub fn save(&self, connection: &Connection, create: bool) -> Result<(), GruxiError> {
-        site_transaction(connection, || {
-            let exists = Site::exists(connection, &self.id)?;
+    pub fn save(&self, create: bool) -> Result<(), GruxiError> {
+        let connection = match get_database_connection() {
+            Ok(conn) => conn,
+            Err(e) => {
+                return Err(GruxiError::new(
+                    GruxiErrorKind::Database(DatabaseError::ConnectionFailed),
+                    format!("Failed to get database connection: {}", e),
+                ));
+            }
+        };
+
+        site_transaction(&connection, || {
+            let exists = Site::exists(&connection, &self.id)?;
             if create && exists {
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Site(SiteError::Conflict)));
             }
             if !create && !exists {
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Site(SiteError::NotFound)));
             }
-            crate::config::save_configuration::delete_site_handlers(connection, &self.id)
-                .map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
-            crate::config::save_configuration::save_site_handlers(connection, self)
-                .map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
-            self.save_to_db(connection).map_err(|e| database_error("Failed to save site", e))
+            crate::config::save_configuration::delete_site_handlers(&connection, &self.id).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
+            crate::config::save_configuration::save_site_handlers(&connection, self).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
+            save_site_to_db(self, &connection).map_err(|e| database_error("Failed to save site", e))
         })
     }
 
-    fn save_to_db(&self, connection: &Connection) -> Result<(), sqlite::Error> {
-        let headers = self.extra_headers.iter().map(|header| format!("{}={}", header.key, header.value)).collect::<Vec<_>>().join(",");
-        let hostnames = self.hostnames.join(",");
-        let handlers = self.request_handlers.iter().map(|handler| handler.id.as_str()).collect::<Vec<_>>().join(",");
-        let rewrites = self.rewrite_functions.join(",");
-
-        // An update must not delete the row, since that would cascade to binding_sites.
-        let mut statement = connection.prepare(
-            "INSERT INTO sites (id, is_default, is_enabled, hostnames, tls_cert_path, tls_cert_content, \
-             tls_key_path, tls_key_content, request_handlers, rewrite_functions, access_log_enabled, \
-             access_log_file, extra_headers, tls_automatic_enabled, force_tls, force_tls_port, canonical_host) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET \
-             is_default=excluded.is_default, is_enabled=excluded.is_enabled, hostnames=excluded.hostnames, \
-             tls_cert_path=excluded.tls_cert_path, tls_cert_content=excluded.tls_cert_content, \
-             tls_key_path=excluded.tls_key_path, tls_key_content=excluded.tls_key_content, \
-             request_handlers=excluded.request_handlers, rewrite_functions=excluded.rewrite_functions, \
-             access_log_enabled=excluded.access_log_enabled, access_log_file=excluded.access_log_file, \
-             extra_headers=excluded.extra_headers, tls_automatic_enabled=excluded.tls_automatic_enabled, \
-             force_tls=excluded.force_tls, force_tls_port=excluded.force_tls_port, canonical_host=excluded.canonical_host",
-        )?;
-        statement.bind((1, self.id.as_str()))?;
-        statement.bind((2, self.is_default as i64))?;
-        statement.bind((3, self.is_enabled as i64))?;
-        statement.bind((4, hostnames.as_str()))?;
-        statement.bind((5, self.tls_cert_path.as_str()))?;
-        statement.bind((6, self.tls_cert_content.as_str()))?;
-        statement.bind((7, self.tls_key_path.as_str()))?;
-        statement.bind((8, self.tls_key_content.as_str()))?;
-        statement.bind((9, handlers.as_str()))?;
-        statement.bind((10, rewrites.as_str()))?;
-        statement.bind((11, self.access_log_enabled as i64))?;
-        statement.bind((12, self.access_log_file.as_str()))?;
-        statement.bind((13, headers.as_str()))?;
-        statement.bind((14, self.tls_automatic_enabled as i64))?;
-        statement.bind((15, self.force_tls as i64))?;
-        statement.bind((16, self.force_tls_port as i64))?;
-        statement.bind((17, self.canonical_host.as_str()))?;
-        statement.next()?;
-        Ok(())
+    pub fn load_all_sites() -> Result<Vec<Site>, GruxiError> {
+        let connection = match get_database_connection() {
+            Ok(conn) => conn,
+            Err(e) => {
+                return Err(GruxiError::new(
+                    GruxiErrorKind::Database(DatabaseError::ConnectionFailed),
+                    format!("Failed to get database connection: {}", e),
+                ));
+            }
+        };
+        let sites = match load_sites_from_db(&connection) {
+            Ok(sites) => Ok(sites),
+            Err(e) => Err(database_error("Failed to load sites", e)),
+        };
+        sites
     }
 
     pub fn delete(connection: &Connection, id: &str) -> Result<(), GruxiError> {
@@ -329,8 +332,7 @@ impl Site {
             if referenced().map_err(|e| database_error("Failed to check site relationships", e))? {
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Site(SiteError::Referenced)));
             }
-            crate::config::save_configuration::delete_site_handlers(connection, id)
-                .map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
+            crate::config::save_configuration::delete_site_handlers(connection, id).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
             let delete = || -> Result<(), sqlite::Error> {
                 let mut statement = connection.prepare("DELETE FROM sites WHERE id = ?")?;
                 statement.bind((1, id))?;
@@ -381,6 +383,49 @@ impl Site {
     }
 }
 
+pub fn save_default_site() {
+    // Static file processor for first site
+    let app_paths = get_app_paths();
+    let request1_static_processor = StaticFileProcessor::new(app_paths.default_www_dir.to_string_lossy().to_string(), vec!["index.html".to_string()]);
+
+    // Request handler for first site
+    let request_handler1 = RequestHandler {
+        id: Uuid::new_v4().to_string(),
+        is_enabled: true,
+        name: "Static File Handler".to_string(),
+        processor: Processor::Static(request1_static_processor),
+        url_match: vec!["*".to_string()],
+    };
+
+    // Site
+    let mut default_site = Site::new();
+    default_site.is_default = true;
+    default_site.request_handlers = vec![request_handler1];
+    if let Err(e) = default_site.save(true) {
+        error!("Failed to save default site to database: {:?}", e);
+        return;
+    }
+
+    // Attach the default site to the default bindings
+    let connection = match get_database_connection() {
+        Ok(connection) => connection,
+        Err(e) => {
+            error!("Failed to get database connection to save default site relationships: {}", e);
+            return;
+        }
+    };
+    for binding_id in [DEFAULT_BINDING_ID, DEFAULT_TLS_BINDING_ID] {
+        let result = connection.prepare("INSERT INTO binding_sites (binding_id, site_id) VALUES (?, ?) ON CONFLICT(binding_id, site_id) DO NOTHING").and_then(|mut statement| {
+            statement.bind((1, binding_id))?;
+            statement.bind((2, default_site.id.as_str()))?;
+            statement.next().map(|_| ())
+        });
+        if let Err(e) = result {
+            error!("Failed to save default site relationship to binding {}: {}", binding_id, e);
+        }
+    }
+}
+
 fn database_error(context: &str, error: sqlite::Error) -> GruxiError {
     GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), format!("{}: {}", context, error))
 }
@@ -390,7 +435,10 @@ fn site_transaction(connection: &Connection, operation: impl FnOnce() -> Result<
     let result = operation().and_then(|()| connection.execute("COMMIT").map_err(|e| database_error("Failed to commit site transaction", e)));
     if let Err(error) = result {
         if let Err(rollback_error) = connection.execute("ROLLBACK") {
-            return Err(database_error(&format!("Failed to roll back site transaction after {:?}: {}", error.kind, error.message), rollback_error));
+            return Err(database_error(
+                &format!("Failed to roll back site transaction after {:?}: {}", error.kind, error.message),
+                rollback_error,
+            ));
         }
         return Err(error);
     }
@@ -407,16 +455,34 @@ fn test_site_persistence_existence_and_conflicts() {
     let mut site = Site::new();
     site.id = "quoted'id".to_string();
     assert!(!Site::exists(&connection, &site.id).unwrap());
-    assert!(matches!(site.save(&connection, false), Err(GruxiError { kind: GruxiErrorKind::Site(SiteError::NotFound), .. })));
-    site.save(&connection, true).unwrap();
+    assert!(matches!(
+        site.save(false),
+        Err(GruxiError {
+            kind: GruxiErrorKind::Site(SiteError::NotFound),
+            ..
+        })
+    ));
+    site.save(true).unwrap();
     assert!(Site::exists(&connection, &site.id).unwrap());
-    assert!(matches!(site.save(&connection, true), Err(GruxiError { kind: GruxiErrorKind::Site(SiteError::Conflict), .. })));
+    assert!(matches!(
+        site.save(true),
+        Err(GruxiError {
+            kind: GruxiErrorKind::Site(SiteError::Conflict),
+            ..
+        })
+    ));
     site.hostnames = vec!["changed.example".to_string()];
-    site.save(&connection, false).unwrap();
-    assert_eq!(crate::config::load_configuration::load_sites(&connection).unwrap()[0].hostnames, site.hostnames);
+    site.save(false).unwrap();
+    assert_eq!(load_sites_from_db(&connection).unwrap()[0].hostnames, site.hostnames);
     Site::delete(&connection, &site.id).unwrap();
     assert!(!Site::exists(&connection, &site.id).unwrap());
-    assert!(matches!(Site::delete(&connection, &site.id), Err(GruxiError { kind: GruxiErrorKind::Site(SiteError::NotFound), .. })));
+    assert!(matches!(
+        Site::delete(&connection, &site.id),
+        Err(GruxiError {
+            kind: GruxiErrorKind::Site(SiteError::NotFound),
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -436,22 +502,22 @@ fn site_handlers_round_trip_and_save_atomically() {
     };
     let mut site = Site::new();
     site.request_handlers = vec![make_handler("first"), make_handler("second")];
-    site.save(&connection, true).unwrap();
-    let loaded = crate::config::load_configuration::load_sites(&connection).unwrap();
+    site.save(true).unwrap();
+    let loaded = load_sites_from_db(&connection).unwrap();
     assert_eq!(loaded[0].request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["first", "second"]);
 
     site.request_handlers.reverse();
     site.request_handlers[0].name = "changed".into();
-    site.save(&connection, false).unwrap();
-    let loaded = crate::config::load_configuration::load_sites(&connection).unwrap();
+    site.save(false).unwrap();
+    let loaded = load_sites_from_db(&connection).unwrap();
     assert_eq!(loaded[0].request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["changed", "first"]);
 
     let mut other = Site::new();
     other.request_handlers.push(make_handler("other"));
-    other.save(&connection, true).unwrap();
+    other.save(true).unwrap();
     site.request_handlers.push(other.request_handlers[0].clone());
-    assert!(site.save(&connection, false).is_err());
-    let loaded = crate::config::load_configuration::load_sites(&connection).unwrap();
+    assert!(site.save(false).is_err());
+    let loaded = load_sites_from_db(&connection).unwrap();
     let saved = loaded.iter().find(|saved| saved.id == site.id).unwrap();
     assert_eq!(saved.request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["changed", "first"]);
 
@@ -474,10 +540,7 @@ fn test_site_validation_storage_constraints() {
     }
 
     site.id = "valid-id".to_string();
-    for (hostnames, rewrites) in [
-        (vec!["one.example,two.example"], vec![]),
-        (vec!["example.com"], vec!["one,two"]),
-    ] {
+    for (hostnames, rewrites) in [(vec!["one.example,two.example"], vec![]), (vec!["example.com"], vec!["one,two"])] {
         site.hostnames = hostnames.into_iter().map(str::to_string).collect();
         site.rewrite_functions = rewrites.into_iter().map(str::to_string).collect();
         assert!(site.validate().unwrap_err().iter().any(|error| error.contains("Site lists")));
@@ -485,7 +548,10 @@ fn test_site_validation_storage_constraints() {
 
     site = Site::new();
     for (key, value) in [("Bad=Key", "value"), ("Bad,Key", "value"), ("Key", "one,two")] {
-        site.extra_headers = vec![HeaderKV { key: key.to_string(), value: value.to_string() }];
+        site.extra_headers = vec![HeaderKV {
+            key: key.to_string(),
+            value: value.to_string(),
+        }];
         assert!(site.validate().unwrap_err().iter().any(|error| error.contains("Extra header keys cannot")));
     }
 }

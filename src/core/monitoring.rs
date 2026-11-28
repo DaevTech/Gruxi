@@ -1,8 +1,11 @@
+use crate::config::core::Core;
 use crate::core::running_state_manager::get_running_state_manager;
 use crate::debug;
 use crate::file::file_reader_cache::CACHE_404_MAX_SIZE;
-use std::sync::OnceLock;
+use crate::runtime::configuration_manager::get_configuration_manager;
+use arc_swap::ArcSwap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::time::Instant;
 
 #[derive(Debug)]
@@ -13,6 +16,7 @@ pub struct MonitoringState {
     active_connections: AtomicUsize,
     server_start_time: Instant,
     file_cache: FileCacheStats,
+    core_config: Arc<ArcSwap<Core>>,
 }
 
 #[derive(Debug)]
@@ -26,8 +30,10 @@ pub struct FileCacheStats {
 
 impl MonitoringState {
     pub fn new() -> Self {
-        let cached_configuration = crate::config::cached_configuration::get_cached_configuration();
-        let configuration = cached_configuration.get_configuration();
+        let configuration_manager = get_configuration_manager();
+        let core_config_arc = configuration_manager.get_core();
+
+        let core_config = core_config_arc.load();
 
         MonitoringState {
             requests_served: AtomicUsize::new(0),         // Updated from http server
@@ -36,12 +42,13 @@ impl MonitoringState {
             active_connections: AtomicUsize::new(0),      // Updated from http server
             server_start_time: Instant::now(),            // Server start time is set when the monitoring state is initialized
             file_cache: FileCacheStats {
-                enabled: AtomicBool::new(configuration.core.file_cache.is_enabled),
+                enabled: AtomicBool::new(core_config.file_cache.is_enabled),
                 current_items: AtomicUsize::new(0),
-                max_items: AtomicUsize::new(configuration.core.file_cache.cache_item_size as usize),
+                max_items: AtomicUsize::new(core_config.file_cache.cache_item_size as usize),
                 not_found_cache_items: AtomicUsize::new(0),
                 not_found_cache_max_items: AtomicUsize::new(CACHE_404_MAX_SIZE as usize),
             },
+            core_config: core_config_arc,
         }
     }
 
@@ -61,8 +68,12 @@ impl MonitoringState {
 
         let mut last_update_instant = Instant::now();
 
+        let monitoring_state = get_monitoring_state();
+
         loop {
-            let monitoring_state = get_monitoring_state();
+            // Update state from configuration
+            let core_config = monitoring_state.core_config.load();
+
             let elapsed_secs = last_update_instant.elapsed().as_secs_f64();
             last_update_instant = Instant::now();
 
@@ -88,15 +99,8 @@ impl MonitoringState {
                     .not_found_cache_items
                     .store(file_reader_cache.get_404_cache_item_count() as usize, Ordering::Relaxed);
 
-                // Clone the configuration values we need, then drop the guard
-                let (file_cache_enabled, file_cache_max_items) = {
-                    let cached_configuration = crate::config::cached_configuration::get_cached_configuration();
-                    let configuration = cached_configuration.get_configuration();
-                    (configuration.core.file_cache.is_enabled, configuration.core.file_cache.cache_item_size as usize)
-                };
-
-                monitoring_state.file_cache.enabled.store(file_cache_enabled, Ordering::Relaxed);
-                monitoring_state.file_cache.max_items.store(file_cache_max_items, Ordering::Relaxed);
+                monitoring_state.file_cache.enabled.store(core_config.file_cache.is_enabled, Ordering::Relaxed);
+                monitoring_state.file_cache.max_items.store(core_config.file_cache.cache_item_size as usize, Ordering::Relaxed);
             }
 
             tokio::time::sleep(update_interval).await;

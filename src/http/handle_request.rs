@@ -1,6 +1,5 @@
 use crate::admin_portal::http_admin_api::*;
 use crate::compression::response_compression::maybe_compress_response;
-use crate::config::cached_configuration::get_cached_configuration;
 use crate::core::running_state_manager::get_running_state_manager;
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{AdminApiError, GruxiErrorKind, TelemetryApiError};
@@ -9,7 +8,9 @@ use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
 use crate::http::request_response::request_validation::validate_request;
 use crate::logging::access_log_entry::AccessLogEntry;
+use crate::logging::access_logging::get_access_logging;
 use crate::runtime::binding_manager::BindingRuntime;
+use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::runtime::site_manager::get_site_manager;
 use crate::telemetry::http_telemetry_api::handle_telemetry_routes;
 use crate::{debug, trace};
@@ -121,6 +122,40 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
             return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
         }
 
+        let lowercased_path = gruxi_request.get_path().to_lowercase();
+        let mut response_result = None;
+        for handler in &site.request_handlers {
+            // Check if enabled
+            if !handler.is_enabled {
+                continue;
+            }
+
+            // Check that it matches
+            if handler.matches_url(&lowercased_path) {
+                // We call the handle request. If we get an error, we continue to the next one
+                let handler_response_result = handler.handle_request(&mut gruxi_request, site, &binding_runtime).await;
+                match handler_response_result {
+                    Ok(response) => {
+                        response_result = Some(response);
+                        break;
+                    }
+                    Err(_) => {
+                        // Some of the errors are not critical, so we just log and continue
+                        continue;
+                    }
+                }
+            }
+        }
+        if response_result.is_none() {
+            trace!("No request handler matched for URL path: {}", &gruxi_request.get_path_and_query());
+            return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
+        }
+
+        let response = response_result.unwrap();
+        response
+
+        /*
+
         // Now we let the request handler manager process the request in the order defined by the site's request_handlers list.
         let processing = running_state.get_site_processing();
         let response_result = processing.request_handlers.handle_request(&mut gruxi_request, site, binding_runtime, &site_runtime.processors).await;
@@ -136,12 +171,14 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
                 return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
             }
         }
+
+         */
     };
 
     // Consider gzipping content if not already gzipped
-    let configuration = get_cached_configuration().get_configuration();
-    if configuration.core.gzip.is_enabled {
-        maybe_compress_response(&gruxi_request, &mut response, &running_state, configuration.core.caching.is_short_lived_caches_allowed).await;
+    let core_config = get_configuration_manager().get_core().load();
+    if core_config.gzip.is_enabled {
+        maybe_compress_response(&gruxi_request, &mut response, &running_state, core_config.caching.is_short_lived_caches_allowed).await;
     }
 
     // Vector for additional headers to set
@@ -175,13 +212,16 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
     // Handle access logging
     if site.access_log_enabled {
         let access_log_entry = AccessLogEntry {
-            gruxi_request,
             site_id: site.id.clone(),
             log_time: chrono::Utc::now(),
             status_code: response.get_status(),
             response_size: response.get_body_size(),
+            remote_ip: gruxi_request.get_remote_ip(),
+            http_method: gruxi_request.get_http_method().to_string(),
+            path_and_query: gruxi_request.get_path_and_query().to_string(),
+            http_version: gruxi_request.get_http_version(),
         };
-        running_state.get_access_log_buffer().add_log(access_log_entry);
+        get_access_logging().add_log(access_log_entry);
     }
 
     Ok(response)

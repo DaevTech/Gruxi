@@ -1,14 +1,14 @@
 use http::HeaderValue;
 
 use crate::{
-    config::{binding::Binding,site::Site},
-    config::cached_configuration::get_cached_configuration,
+    config::{binding::Binding, site::Site},
     debug,
     http::request_response::{gruxi_request::GruxiRequest, gruxi_response::GruxiResponse},
+    runtime::configuration_manager::get_configuration_manager,
 };
 
 pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Binding, site: &Site) -> Result<(), GruxiResponse> {
-    let configuration = get_cached_configuration().get_configuration();
+    let core_config = get_configuration_manager().get_core().load();
 
     // Validation for HTTP/1.1 only
     if gruxi_request.get_http_version() == "HTTP/1.1" {
@@ -43,16 +43,17 @@ pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Bindin
     }
 
     // Protect our server from overly large bodies
-    let max_body_size = configuration.core.server_settings.max_body_size;
+    let max_body_size = core_config.server_settings.max_body_size;
     if max_body_size > 0 && (http_method == "POST" || http_method == "PUT") {
         // Check Content-Length header if present
         if let Some(content_length_header) = gruxi_request.get_headers().get("Content-Length")
             && let Ok(content_length_str) = content_length_header.to_str()
-                && let Ok(content_length) = content_length_str.parse::<u64>()
-                    && content_length > max_body_size {
-                        debug!("Payload too large for request based on Content-Length header: {:?}", gruxi_request);
-                        return Err(GruxiResponse::new_empty_with_status(hyper::StatusCode::PAYLOAD_TOO_LARGE.as_u16()));
-                    }
+            && let Ok(content_length) = content_length_str.parse::<u64>()
+            && content_length > max_body_size
+        {
+            debug!("Payload too large for request based on Content-Length header: {:?}", gruxi_request);
+            return Err(GruxiResponse::new_empty_with_status(hyper::StatusCode::PAYLOAD_TOO_LARGE.as_u16()));
+        }
 
         // Also check the expected body size
         if gruxi_request.get_body_size() > max_body_size {

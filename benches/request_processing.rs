@@ -2,10 +2,8 @@ use std::{sync::Arc, time::Duration};
 
 use criterion::Criterion;
 use gruxi::{
-    config::cached_configuration::get_cached_configuration,
-    core::running_state_manager::get_running_state_manager,
     http::{handle_request::handle_request, request_response::gruxi_request::GruxiRequest},
-    runtime::binding_manager::{BindingRuntime, BindingRuntimeConfiguration},
+    runtime::binding_manager::{BindingRuntime, BindingRuntimeConfiguration, get_binding_manager},
 };
 use hyper::body::Bytes;
 use hyper_util::rt::TokioExecutor;
@@ -19,20 +17,16 @@ use tokio_util::sync::CancellationToken;
 pub fn request_processing_benchmark(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
 
-    let running_state_manager = rt.block_on(get_running_state_manager());
-    let _running_state = running_state_manager.get_running_state();
-
-    let cached_configuration = get_cached_configuration();
-    let config = cached_configuration.get_configuration();
-
-    let binding = config.bindings.first().cloned().unwrap();
+    let binding_manager = get_binding_manager().lock().unwrap();
+    let bindings = binding_manager.get_configuration_bindings().unwrap();
+    let first_binding = bindings.first().unwrap();
 
     let binding_runtime_configuration = BindingRuntimeConfiguration {
         hard_connection_timeout: Duration::from_secs(30),
     };
 
     let binding_runtime = BindingRuntime {
-        binding: binding,
+        binding: first_binding.clone(),
         config: binding_runtime_configuration,
         stop_binding_token: CancellationToken::new(),
         http_builder: HttpAutoBuilder::new(TokioExecutor::new()),

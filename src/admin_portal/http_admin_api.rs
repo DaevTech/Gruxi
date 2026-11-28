@@ -1,9 +1,7 @@
 use crate::admin_portal::login_rate_limiter::get_login_rate_limiter;
-use crate::config::cached_configuration::get_cached_configuration;
 use crate::config::configuration::Configuration;
-use crate::config::save_configuration::save_configuration_preserving_resources;
-use crate::config::site::Site;
 use crate::config::core::Core;
+use crate::config::site::Site;
 use crate::core::admin_user::{LoginRequest, Session, authenticate_user, change_user_password, create_session, create_unauthenticated_admin_session, invalidate_session, verify_session_token};
 use crate::core::monitoring::get_monitoring_state;
 use crate::core::operation_mode::{get_operation_mode_as_string, is_valid_operation_mode, set_new_operation_mode};
@@ -16,6 +14,7 @@ use crate::file::normalized_path::NormalizedPath;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
 use crate::runtime::binding_manager::BindingRuntime;
+use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::{debug, error, info, trace};
 use chrono::Utc;
 use http::HeaderValue;
@@ -26,6 +25,7 @@ use tokio::fs::read_to_string;
 use uuid::Uuid;
 
 use std::fs::{metadata, read_dir};
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -279,21 +279,11 @@ pub async fn admin_get_configuration_endpoint(gruxi_request: &mut GruxiRequest, 
     }
 
     // Get configuration
-    let config_result = crate::config::load_configuration::fetch_configuration_in_db();
-    let config = match config_result {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            error!("Failed to retrieve configuration from database: {}", e);
-            let mut response = GruxiResponse::new_with_bytes(
-                hyper::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                bytes::Bytes::from(r#"{"error": "Failed to retrieve configuration"}"#),
-            );
-            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-            return Ok(response);
-        }
-    };
+    let core_config = get_configuration_manager().get_core().load();
+    let core_config_clone = core_config.clone();
+    let core_raw = core_config_clone.deref();
 
-    let json_config = match serde_json::to_string_pretty(&AdminConfiguration::from(config)) {
+    let json_config = match serde_json::to_string_pretty(core_raw) {
         Ok(json) => json,
         Err(e) => {
             error!("Failed to serialize configuration: {}", e);
@@ -387,14 +377,11 @@ pub async fn admin_post_configuration_endpoint(gruxi_request: &mut GruxiRequest,
         Ok(value) => value,
         Err(error) => return Ok(crate::api::common::json_error(hyper::StatusCode::BAD_REQUEST, &format!("Invalid JSON format: {}", error))),
     };
-    if ["request_handlers", "static_file_processors", "php_processors", "proxy_processors"].iter().any(|field| value.get(field).is_some()) {
-        return Ok(crate::api::common::json_error(hyper::StatusCode::BAD_REQUEST, "Handlers and processors must be updated through the site API"));
-    }
-    // Other resource fields from older clients are ignored; only resource APIs update them.
-    let mut configuration: Configuration = match serde_json::from_value::<AdminConfiguration>(value) {
-        Ok(config) => config.into(),
+
+    let core_config = match serde_json::from_value::<Core>(value) {
+        Ok(config) => config,
         Err(e) => {
-            error!("Failed to parse configuration JSON: {}", e);
+            error!("Failed to parse JSON: {}", e);
             let error_response = serde_json::json!({
                 "error": "Invalid JSON format",
                 "details": e.to_string()
@@ -406,6 +393,7 @@ pub async fn admin_post_configuration_endpoint(gruxi_request: &mut GruxiRequest,
         }
     };
 
+    /*
     // Save the configuration
     let result = save_configuration_preserving_resources(&mut configuration);
     match result {
@@ -476,6 +464,11 @@ pub async fn admin_post_configuration_endpoint(gruxi_request: &mut GruxiRequest,
             Ok(response)
         }
     }
+    */
+
+    let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::BAD_REQUEST.as_u16(), bytes::Bytes::from(r#"{"error": "TODO"}"#));
+    response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
+    return Ok(response);
 }
 
 // Helper function to extract session token from request
@@ -561,8 +554,9 @@ pub async fn admin_monitoring_endpoint(gruxi_request: &mut GruxiRequest, _admin_
 }
 
 fn maybe_get_unauthenticated_session() -> Option<Session> {
-    let configuration = get_cached_configuration().get_configuration();
-    if configuration.core.admin_portal.allow_unauthenticated_access {
+    let core_config = get_configuration_manager().get_core().load();
+
+    if core_config.admin_portal.allow_unauthenticated_access {
         debug!("Allowing unauthenticated access to admin portal based on configuration");
         // Create a unauthenticated admin session
         create_unauthenticated_admin_session()

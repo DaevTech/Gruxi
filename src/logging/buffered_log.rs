@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use tokio::io::AsyncWriteExt;
 
 use crate::logging::logging_util::sanitize_log_entry;
@@ -15,33 +15,19 @@ pub struct BufferedLog {
 impl BufferedLog {
     pub fn new(full_file_path: String, capacity: u64) -> Self {
         let (sender, receiver) = bounded(capacity as usize);
-        let mut buffered_log = BufferedLog {
+        let buffered_log = BufferedLog {
             capacity,
             log_file_path: PathBuf::from(&full_file_path),
             sender,
             receiver,
         };
 
-        // Create the log file and path if it does not exist
-        let log_path = &buffered_log.log_file_path;
-        if let Some(parent) = log_path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent) {
-                panic!("Failed to create log directory {}: {}", parent.display(), e);
-            }
-
-        // Check if log file is indeed a file or a directory, if directory, add a default filename
-        if log_path.exists() && log_path.is_dir() {
-            // If it's a directory, append a default log filename
-            buffered_log.log_file_path.push("logfile.log");
-        }
-
-        // Create the log file if it does not exist
-        if !buffered_log.log_file_path.exists()
-            && let Err(e) = std::fs::File::create(&buffered_log.log_file_path) {
-                panic!("Failed to create log file {}: {}", buffered_log.log_file_path.display(), e);
-            }
-
         buffered_log
+    }
+
+    /// Update the log file path for this buffered log
+    pub fn update_log_path(&mut self, full_file_path: String) {
+        self.log_file_path = PathBuf::from(full_file_path);
     }
 
     /// Add a log entry to the buffer (lock-free)
@@ -59,7 +45,7 @@ impl BufferedLog {
     /// If `force_flush` is true, also sync data to disk (for shutdown)
     pub async fn flush(&self, force_flush: bool) {
         // Drain all available logs from the channel (non-blocking)
-        let mut logs_to_write = Vec::with_capacity(self.receiver.len().min(self.capacity as usize));
+        let mut logs_to_write = Vec::with_capacity(self.receiver.len().min(10));
         while let Ok(log) = self.receiver.try_recv() {
             logs_to_write.push(log);
         }
@@ -80,11 +66,7 @@ impl BufferedLog {
 
         // Append the log to the file path using async I/O
         let write_result = async {
-            let mut file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.log_file_path)
-                .await?;
+            let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(&self.log_file_path).await?;
             file.write_all(log_data.as_bytes()).await?;
             // Only sync to disk on force flush (shutdown), otherwise let OS buffer
             if force_flush {

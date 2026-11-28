@@ -1,6 +1,7 @@
-use crate::runtime::{binding_manager::get_binding_manager, site_manager::get_site_manager};
 use crate::core::triggers::get_trigger_handler;
 use crate::file::app_paths::get_app_paths;
+use crate::runtime::configuration_manager::get_configuration_manager;
+use crate::runtime::{binding_manager::get_binding_manager, site_manager::get_site_manager};
 use crate::{debug, error, trace, warn};
 use rustls_acme::caches::DirCache;
 use rustls_acme::{AcmeConfig, ResolvesServerCertAcme};
@@ -67,9 +68,10 @@ pub fn get_acme_resolver_for_host(hostname: &str) -> Option<Arc<ResolvesServerCe
 
 /// Whether ACME is configured (account email set), so bindings should accept the ACME TLS-ALPN protocol.
 pub fn is_acme_configured() -> bool {
-    let cached_configuration = crate::config::cached_configuration::get_cached_configuration();
-    let config = cached_configuration.get_configuration();
-    !config.core.tls_settings.account_email.trim().is_empty()
+    let configuration_manager = get_configuration_manager();
+    let core_config = configuration_manager.get_core().load();
+
+    !core_config.tls_settings.account_email.trim().is_empty()
 }
 
 /// Shut down all ACME states and drop their resolvers. Called on shutdown.
@@ -90,9 +92,10 @@ pub async fn shutdown_shared_acme_manager() {
 /// Hosts that are unchanged keep their running state and certificate; only added and removed hosts are touched.
 pub async fn initialize_shared_acme_manager() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _reconcile = RECONCILE_LOCK.lock().await;
-    let cached_configuration = crate::config::cached_configuration::get_cached_configuration();
-    let config = cached_configuration.get_configuration();
-    let tls_settings = &config.core.tls_settings;
+    let configuration_manager = get_configuration_manager();
+    let core_config = configuration_manager.get_core().load();
+
+    let tls_settings = &core_config.tls_settings;
 
     // ACME requires an account email to create/register the account.
     if tls_settings.account_email.trim().is_empty() {
@@ -177,10 +180,7 @@ pub async fn initialize_shared_acme_manager() -> Result<(), Box<dyn std::error::
         spawn_acme_polling_task(host.clone(), acme_state, cancel_token.clone(), start_delay);
         state.hosts.insert(host.clone(), HostEntry { cancel_token });
 
-        trace!(
-            "ACME host added: {} (staging={}, cache_dir='{}')",
-            host, tls_settings.use_staging_server, cache_dir
-        );
+        trace!("ACME host added: {} (staging={}, cache_dir='{}')", host, tls_settings.use_staging_server, cache_dir);
     }
 
     Ok(())

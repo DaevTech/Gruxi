@@ -35,14 +35,14 @@ pub async fn check_path_secure(base_path: &str, test_path: &NormalizedPath, bloc
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::runtime::configuration_manager::get_configuration_manager;
+
+use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_check_path_secure_blocked_extensions_matching() {
-        let cached_configuration = crate::config::cached_configuration::get_cached_configuration();
-        let config = cached_configuration.get_configuration();
-
-        let blocked_file_patterns = &config.core.server_settings.blocked_file_patterns;
+        let core_config = get_configuration_manager().get_core().load();
+        let blocked_file_patterns = &core_config.server_settings.blocked_file_patterns;
 
         assert!(check_path_secure("/var/www", &NormalizedPath::new("/var/www", "index.html", true).unwrap(), blocked_file_patterns).await);
         assert!(check_path_secure("/var/www", &NormalizedPath::new("/var/www", "styles.css", true).unwrap(), blocked_file_patterns).await);

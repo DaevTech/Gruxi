@@ -1,140 +1,16 @@
 use crate::config::binding::Binding;
-use crate::config::configuration::Configuration;
 use crate::config::core::Core;
-use crate::config::load_configuration::fetch_configuration_in_db;
 use crate::config::request_handler::{Processor, RequestHandler};
 use crate::config::site::HeaderKV;
 use crate::config::site::Site;
-use crate::core::database_connection::get_database_connection;
 use crate::external_connections::managed_system::php_cgi::PhpCgi;
 use crate::http::request_handlers::processors::php_processor::PHPProcessor;
 use crate::http::request_handlers::processors::proxy_processor::ProxyProcessor;
 use crate::http::request_handlers::processors::static_files_processor::StaticFileProcessor;
-use crate::{info, trace};
+use crate::trace;
 use serde_json;
 use sqlite::Connection;
 use sqlite::State;
-
-/// Save a new configuration to the database
-/// Returns Ok(true) if changes were saved, Ok(false) if no changes were needed
-pub fn save_configuration(config: &mut Configuration, force: bool) -> Result<bool, Vec<String>> {
-    save_configuration_inner(config, force, false)
-}
-
-pub fn save_configuration_preserving_resources(config: &mut Configuration) -> Result<bool, Vec<String>> {
-    let _bindings = crate::runtime::binding_manager::get_binding_manager()
-        .lock()
-        .map_err(|_| vec!["Binding manager lock poisoned".to_string()])?;
-    let _sites = crate::runtime::site_manager::get_site_manager()
-        .sites.lock().map_err(|_| vec!["Site manager lock poisoned".to_string()])?;
-    let current = fetch_configuration_in_db().map_err(|e| vec![format!("Failed to load API-managed resources: {}", e)])?;
-    config.bindings = current.bindings;
-    config.sites = current.sites;
-    config.binding_sites = current.binding_sites;
-    config.php_cgi_handlers = current.php_cgi_handlers;
-    save_configuration_inner(config, false, true)
-}
-
-fn save_configuration_inner(config: &mut Configuration, force: bool, preserve_resources: bool) -> Result<bool, Vec<String>> {
-    // First, we sanitize the configuration
-    config.sanitize();
-
-    // Then we validate the configuration
-    config.validate()?;
-
-    // Check if the configuration is different from what's currently in the database
-    let current_config = fetch_configuration_in_db().map_err(|e| vec![format!("Failed to fetch current configuration from database: {}", e)])?;
-
-    // Serialize both configurations to JSON for comparison
-    let new_config_json = serde_json::to_string(config).map_err(|e| vec![format!("Failed to serialize new configuration: {}", e)])?;
-    let current_config_json = serde_json::to_string(&current_config).map_err(|e| vec![format!("Failed to serialize current configuration: {}", e)])?;
-
-    // If configurations are identical, no need to save
-    if !force && new_config_json == current_config_json {
-        return Ok(false); // No changes were made
-    }
-
-    // Do the actual saving
-    let connection = get_database_connection().map_err(|e| vec![format!("Failed to get database connection: {}", e)])?;
-
-    // Begin transaction for atomicity
-    connection.execute("BEGIN TRANSACTION").map_err(|e| vec![format!("Failed to begin transaction: {}", e)])?;
-
-    // Save the schema version, clear it first
-    connection.execute("DELETE FROM gruxi WHERE gruxi_key = 'schema_version'").map_err(|e| vec![format!("Failed to clear existing schema version: {}", e)])?;
-    connection
-        .execute(format!(
-            "INSERT INTO gruxi (gruxi_key, gruxi_value) VALUES ('schema_version', '{}')",
-            config.version
-        ))
-        .map_err(|e| vec![format!("Failed to save schema version: {}", e)])?;
-
-    // Save core configuration (file cache, gzip, server settings)
-    save_core_config(&connection, &config.core).map_err(|e| vec![format!("Failed to save core configuration: {}", e)])?;
-
-    // Clear and re-insert all bindings (simpler than update/delete logic)
-    if !preserve_resources {
-        connection.execute("DELETE FROM bindings").map_err(|e| vec![format!("Failed to clear existing bindings: {}", e)])?;
-
-        for binding in &config.bindings {
-            save_binding(&connection, binding).map_err(|e| vec![format!("Failed to save binding: {}", e)])?;
-        }
-    }
-
-    if !preserve_resources {
-        connection.execute("DELETE FROM sites").map_err(|e| vec![format!("Failed to clear existing sites: {}", e)])?;
-        for site in &config.sites {
-            save_site(&connection, site).map_err(|e| vec![format!("Failed to save site: {}", e)])?;
-        }
-        connection
-            .execute("DELETE FROM binding_sites")
-            .map_err(|e| vec![format!("Failed to clear existing binding-site relationships: {}", e)])?;
-        for relationship in &config.binding_sites {
-            connection
-                .execute(format!(
-                    "INSERT INTO binding_sites (binding_id, site_id) VALUES ('{}', '{}')",
-                    relationship.binding_id, relationship.site_id
-                ))
-                .map_err(|e| vec![format!("Failed to insert binding-site relationship: {}", e)])?;
-        }
-    }
-
-    // Site-owned handlers and processors are only changed with their sites.
-    if !preserve_resources {
-        connection
-            .execute("DELETE FROM request_handler")
-            .map_err(|e| vec![format!("Failed to clear existing request handlers: {}", e)])?;
-        connection
-            .execute("DELETE FROM static_file_processors")
-            .map_err(|e| vec![format!("Failed to clear existing processors: {}", e)])?;
-        connection
-            .execute("DELETE FROM php_processors")
-            .map_err(|e| vec![format!("Failed to clear existing PHP processors: {}", e)])?;
-        connection
-            .execute("DELETE FROM proxy_processors")
-            .map_err(|e| vec![format!("Failed to clear existing Proxy processors: {}", e)])?;
-        for site in &config.sites {
-            save_site_handlers(&connection, site).map_err(|e| vec![format!("Failed to save site handlers: {}", e)])?;
-        }
-    }
-
-    if !preserve_resources {
-        // Save PHP-CGI handlers, clear existing first
-        connection
-            .execute("DELETE FROM php_cgi_handlers")
-            .map_err(|e| vec![format!("Failed to clear existing PHP-CGI handlers: {}", e)])?;
-        for handler in &config.php_cgi_handlers {
-            save_php_cgi_handler(&connection, handler).map_err(|e| vec![format!("Failed to save PHP-CGI handler: {}", e)])?;
-        }
-    }
-
-    // Commit transaction
-    connection.execute("COMMIT").map_err(|e| vec![format!("Failed to commit transaction: {}", e)])?;
-
-    info!("Configuration saved successfully");
-
-    Ok(true) // Changes were saved
-}
 
 fn save_proxy_processor(connection: &Connection, processor: &ProxyProcessor) -> Result<(), String> {
     let url_rewrites_json = serde_json::to_string(&processor.url_rewrites).map_err(|e| format!("Failed to serialize URL rewrites: {}", e))?;

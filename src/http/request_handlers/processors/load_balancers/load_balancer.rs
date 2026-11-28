@@ -1,6 +1,6 @@
 use http::Uri;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio::time::{self, Duration};
@@ -146,4 +146,10 @@ impl LoadBalancerRegistry {
             let _ = tx.send(LoadBalancerCommand::Shutdown).await;
         }
     }
+}
+
+static LOAD_BALANCER_REGISTRY_MANAGER: OnceLock<LoadBalancerRegistry> = OnceLock::new();
+
+pub fn get_load_balancer_registry_manager() -> &'static LoadBalancerRegistry {
+    LOAD_BALANCER_REGISTRY_MANAGER.get_or_init(|| LoadBalancerRegistry::new())
 }

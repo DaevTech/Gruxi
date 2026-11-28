@@ -1,9 +1,9 @@
-use crate::config::cached_configuration::get_cached_configuration;
 use crate::error;
 use crate::file::file_entry::ContentResult;
 use crate::core::running_state_manager::get_running_state_manager;
 use crate::http::http_util::trailing_slash_check;
 use crate::runtime::binding_manager::BindingRuntime;
+use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::{
     config::site::Site,
     error::{
@@ -225,8 +225,8 @@ impl ProcessorTrait for StaticFileProcessor {
         }
 
         // Do a safety check of the path, make sure it's still under the web root and not blocked file extension
-        let configuration = get_cached_configuration().get_configuration();
-        if !check_path_secure(web_root, &normalized_path, &configuration.core.server_settings.blocked_file_patterns).await {
+        let core_config = get_configuration_manager().get_core().load();
+        if !check_path_secure(web_root, &normalized_path, &core_config.server_settings.blocked_file_patterns).await {
             trace!("File path is not secure: {}", normalized_path.get_full_path());
             // We should probably not reveal that the file is blocked, so we return a 404
             return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileBlockedDueToSecurity(

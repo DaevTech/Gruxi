@@ -1,23 +1,20 @@
 use crate::config::admin_portal::AdminPortal;
-use crate::config::binding::Protocol;
 use crate::config::caching::Caching;
 use crate::config::core::Core;
 use crate::config::file_cache::FileCache;
 use crate::config::gzip::Gzip;
 use crate::config::http_caching::HttpCaching;
 use crate::config::logging::Logging;
-use crate::config::request_handler::{Processor, RequestHandler};
+
 use crate::config::server_settings::ServerSettings;
 use crate::config::site::Site;
 use crate::config::telemetry::Telemetry;
 use crate::config::tls_settings::TlsSettings;
 use crate::config::{binding::Binding, binding_site_relation::BindingSiteRelationship};
 use crate::external_connections::managed_system::php_cgi::PhpCgi;
-use crate::file::app_paths::get_app_paths;
-use crate::http::request_handlers::processors::static_files_processor::StaticFileProcessor;
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Configuration {
@@ -119,6 +116,7 @@ impl Configuration {
                 errors.push(format!("Duplicate binding for IP/Port combination: {}:{}", binding.ip, binding.port));
             }
         }
+
         // Check the individual bindings
         for (binding_idx, binding) in self.bindings.iter().enumerate() {
             if let Err(binding_errors) = binding.validate() {
@@ -152,30 +150,10 @@ impl Configuration {
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
-
+/*
     pub fn get_default() -> Self {
         let mut configuration = Self::new();
 
-        // Bindings
-        let default_binding = Binding {
-            id: Uuid::new_v4().to_string(),
-            ip: "0.0.0.0".to_string(),
-            port: 80,
-            is_admin: false,
-            is_telemetry: false,
-            is_tls: false,
-            protocol: Protocol::Tcp,
-        };
-
-        let default_binding_tls = Binding {
-            id: Uuid::new_v4().to_string(),
-            ip: "0.0.0.0".to_string(),
-            port: 443,
-            is_admin: false,
-            is_telemetry: false,
-            is_tls: true,
-            protocol: Protocol::Tcp,
-        };
 
         // Static file processor for first site
         let app_paths = get_app_paths();
@@ -211,4 +189,5 @@ impl Configuration {
 
         configuration
     }
+}*/
 }

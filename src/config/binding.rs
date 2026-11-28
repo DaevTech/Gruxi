@@ -8,7 +8,7 @@ use crate::{
         gruxi_error::GruxiError,
         gruxi_error_enums::{DatabaseError, GruxiErrorKind},
     },
-    trace,
+    trace, error
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -100,10 +100,7 @@ impl Binding {
         match self.save_to_db(&connection) {
             Ok(_) => (),
             Err(e) => {
-                return Err(GruxiError::new(
-                    GruxiErrorKind::Database(DatabaseError::QueryFailed),
-                    format!("Failed to save binding to DB: {}", e),
-                ));
+                return Err(GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), format!("Failed to save binding to DB: {}", e)));
             }
         }
 
@@ -159,6 +156,46 @@ impl Binding {
     }
 }
 
+pub const DEFAULT_BINDING_ID: &str = "c14569f6-9fa4-4e4e-b814-2e7f1c4028f4";
+pub const DEFAULT_TLS_BINDING_ID: &str = "69cc792e-3995-4773-ac7c-0f6b3781d092";
+
+pub fn save_default_bindings() {
+    // Bindings
+    let default_binding = Binding {
+        id: DEFAULT_BINDING_ID.to_string(),
+        ip: "0.0.0.0".to_string(),
+        port: 80,
+        is_admin: false,
+        is_telemetry: false,
+        is_tls: false,
+        protocol: Protocol::Tcp,
+    };
+
+    let default_binding_tls = Binding {
+        id: DEFAULT_TLS_BINDING_ID.to_string(),
+        ip: "0.0.0.0".to_string(),
+        port: 443,
+        is_admin: false,
+        is_telemetry: false,
+        is_tls: true,
+        protocol: Protocol::Tcp,
+    };
+
+    match default_binding.save() {
+        Ok(_) => (),
+        Err(e) => {
+            error!("Failed to save default binding to database: {:?}", e);
+        }
+    }
+    match default_binding_tls.save() {
+        Ok(_) => (),
+        Err(e) => {
+            error!("Failed to save default TLS binding to database: {:?}", e);
+        }
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,7 +217,9 @@ mod tests {
         drop(statement);
         binding.port = 8080;
         binding.save_to_db(&connection).unwrap();
-        let mut statement = connection.prepare("SELECT b.port FROM bindings b JOIN binding_sites bs ON b.id = bs.binding_id WHERE bs.site_id = 'site-1'").unwrap();
+        let mut statement = connection
+            .prepare("SELECT b.port FROM bindings b JOIN binding_sites bs ON b.id = bs.binding_id WHERE bs.site_id = 'site-1'")
+            .unwrap();
         assert_eq!(statement.next().unwrap(), sqlite::State::Row);
         assert_eq!(statement.read::<i64, _>(0).unwrap(), 8080);
     }

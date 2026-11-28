@@ -1,9 +1,11 @@
+use crate::admin_portal::init::get_admin_portal_binding;
 use crate::config::binding::Protocol;
-use crate::config::cached_configuration::get_cached_configuration;
 use crate::core::database_connection::get_database_connection;
 use crate::error;
 use crate::error::gruxi_error_enums::{DatabaseError, GruxiErrorKind, GruxiRuntimeError};
 use crate::http::tcp_listener::{create_tcp_listener_with_retry, tcp_connection_handler};
+use crate::runtime::configuration_manager::get_configuration_manager;
+use crate::telemetry::init::get_telemetry_binding;
 use crate::{config::binding::Binding, error::gruxi_error::GruxiError, info};
 use hyper_util::rt::TokioExecutor;
 use hyper_util::server::conn::auto::Builder;
@@ -27,10 +29,10 @@ pub struct BindingRuntimeConfiguration {
 impl Default for BindingRuntimeConfiguration {
     fn default() -> Self {
         // Fetch our current configuration for init
-        let configuration = get_cached_configuration().get_configuration();
+        let core_config = get_configuration_manager().get_core().load();
 
         let runtime_binding_configuration = Self {
-            hard_connection_timeout: Duration::from_secs(configuration.core.server_settings.max_connection_duration_seconds),
+            hard_connection_timeout: Duration::from_secs(core_config.server_settings.max_connection_duration_seconds),
         };
         runtime_binding_configuration
     }
@@ -52,7 +54,10 @@ pub struct BindingRuntime {
 
 impl BindingManager {
     pub fn new() -> Self {
-        Self { binding_runtimes: Vec::new(), tcp_listeners: HashMap::new() }
+        Self {
+            binding_runtimes: Vec::new(),
+            tcp_listeners: HashMap::new(),
+        }
     }
 
     pub fn remove_binding(&mut self, binding_id: &str) {
@@ -65,9 +70,7 @@ impl BindingManager {
 
     pub fn add_binding(&mut self, binding: Binding, config: BindingRuntimeConfiguration) -> Result<(), GruxiError> {
         let existing = self.binding_runtimes.iter().find(|runtime| runtime.binding.id == binding.id);
-        let listener = if existing.is_some_and(|runtime| {
-            runtime.binding.ip == binding.ip && runtime.binding.port == binding.port && runtime.binding.protocol == binding.protocol
-        }) {
+        let listener = if existing.is_some_and(|runtime| runtime.binding.ip == binding.ip && runtime.binding.port == binding.port && runtime.binding.protocol == binding.protocol) {
             self.tcp_listeners.get(&binding.id).cloned()
         } else {
             None
@@ -136,12 +139,25 @@ impl BindingManager {
             }
         };
 
-        let bindings = match self.load_bindings_from_db(&connection) {
+        let mut bindings = match self.load_bindings_from_db(&connection) {
             Ok(bindings) => bindings,
             Err(e) => {
-                return Err(GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), format!("Failed to load bindings from database: {}", e)));
+                return Err(GruxiError::new(
+                    GruxiErrorKind::Database(DatabaseError::QueryFailed),
+                    format!("Failed to load bindings from database: {}", e),
+                ));
             }
         };
+
+        // Add the admin bindings
+        let admin_binding = get_admin_portal_binding();
+        bindings.push(admin_binding);
+
+        // Get the core config to determine if we should enable the telemetry binding
+        let core_config = get_configuration_manager().get_core().load();
+        if core_config.telemetry.bearer_token.is_some() {
+            bindings.push(get_telemetry_binding());
+        }
 
         Ok(bindings)
     }

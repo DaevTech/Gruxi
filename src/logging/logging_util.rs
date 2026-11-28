@@ -1,11 +1,17 @@
 pub fn sanitize_log_entry(input: &str) -> String {
-    // Remove all newlines and carriage returns to prevent log injection
-    input
-        .replace(['\n', '\r'], "")
-        // Remove all other control characters (ASCII < 32) to prevent log injection and other issues
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect()
+    let mut sanitized = String::with_capacity(input.len());
+
+    for c in input.chars() {
+        if c != '\n'
+            && c != '\r'
+            && c != '\t'
+            && !c.is_control()
+        {
+            sanitized.push(c);
+        }
+    }
+
+    sanitized
 }
 
 #[cfg(test)]

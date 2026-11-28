@@ -1,119 +1,38 @@
-use crate::config::cached_configuration::get_cached_configuration;
-use crate::config::request_handler::RequestHandler;
-use crate::http::request_handlers::processors::static_files_processor::StaticFileProcessor;
-use arc_swap::{ArcSwap, Guard};
-use std::{collections::HashSet, sync::Arc};
-use crate::logging::access_logging::AccessLogBuffer;
-use crate::{
-    compression::compression_cache::CompressionCache,
-    debug,
-    file::file_reader_cache::FileReaderCache,
-    http::{
-        client::http_client::HttpClient,
-        request_handlers::{processors::processor_manager::ProcessorManager, request_handler_manager::RequestHandlerManager},
-    },
-    logging::log_rotation::LogRotation,
-};
+use crate::{compression::compression_cache::CompressionCache, debug, file::file_reader_cache::FileReaderCache, http::client::http_client::HttpClient};
 
 pub struct RunningState {
-    access_log_buffer: std::sync::Arc<AccessLogBuffer>,
     file_reader_cache: FileReaderCache,
-    site_processing: ArcSwap<SiteProcessing>,
-    processing_refresh: tokio::sync::Mutex<()>,
-    generated_handlers: Vec<RequestHandler>,
-    generated_static: Vec<StaticFileProcessor>,
     http_client: HttpClient,
-    log_rotation: LogRotation,
     compression_cache: CompressionCache,
-}
-
-pub struct SiteProcessing {
-    pub request_handlers: RequestHandlerManager,
-    pub processors: ProcessorManager,
 }
 
 impl RunningState {
     pub async fn new() -> Self {
-        // Get configuration
-        let cached_configuration = get_cached_configuration();
-        let config = cached_configuration.get_configuration();
-
-        // Access log buffer
-        let access_log_buffer = std::sync::Arc::new(AccessLogBuffer::new().await);
-        access_log_buffer.start_flushing_task();
-        debug!("Access log buffers initialized");
-
         // Start file read cache
-        let file_reader_cache = FileReaderCache::new(&config);
+        let file_reader_cache = FileReaderCache::new();
         debug!("File reader cache initialized");
-
-        // Start request handler manager
-        let request_handler_manager = RequestHandlerManager::new().await;
-        debug!("Request handler manager initialized");
-
-        // Start processor manager
-        let processor_manager = ProcessorManager::new().await;
-        debug!("Processor manager initialized");
-
-        let generated_binding_ids: HashSet<_> = config.bindings.iter().filter(|binding| binding.is_admin || binding.is_telemetry).map(|binding| &binding.id).collect();
-        let generated_site_ids: HashSet<_> = config.binding_sites.iter().filter(|relation| generated_binding_ids.contains(&relation.binding_id)).map(|relation| &relation.site_id).collect();
-        let generated_handlers: Vec<_> = config.sites.iter().filter(|site| generated_site_ids.contains(&site.id)).flat_map(|site| site.request_handlers.iter().cloned()).collect();
-        let generated_static = generated_handlers.iter().filter_map(|handler| match &handler.processor {
-            crate::config::request_handler::Processor::Static(processor) => Some(processor.clone()),
-            _ => None,
-        }).collect();
 
         // Initialize http clients
         let http_client = HttpClient::new();
         debug!("HTTP client initialized");
-
-        // Start log rotation manager
-        let log_rotation = LogRotation::new().await;
 
         // Start compression cache
         let compression_cache = CompressionCache::new();
         debug!("Compression cache initialized");
 
         RunningState {
-            access_log_buffer,
             file_reader_cache,
-            site_processing: ArcSwap::from_pointee(SiteProcessing { request_handlers: request_handler_manager, processors: processor_manager }),
-            processing_refresh: tokio::sync::Mutex::new(()),
-            generated_handlers,
-            generated_static,
             http_client,
-            log_rotation,
             compression_cache,
         }
-    }
-
-    pub fn get_access_log_buffer(&self) -> &AccessLogBuffer {
-        &self.access_log_buffer
     }
 
     pub fn get_file_reader_cache(&self) -> &FileReaderCache {
         &self.file_reader_cache
     }
 
-    pub fn get_site_processing(&self) -> Guard<Arc<SiteProcessing>> {
-        self.site_processing.load()
-    }
-
-    pub async fn refresh_site_processing(&self) -> Result<(), String> {
-        let _refresh = self.processing_refresh.lock().await;
-        let config = crate::config::load_configuration::fetch_configuration_in_db()?;
-        let request_handlers = RequestHandlerManager::from_handlers(config.sites.iter().flat_map(|site| site.request_handlers.iter()).chain(&self.generated_handlers));
-        let processors = ProcessorManager::from_configuration(&config, &self.generated_static).await;
-        self.site_processing.store(Arc::new(SiteProcessing { request_handlers, processors }));
-        Ok(())
-    }
-
     pub fn get_http_client(&self) -> &HttpClient {
         &self.http_client
-    }
-
-    pub fn get_log_rotation(&self) -> &LogRotation {
-        &self.log_rotation
     }
 
     pub fn get_compression_cache(&self) -> &CompressionCache {

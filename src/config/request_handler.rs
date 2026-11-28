@@ -2,17 +2,23 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    config::site::Site, error::{gruxi_error::GruxiError, gruxi_error_enums::*}, http::{
-        request_handlers::{processor_trait::ProcessorTrait, processors::{processor_manager::ProcessorManager, php_processor::PHPProcessor, proxy_processor::ProxyProcessor, static_files_processor::StaticFileProcessor}},
+    config::site::Site,
+    error::{gruxi_error::GruxiError, gruxi_error_enums::*},
+    http::{
+        request_handlers::{
+            processor_trait::ProcessorTrait,
+            processors::{php_processor::PHPProcessor, proxy_processor::ProxyProcessor, static_files_processor::StaticFileProcessor},
+        },
         request_response::{gruxi_request::GruxiRequest, gruxi_response::GruxiResponse},
-    }, runtime::binding_manager::BindingRuntime,
+    },
+    runtime::binding_manager::BindingRuntime,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RequestHandler {
-    pub id: String,             // Generated uuid, unique identifier for this handler
-    pub is_enabled: bool,       // Whether it is enabled or not
-    pub name: String,           // A name to identify the handler for the user, self chosen
+    pub id: String,       // Generated uuid, unique identifier for this handler
+    pub is_enabled: bool, // Whether it is enabled or not
+    pub name: String,     // A name to identify the handler for the user, self chosen
     pub processor: Processor,
     // Match patterns
     pub url_match: Vec<String>, // /api, /admin/1*, *.php etc (use * to match all URLs)
@@ -161,13 +167,12 @@ impl RequestHandler {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
-    pub async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site, binding_runtime: &BindingRuntime, processor_manager: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
-
+    pub async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site, binding_runtime: &BindingRuntime) -> Result<GruxiResponse, GruxiError> {
         // Depending on request handler type, we get the appropriate processor
         let response_result = match &self.processor {
             Processor::Static(processor) => processor.handle_request(gruxi_request, site, binding_runtime).await,
             Processor::Php(processor) => processor.handle_request(gruxi_request, site, binding_runtime).await,
-            Processor::Proxy(processor) => processor.handle_request_with_manager(gruxi_request, processor_manager).await,
+            Processor::Proxy(processor) => processor.handle_request(gruxi_request, site, binding_runtime).await,
         };
 
         match &response_result {

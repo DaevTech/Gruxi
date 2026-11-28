@@ -1,6 +1,6 @@
-use std::time::Duration;
 use crate::core::running_state_manager::get_running_state_manager;
 use crate::error;
+use crate::http::request_handlers::processors::load_balancers::load_balancer::get_load_balancer_registry_manager;
 use crate::runtime::binding_manager::BindingRuntime;
 use crate::{
     config::site::Site,
@@ -13,7 +13,6 @@ use crate::{
         request_handlers::{
             processor_trait::ProcessorTrait,
             processors::load_balancers::{load_balancer::LoadBalancerImpl, round_robin::RoundRobin},
-            processors::processor_manager::ProcessorManager,
         },
         request_response::{gruxi_request::GruxiRequest, gruxi_response::GruxiResponse},
     },
@@ -24,6 +23,7 @@ use hyper::Response;
 use hyper::Version;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -263,25 +263,10 @@ impl ProcessorTrait for ProxyProcessor {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
-    async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site, _binding_runtime: &BindingRuntime) -> Result<GruxiResponse, GruxiError> {
-        let runtime = crate::runtime::site_manager::get_site_manager().get_site_by_id(&site.id)?;
-        self.handle_request_with_manager(gruxi_request, &runtime.processors).await
-    }
-
-    fn get_type(&self) -> String {
-        "proxy".to_string()
-    }
-
-    fn get_default_pretty_name(&self) -> String {
-        "Proxy Processor".to_string()
-    }
-}
-
-impl ProxyProcessor {
-    pub async fn handle_request_with_manager(&self, gruxi_request: &mut GruxiRequest, processor_manager: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
+    async fn handle_request(&self, gruxi_request: &mut GruxiRequest, _site: &Site, _binding_runtime: &BindingRuntime) -> Result<GruxiResponse, GruxiError> {
         trace!("ProxyProcessor handling request - {:?}", &self);
 
-        let server_to_handle_request_option = processor_manager.load_balancer_registry.get_next_server(self.id.as_str()).await;
+        let server_to_handle_request_option = get_load_balancer_registry_manager().get_next_server(self.id.as_str()).await;
         let server_to_handle_request = match server_to_handle_request_option {
             Some(s) => s,
             None => {
@@ -422,4 +407,11 @@ impl ProxyProcessor {
         }
     }
 
+    fn get_type(&self) -> String {
+        "proxy".to_string()
+    }
+
+    fn get_default_pretty_name(&self) -> String {
+        "Proxy Processor".to_string()
+    }
 }

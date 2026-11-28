@@ -4,7 +4,13 @@ use std::{
 };
 
 use crate::{
-    compression::{compression_policy::CompressionPolicy, response_compression::compress_content}, config::configuration::Configuration, file::file_entry::{ContentCache, FileEntry, FileMeta}, http::caching::etag::etag_strong_from_metadata, trace, util::access_counters::ACCESS_COUNTERS, warn,
+    compression::{compression_policy::CompressionPolicy, response_compression::compress_content},
+    file::file_entry::{ContentCache, FileEntry, FileMeta},
+    http::caching::etag::etag_strong_from_metadata,
+    runtime::configuration_manager::get_configuration_manager,
+    trace,
+    util::access_counters::ACCESS_COUNTERS,
+    warn,
 };
 
 use dashmap::DashMap;
@@ -40,24 +46,26 @@ pub struct FileReaderCache {
 }
 
 impl FileReaderCache {
-    pub fn new(config: &Configuration) -> Self {
+    pub fn new() -> Self {
+        let core_config = get_configuration_manager().get_core().load();
+
         // Get some data from file cache config
-        let file_cache_config = &config.core.file_cache;
+        let file_cache_config = &core_config.file_cache;
         let is_caching_enabled = file_cache_config.is_enabled;
         let max_file_size = file_cache_config.cache_max_size_per_file;
         let capacity = file_cache_config.cache_item_size;
         let max_item_lifetime = file_cache_config.max_item_lifetime;
 
         // Compression
-        let gzip_config = &config.core.gzip;
+        let gzip_config = &core_config.gzip;
         let gzip_enabled = gzip_config.is_enabled;
         let compression_policy = CompressionPolicy::new(gzip_config.compressible_content_types.clone());
 
         // Caching short lived cache
-        let is_short_lived_caches_allowed = config.core.caching.is_short_lived_caches_allowed;
+        let is_short_lived_caches_allowed = core_config.caching.is_short_lived_caches_allowed;
 
         // HTTP caching related settings
-        let http_caching_config = &config.core.http_caching;
+        let http_caching_config = &core_config.http_caching;
         // Etag enabled
         let etag_enabled = http_caching_config.enable_header_etag;
         // Last modified header enabled

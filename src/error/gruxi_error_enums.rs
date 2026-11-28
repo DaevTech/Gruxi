@@ -14,6 +14,7 @@ pub enum GruxiErrorKind {
     Database(DatabaseError),
     Site(SiteError),
     ManagedSystem(ManagedSystemErrorKind),
+    AccessLogging(AccessLoggingError),
 }
 
 #[derive(Debug)]
@@ -35,7 +36,8 @@ pub enum SiteError {
 #[derive(Debug)]
 pub enum DatabaseError {
     ConnectionFailed,
-    QueryFailed
+    QueryFailed,
+    ParseError,
 }
 
 #[derive(Debug)]
@@ -91,6 +93,7 @@ pub enum TelemetryApiError {
 pub enum InitAdminPortalError {
     NoDatabaseConnection(String),
     CouldNotCreateAdminUser(String),
+    CouldNotCreateAdminSite(String),
 }
 
 #[derive(Debug)]
@@ -102,4 +105,10 @@ pub enum GruxiRequestError {
 pub enum GruxiRuntimeError {
     BindingError(String),
     RequestHandling
+}
+
+#[derive(Debug)]
+pub enum AccessLoggingError {
+    InitializationFailed,
+    WriteFailed,
 }

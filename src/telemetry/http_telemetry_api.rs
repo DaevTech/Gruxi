@@ -5,6 +5,7 @@ use crate::file::normalized_path::NormalizedPath;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
 use crate::runtime::binding_manager::BindingRuntime;
+use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::telemetry::metrics_exporter;
 use http::HeaderValue;
 use std::sync::Arc;
@@ -38,9 +39,8 @@ pub async fn handle_telemetry_routes(gruxi_request: &mut GruxiRequest, _site: &S
 
 async fn handle_metrics_endpoint(gruxi_request: &GruxiRequest) -> Result<GruxiResponse, GruxiError> {
     // Get the configured bearer token
-    let cached_configuration = crate::config::cached_configuration::get_cached_configuration();
-    let configuration = cached_configuration.get_configuration();
-    let configured_token = &configuration.core.telemetry.bearer_token;
+    let core_config = get_configuration_manager().get_core().load();
+    let configured_token = &core_config.telemetry.bearer_token;
 
     let configured_token = match configured_token {
         Some(token) if !token.is_empty() => token,

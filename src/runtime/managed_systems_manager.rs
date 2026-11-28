@@ -16,9 +16,10 @@ impl ManagedSystemsManager {
         }
     }
 
-    pub async fn initialize(&mut self, systems: &[PhpCgi]) {
+    pub async fn initialize(&mut self) {
+        let systems = self.get_configuration_managed_systems().unwrap_or_default();
         for system in systems {
-            if let Err(error) = self.handler.start_managed_system(system).await {
+            if let Err(error) = self.handler.start_managed_system(&system).await {
                 crate::error!("Failed to start managed system {}: {:?}", system.id, error);
             }
         }
@@ -194,8 +195,7 @@ pub async fn get_managed_systems_manager() -> &'static Mutex<ManagedSystemsManag
     MANAGED_SYSTEMS_MANAGER
         .get_or_init(|| async {
             let mut manager = ManagedSystemsManager::new();
-            let configuration = crate::config::cached_configuration::get_cached_configuration().get_configuration();
-            manager.initialize(&configuration.php_cgi_handlers).await;
+            manager.initialize().await;
             Mutex::new(manager)
         })
         .await

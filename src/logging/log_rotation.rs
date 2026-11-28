@@ -1,90 +1,55 @@
-use crate::{config::logging::Logging, core::triggers::get_trigger_handler, error, file::app_paths::get_app_paths, info, trace, warn};
-use std::path::PathBuf;
+use crate::{config::core::Core, error, file::app_paths::get_app_paths, info, runtime::configuration_manager::get_configuration_manager, trace, warn};
+use arc_swap::ArcSwap;
+use std::sync::Arc;
+use std::{path::PathBuf, sync::OnceLock};
 use tokio::select;
 
-#[allow(unused)]
 pub struct LogRotation {
     log_thread: tokio::task::JoinHandle<()>,
+    core_config: Arc<ArcSwap<Core>>,
 }
 
 impl LogRotation {
-    pub async fn new() -> Self {
-        // Get the configuration for log rotation from the global config
-        let cached_configuration = crate::config::cached_configuration::get_cached_configuration();
-        let config = cached_configuration.get_configuration();
+    pub fn new() -> Self {
+        let config_manager = get_configuration_manager();
+        let core = config_manager.get_core();
 
         // Create pathbuf to logs dir from environment
         let app_paths = get_app_paths();
         let log_dir = app_paths.logs_dir.clone();
 
         LogRotation {
-            log_thread: tokio::spawn(Self::do_rotation_wait(config.core.logging.clone(), log_dir)),
+            log_thread: tokio::spawn(Self::do_rotation_wait(Arc::clone(&core), log_dir)),
+            core_config: core,
         }
     }
 
-    async fn do_rotation_wait(mut logging_config: Logging, log_dir: PathBuf) {
-        if !logging_config.log_rotation_enabled {
-            // Log rotation is disabled; exit the task
-            return;
-        }
+    async fn do_rotation_wait(core_config: Arc<ArcSwap<Core>>, log_dir: PathBuf) {
+        let interval_for_check = tokio::time::Duration::from_secs(60);
 
-        let interval_for_check = tokio::time::Duration::from_secs(60); // Check every minute
-
-        trace!(
-            "Starting log rotation task, with check interval of {} seconds and configuration: {:?}",
-            interval_for_check.as_secs(),
-            logging_config
-        );
-
-        let triggers = get_trigger_handler();
-        let configuration_token_option = triggers.get_token("reload_configuration").await;
-        let configuration_token = match configuration_token_option {
-            Some(token) => token,
-            None => {
-                error!("Failed to get reload_configuration token - Log rotation thread exiting - Please report a bug");
-                return;
-            }
-        };
-
-        let stop_services_token_option = triggers.get_token("stop_services").await;
-        let stop_services_token = match stop_services_token_option {
-            Some(token) => token,
-            None => {
-                error!("Failed to get stop_services token - Log rotation thread exiting - Please report a bug");
-                return;
-            }
-        };
-
-        let shutdown_token_option = triggers.get_token("shutdown").await;
-        let shutdown_token = match shutdown_token_option {
-            Some(token) => token,
-            None => {
-                error!("Failed to get shutdown token - Log rotation thread exiting - Please report a bug");
-                return;
-            }
-        };
+        trace!("Starting log rotation task, with check interval of {} seconds", interval_for_check.as_secs());
 
         loop {
             select! {
                 _ = tokio::time::sleep(interval_for_check) => {
                     // So, for every interval, we check the files in the log rotation dir
                     trace!("Checking log files for rotation needs");
-                    Self::perform_rotation_as_needed(&mut logging_config, &log_dir).await;
+                    Self::perform_rotation_as_needed(Arc::clone(&core_config), &log_dir).await;
                 },
-                _ = configuration_token.cancelled() => {
-                    break;
-                }
-                _ = stop_services_token.cancelled() => {
-                    break;
-                }
-                _ = shutdown_token.cancelled() => {
-                    break;
-                }
+
             }
         }
     }
 
-    async fn perform_rotation_as_needed(logging_config: &mut Logging, log_dir: &PathBuf) {
+    async fn perform_rotation_as_needed(core_config: Arc<ArcSwap<Core>>, log_dir: &PathBuf) {
+        let core_config = core_config.load();
+        let logging_config = &core_config.logging;
+
+        if !logging_config.log_rotation_enabled {
+            // Log rotation is disabled; exit the task
+            return;
+        }
+
         // Read the files in the log directory
         let read_dir_result = tokio::fs::read_dir(log_dir).await;
         let mut read_dir = match read_dir_result {
@@ -156,7 +121,6 @@ impl LogRotation {
                     Err(_) => {
                         // Created is not support, so we skip time-based rotation globally and let the user know
                         warn!("File system does not support created time for log rotation; disabling time-based log rotation");
-                        logging_config.rotate_by_time = false;
                         return;
                     }
                 };
@@ -165,17 +129,10 @@ impl LogRotation {
                 trace!("Log file {:?} age duration: {:?}", entry.path(), age_duration);
 
                 let should_rotate = match logging_config.log_time_rotation_type.as_str() {
-                    "daily" => {
-                        age_duration.num_days() >= 1
-                    }
-                    "weekly" => {
-                        age_duration.num_days() >= 7
-                    }
-                    "monthly" => {
-                        age_duration.num_days() >= 30
-                    }
+                    "daily" => age_duration.num_days() >= 1,
+                    "weekly" => age_duration.num_days() >= 7,
+                    "monthly" => age_duration.num_days() >= 30,
                     _ => {
-                        logging_config.rotate_by_time = false;
                         warn!("Invalid log time rotation type: {} - Skipping time-based rotation", logging_config.log_time_rotation_type);
                         return;
                     }
@@ -238,8 +195,16 @@ impl LogRotation {
     }
 }
 
+static LOG_ROTATION_SINGLETON: OnceLock<LogRotation> = OnceLock::new();
+
+pub fn get_log_rotation() -> &'static LogRotation {
+    LOG_ROTATION_SINGLETON.get_or_init(|| LogRotation::new())
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::config::logging::Logging;
+
     use super::*;
     use std::fs;
     use std::io::Write;
@@ -296,7 +261,9 @@ mod tests {
         create_file_with_size(&rotated_log_file, 10);
         create_file_with_size(&non_log_file, 10);
 
-        let mut logging_config = Logging {
+        let mut core = Core::new();
+
+        let logging_config = Logging {
             log_rotation_enabled: true,
             rotate_by_size: true,
             max_log_file_size_mb: 1,
@@ -305,8 +272,10 @@ mod tests {
             delete_old_logs: false,
             max_log_age_days: 0,
         };
+        core.logging = logging_config;
+        let core = Arc::new(ArcSwap::new(Arc::new(core)));
 
-        LogRotation::perform_rotation_as_needed(&mut logging_config, &temp_dir).await;
+        LogRotation::perform_rotation_as_needed(Arc::clone(&core), &temp_dir).await;
 
         assert!(!log_file.exists(), "Log file was not rotated by size");
         assert!(rotated_log_file.exists(), "Already rotated log file should remain");
@@ -334,7 +303,9 @@ mod tests {
         let log_file = temp_dir.join("time.log");
         create_file_with_size(&log_file, 10);
 
-        let mut logging_config = Logging {
+        let mut core = Core::new();
+
+        let logging_config = Logging {
             log_rotation_enabled: true,
             rotate_by_size: false,
             max_log_file_size_mb: 1,
@@ -343,10 +314,12 @@ mod tests {
             delete_old_logs: false,
             max_log_age_days: 0,
         };
+        core.logging = logging_config;
+        let core = Arc::new(ArcSwap::new(Arc::new(core)));
 
-        LogRotation::perform_rotation_as_needed(&mut logging_config, &temp_dir).await;
+        LogRotation::perform_rotation_as_needed(Arc::clone(&core), &temp_dir).await;
 
-        assert!(!logging_config.rotate_by_time, "Time-based rotation should be disabled for invalid type");
+        assert!(!core.load().logging.rotate_by_time, "Time-based rotation should be disabled for invalid type");
         assert!(log_file.exists(), "Log file should remain when time rotation is invalid");
 
         // Clean up directory

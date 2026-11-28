@@ -1,25 +1,25 @@
-use uuid::Uuid;
 use crate::config::binding::Protocol;
-use crate::config::{
-    binding::Binding,
-    binding_site_relation::BindingSiteRelationship,
-    configuration::Configuration,
-    site::Site,
-};
+use crate::config::{binding::Binding, site::Site};
+use crate::runtime::configuration_manager::get_configuration_manager;
+use uuid::Uuid;
 
-pub fn add_telemetry_to_configuration(configuration: &mut Configuration) {
-    let telemetry_binding = Binding {
-        id: Uuid::new_v4().to_string(),
+pub fn get_telemetry_binding() -> Binding {
+    Binding {
+        id: "8cded5ba-b022-49f8-a42f-0568da125fea".to_string(),
         ip: "0.0.0.0".to_string(),
         port: 8001,
         is_admin: false,
         is_telemetry: true,
         is_tls: true,
         protocol: Protocol::Tcp,
-    };
+    }
+}
+
+pub fn get_telemetry_site() -> Site {
+    let core_config = get_configuration_manager().get_core().load();
 
     // Reuse TLS config from admin portal
-    let admin_portal = &configuration.core.admin_portal;
+    let admin_portal = &core_config.admin_portal;
     let tls_automatic_enabled = admin_portal.tls_automatic_enabled;
     let tls_cert_path = admin_portal.get_tls_certificate_path();
     let tls_key_path = admin_portal.get_tls_key_path();
@@ -31,7 +31,7 @@ pub fn add_telemetry_to_configuration(configuration: &mut Configuration) {
         vec!["*".to_string()]
     };
 
-    let telemetry_site = Site {
+    let mut telemetry_site = Site {
         id: Uuid::new_v4().to_string(),
         hostnames: telemetry_hostnames,
         is_default: true,
@@ -51,10 +51,6 @@ pub fn add_telemetry_to_configuration(configuration: &mut Configuration) {
         canonical_host: "".to_string(),
     };
 
-    configuration.binding_sites.push(BindingSiteRelationship {
-        binding_id: telemetry_binding.id.clone(),
-        site_id: telemetry_site.id.clone(),
-    });
-    configuration.sites.push(telemetry_site);
-    configuration.bindings.push(telemetry_binding);
+    telemetry_site.init();
+    telemetry_site
 }
