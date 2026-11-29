@@ -6,7 +6,7 @@ use crate::runtime::managed_systems_manager::get_managed_systems_manager;
 use hyper::StatusCode;
 
 pub async fn handle(request: &mut GruxiRequest) -> Result<GruxiResponse, GruxiError> {
-    let systems = match get_managed_systems_manager().await.lock().await.get_configuration_managed_systems() {
+    let systems = match get_managed_systems_manager().await.read().await.get_configuration_managed_systems() {
         Ok(systems) => systems,
         Err(error) => return Ok(change_error(error)),
     };

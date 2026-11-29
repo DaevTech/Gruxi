@@ -15,7 +15,6 @@ use crate::external_connections::managed_system::php_cgi::PhpCgi;
 
 use serde::{Deserialize, Serialize};
 
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Configuration {
     pub version: i32,
@@ -150,44 +149,4 @@ impl Configuration {
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
-/*
-    pub fn get_default() -> Self {
-        let mut configuration = Self::new();
-
-
-        // Static file processor for first site
-        let app_paths = get_app_paths();
-        let request1_static_processor = StaticFileProcessor::new(app_paths.default_www_dir.to_string_lossy().to_string(), vec!["index.html".to_string()]);
-
-        // Request handler for first site
-        let request_handler1 = RequestHandler {
-            id: Uuid::new_v4().to_string(),
-            is_enabled: true,
-            name: "Static File Handler".to_string(),
-            processor: Processor::Static(request1_static_processor),
-            url_match: vec!["*".to_string()],
-        };
-
-        // Sites
-        let mut default_site = Site::new();
-        default_site.is_default = true;
-        default_site.request_handlers = vec![request_handler1];
-
-        // Default site
-        configuration.binding_sites.push(BindingSiteRelationship {
-            binding_id: default_binding.id.clone(),
-            site_id: default_site.id.clone(),
-        });
-        configuration.binding_sites.push(BindingSiteRelationship {
-            binding_id: default_binding_tls.id.clone(),
-            site_id: default_site.id.clone(),
-        });
-        configuration.sites.push(default_site);
-
-        configuration.bindings.push(default_binding);
-        configuration.bindings.push(default_binding_tls);
-
-        configuration
-    }
-}*/
 }

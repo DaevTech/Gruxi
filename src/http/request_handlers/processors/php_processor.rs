@@ -249,7 +249,7 @@ impl ProcessorTrait for PHPProcessor {
         drop(file_data);
 
         // Now get the IP and port to connect to
-        let managed_systems_manager = get_managed_systems_manager().await.lock().await;
+        let managed_systems_manager = get_managed_systems_manager().await.read().await;
         let connect_ip_and_port_result = self.get_ip_and_port(&managed_systems_manager);
         let connect_ip_and_port = match connect_ip_and_port_result {
             Ok(ip_and_port) => ip_and_port,

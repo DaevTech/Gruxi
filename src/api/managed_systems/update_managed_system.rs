@@ -10,7 +10,7 @@ pub async fn handle(request: &mut GruxiRequest) -> Result<GruxiResponse, GruxiEr
         Ok(system) => system,
         Err(response) => return Ok(response),
     };
-    let result = get_managed_systems_manager().await.lock().await.update_managed_system(&system).await;
+    let result = get_managed_systems_manager().await.write().await.update_managed_system(&system).await;
     if let Err(error) = result {
         return Ok(change_error(error));
     }

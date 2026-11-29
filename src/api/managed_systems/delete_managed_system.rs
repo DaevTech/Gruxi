@@ -9,7 +9,7 @@ pub async fn handle(request: &mut GruxiRequest) -> Result<GruxiResponse, GruxiEr
     let Some(id) = request.get_path().strip_prefix("/api/managed-systems/").filter(|id| !id.is_empty() && !id.contains('/')) else {
         return Ok(json_error(StatusCode::NOT_FOUND, "Managed system not found"));
     };
-    let result = get_managed_systems_manager().await.lock().await.delete_managed_system(id).await;
+    let result = get_managed_systems_manager().await.write().await.delete_managed_system(id).await;
     if let Err(error) = result {
         return Ok(change_error(error));
     }

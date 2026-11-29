@@ -3,7 +3,7 @@ use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{DatabaseError, GruxiErrorKind, ManagedSystemErrorKind};
 use crate::external_connections::managed_system::php_cgi::PhpCgi;
 use crate::external_connections::managed_systems_handler::ManagedSystemsHandler;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{OnceCell, RwLock};
 
 pub struct ManagedSystemsManager {
     handler: ManagedSystemsHandler,
@@ -189,14 +189,14 @@ fn database_query_error(context: &str, error: sqlite::Error) -> GruxiError {
     GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), format!("{}: {}", context, error))
 }
 
-static MANAGED_SYSTEMS_MANAGER: OnceCell<Mutex<ManagedSystemsManager>> = OnceCell::const_new();
+static MANAGED_SYSTEMS_MANAGER: OnceCell<RwLock<ManagedSystemsManager>> = OnceCell::const_new();
 
-pub async fn get_managed_systems_manager() -> &'static Mutex<ManagedSystemsManager> {
+pub async fn get_managed_systems_manager() -> &'static RwLock<ManagedSystemsManager> {
     MANAGED_SYSTEMS_MANAGER
         .get_or_init(|| async {
             let mut manager = ManagedSystemsManager::new();
             manager.initialize().await;
-            Mutex::new(manager)
+            RwLock::new(manager)
         })
         .await
 }

@@ -4,6 +4,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+use dashmap::DashMap;
 use tokio::sync::watch;
 
 use crate::{
@@ -37,7 +38,9 @@ impl SiteRuntime {
 }
 
 pub struct SiteManager {
-    sites: Mutex<HashMap<String, Arc<ArcSwap<SiteRuntime>>>>,
+    sites: DashMap<String, Arc<ArcSwap<SiteRuntime>>>,
+    // Serialize database changes and publication of site and binding snapshots.
+    update_lock: Mutex<()>,
     binding_to_sites_lookup: ArcSwap<HashMap<String, Vec<Arc<ArcSwap<SiteRuntime>>>>>,
     changes: watch::Sender<u64>,
 }
@@ -45,7 +48,8 @@ pub struct SiteManager {
 impl SiteManager {
     pub fn new() -> Self {
         let site_manager = SiteManager {
-            sites: Mutex::new(HashMap::new()),
+            sites: DashMap::new(),
+            update_lock: Mutex::new(()),
             binding_to_sites_lookup: ArcSwap::from_pointee(HashMap::new()),
             changes: watch::channel(0).0,
         };
@@ -53,17 +57,7 @@ impl SiteManager {
     }
 
     pub fn get_sites(&self) -> Vec<Site> {
-        let sites = match self.sites.lock() {
-            Ok(sites) => sites,
-            Err(_) => panic!("Failed to lock site manager sites"),
-        };
-        let mut return_sites = Vec::new();
-        for slot in sites.values() {
-            let site_runtime = slot.load_full();
-            // You can perform any additional checks or operations on each site here if needed
-            return_sites.push(site_runtime.site.clone());
-        }
-        return_sites
+        self.sites.iter().map(|slot| slot.load_full().site.clone()).collect()
     }
 
     pub fn create_site(&self, site: Site) -> Result<(), GruxiError> {
@@ -75,14 +69,14 @@ impl SiteManager {
     }
 
     fn change_site(&self, site: Site, create: bool) -> Result<(), GruxiError> {
-        let mut sites = self.sites.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
+        let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
 
-        self.change_site_in_connection(&mut sites, site, create)?;
+        self.change_site_in_connection(&self.sites, site, create)?;
         self.notify_change();
         Ok(())
     }
 
-    fn change_site_in_connection(&self, sites: &mut HashMap<String, Arc<ArcSwap<SiteRuntime>>>, site: Site, create: bool) -> Result<(), GruxiError> {
+    fn change_site_in_connection(&self, sites: &DashMap<String, Arc<ArcSwap<SiteRuntime>>>, site: Site, create: bool) -> Result<(), GruxiError> {
         // If creating a new site, ensure it doesn't already exist in the current sites map
         if create && sites.contains_key(&site.id) {
             return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Site(SiteError::Conflict)));
@@ -125,12 +119,12 @@ impl SiteManager {
     }
 
     pub fn delete_site(&self, id: &str) -> Result<(), GruxiError> {
-        let mut sites = self.sites.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
+        let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
         let connection = get_database_connection().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ConnectionFailed), e))?;
-        self.delete_site_in_connection(&connection, &mut sites, id)
+        self.delete_site_in_connection(&connection, &self.sites, id)
     }
 
-    fn delete_site_in_connection(&self, connection: &sqlite::Connection, sites: &mut HashMap<String, Arc<ArcSwap<SiteRuntime>>>, id: &str) -> Result<(), GruxiError> {
+    fn delete_site_in_connection(&self, connection: &sqlite::Connection, sites: &DashMap<String, Arc<ArcSwap<SiteRuntime>>>, id: &str) -> Result<(), GruxiError> {
         Site::delete(connection, id)?;
         sites.remove(id);
         Ok(())
@@ -162,8 +156,7 @@ impl SiteManager {
     }
 
     pub fn get_site_by_id(&self, site_id: &str) -> Result<Arc<SiteRuntime>, GruxiError> {
-        let sites = self.sites.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
-        sites
+        self.sites
             .get(site_id)
             .map(|site| site.load_full())
             .ok_or_else(|| GruxiError::new(GruxiErrorKind::Site(SiteError::NotFound), format!("Site '{}' not found", site_id)))
@@ -187,7 +180,7 @@ impl SiteManager {
     }
 
     pub fn get_binding_ids_for_site(&self, site_id: &str) -> Result<Vec<String>, GruxiError> {
-        let _sites = self.sites.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
+        let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
         let connection = get_database_connection().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ConnectionFailed), e))?;
         Self::binding_ids_in_connection(&connection, site_id)
     }
@@ -209,15 +202,15 @@ impl SiteManager {
     }
 
     pub fn change_relationship(&self, site_id: &str, binding_id: &str, attach: bool) -> Result<(), GruxiError> {
-        let sites = self.sites.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
+        let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
         let connection = get_database_connection().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ConnectionFailed), e))?;
-        self.change_relationship_in_connection(&connection, &sites, site_id, binding_id, attach)
+        self.change_relationship_in_connection(&connection, &self.sites, site_id, binding_id, attach)
     }
 
     fn change_relationship_in_connection(
         &self,
         connection: &sqlite::Connection,
-        sites: &HashMap<String, Arc<ArcSwap<SiteRuntime>>>,
+        sites: &DashMap<String, Arc<ArcSwap<SiteRuntime>>>,
         site_id: &str,
         binding_id: &str,
         attach: bool,
@@ -235,6 +228,7 @@ impl SiteManager {
             drop(exists);
             let site = sites
                 .get(site_id)
+                .map(|site| Arc::clone(site.value()))
                 .ok_or_else(|| GruxiError::new(GruxiErrorKind::Internal("site missing from runtime"), site_id.to_string()))?;
             let sql = if attach {
                 "INSERT INTO binding_sites (binding_id, site_id) VALUES (?, ?) ON CONFLICT(binding_id, site_id) DO NOTHING"
@@ -249,7 +243,7 @@ impl SiteManager {
             if attach {
                 let entries = lookup.entry(binding_id.to_string()).or_default();
                 if !entries.iter().any(|entry| entry.load().site.id == site_id) {
-                    entries.push(Arc::clone(site));
+                    entries.push(site);
                 }
             } else if let Some(entries) = lookup.get_mut(binding_id) {
                 entries.retain(|entry| entry.load().site.id != site_id);
@@ -262,7 +256,7 @@ impl SiteManager {
     }
 
     pub fn delete_binding(&self, binding: &Binding) -> Result<(), GruxiError> {
-        let _sites = self.sites.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
+        let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
         binding.delete()?;
         let mut lookup = (**self.binding_to_sites_lookup.load()).clone();
         lookup.remove(&binding.id);
@@ -272,9 +266,10 @@ impl SiteManager {
     }
 
     pub fn record_generated_tls_paths(&self, original: &Arc<SiteRuntime>, is_admin: bool, cert_path: &str, key_path: &str) -> Result<(), GruxiError> {
-        let sites = self.sites.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
-        let slot = sites
+        let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
+        let slot = self.sites
             .get(&original.site.id)
+            .map(|slot| Arc::clone(slot.value()))
             .ok_or_else(|| GruxiError::new(GruxiErrorKind::Internal("site missing from runtime"), original.site.id.clone()))?;
         if !Arc::ptr_eq(&slot.load_full(), original) {
             return Err(GruxiError::new(GruxiErrorKind::Internal("site changed during certificate generation"), original.site.id.clone()));
@@ -342,10 +337,7 @@ impl SiteManager {
         for mut site in sites {
             site.init();
             let site_runtime = SiteRuntime::new(site);
-            self.sites
-                .get_mut()
-                .map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?
-                .insert(site_runtime.site.id.clone(), Arc::new(ArcSwap::new(Arc::new(site_runtime))));
+            self.sites.insert(site_runtime.site.id.clone(), Arc::new(ArcSwap::new(Arc::new(site_runtime))));
         }
 
         // Now we load the binding<>site relationship, so we known which requests should be routed to which site
@@ -380,9 +372,9 @@ impl SiteManager {
     fn add_site_relationships(&mut self, relationships: Vec<BindingSiteRelationship>) {
         let mut lookup = (**self.binding_to_sites_lookup.load()).clone();
         for rel in relationships {
-            if let Some(site_runtime) = self.sites.get_mut().expect("site manager lock poisoned").get(&rel.site_id) {
+            if let Some(site_runtime) = self.sites.get(&rel.site_id) {
                 // Found the binding's associated site,
-                lookup.entry(rel.binding_id.clone()).or_default().push(Arc::clone(site_runtime));
+                lookup.entry(rel.binding_id.clone()).or_default().push(Arc::clone(site_runtime.value()));
             } else {
                 warn!("Binding with ID {} has no associated site with ID {} - skipping", rel.binding_id, rel.site_id);
             }
@@ -422,12 +414,61 @@ mod tests {
     use super::*;
     use crate::database::database_schema::DatabaseSchema;
 
+    #[test]
+    fn site_reads_do_not_wait_for_update_lock() {
+        let manager = Arc::new(SiteManager::new());
+        let site = Site::new();
+        let id = site.id.clone();
+        manager.sites.insert(id.clone(), Arc::new(ArcSwap::from_pointee(SiteRuntime::new(site))));
+        let guard = manager.update_lock.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&manager);
+        let handle = std::thread::spawn(move || {
+            sender.send((reader.get_site_by_id(&id).is_ok(), reader.get_sites().len())).unwrap();
+        });
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        drop(guard);
+        handle.join().unwrap();
+        assert_eq!(result.unwrap(), (true, 1));
+    }
+
+    #[test]
+    fn relationship_changes_share_runtime_slots_and_leave_failed_writes_unpublished() {
+        let connection = sqlite::open(":memory:").unwrap();
+        for sql in DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
+        connection.execute("INSERT INTO bindings (id, ip, port) VALUES ('binding-1', '127.0.0.1', 1234)").unwrap();
+        connection.execute("INSERT INTO sites (id, hostnames) VALUES ('site-1', 'example.com')").unwrap();
+
+        let manager = SiteManager::new();
+        let mut site = Site::new();
+        site.id = "site-1".into();
+        let slot = Arc::new(ArcSwap::from_pointee(SiteRuntime::new(site.clone())));
+        manager.sites.insert(site.id.clone(), Arc::clone(&slot));
+
+        manager.change_relationship_in_connection(&connection, &manager.sites, "site-1", "binding-1", true).unwrap();
+        manager.change_relationship_in_connection(&connection, &manager.sites, "site-1", "binding-1", true).unwrap();
+        assert_eq!(manager.get_sites_for_binding("binding-1").len(), 1);
+        site.is_enabled = false;
+        slot.store(Arc::new(SiteRuntime::new(site)));
+        assert!(!manager.get_sites_for_binding("binding-1")[0].site.is_enabled);
+
+        connection.execute("CREATE TRIGGER reject_detach BEFORE DELETE ON binding_sites BEGIN SELECT RAISE(FAIL, 'rejected'); END").unwrap();
+        assert!(manager.change_relationship_in_connection(&connection, &manager.sites, "site-1", "binding-1", false).is_err());
+        assert_eq!(manager.get_sites_for_binding("binding-1").len(), 1);
+        assert_eq!(SiteManager::binding_ids_in_connection(&connection, "site-1").unwrap(), vec!["binding-1"]);
+        connection.execute("DROP TRIGGER reject_detach").unwrap();
+        manager.change_relationship_in_connection(&connection, &manager.sites, "site-1", "binding-1", false).unwrap();
+        assert!(manager.get_sites_for_binding("binding-1").is_empty());
+    }
+
     #[tokio::test]
     async fn binding_lookup_shares_site_updates() {
         let mut manager = SiteManager::new();
         let site = Site::new();
         let site_id = site.id.clone();
-        manager.sites.get_mut().unwrap().insert(site_id.clone(), Arc::new(ArcSwap::new(Arc::new(SiteRuntime::new(site)))));
+        manager.sites.insert(site_id.clone(), Arc::new(ArcSwap::new(Arc::new(SiteRuntime::new(site)))));
         manager.add_site_relationships(vec![
             BindingSiteRelationship {
                 binding_id: "first".into(),
@@ -444,9 +485,9 @@ mod tests {
         ]);
 
         assert!(!manager.binding_to_sites_lookup.load().contains_key("missing"));
-        let mut updated_site = manager.sites.lock().unwrap()[&site_id].load().site.clone();
+        let mut updated_site = manager.sites.get(&site_id).unwrap().load().site.clone();
         updated_site.is_enabled = false;
-        manager.sites.lock().unwrap()[&site_id].store(Arc::new(SiteRuntime::new(updated_site)));
+        manager.sites.get(&site_id).unwrap().store(Arc::new(SiteRuntime::new(updated_site)));
 
         for binding_id in ["first", "second"] {
             let lookup = manager.binding_to_sites_lookup.load();
@@ -466,25 +507,25 @@ mod tests {
             connection.execute(sql).unwrap();
         }
         let manager = SiteManager::new();
-        let mut sites = manager.sites.lock().unwrap();
+        let sites = &manager.sites;
         let mut site = Site::new();
         let mut handler = RequestHandler::new();
         handler.processor = Processor::Static(StaticFileProcessor::new("./www-default".into(), vec![]));
         handler.name = "before".into();
         site.request_handlers.push(handler);
-        manager.change_site_in_connection(&mut sites, site.clone(), true).unwrap();
-        let original = sites[&site.id].load_full();
+        manager.change_site_in_connection(sites, site.clone(), true).unwrap();
+        let original = sites.get(&site.id).unwrap().load_full();
         site.request_handlers[0].name = "after".into();
-        manager.change_site_in_connection(&mut sites, site.clone(), false).unwrap();
-        let updated = sites[&site.id].load_full();
+        manager.change_site_in_connection(sites, site.clone(), false).unwrap();
+        let updated = sites.get(&site.id).unwrap().load_full();
         assert_eq!(original.site.request_handlers[0].name, "before");
         assert_eq!(updated.site.request_handlers[0].name, "after");
         assert!(Arc::ptr_eq(&original.processors, &updated.processors));
         if let Processor::Static(processor) = &mut site.request_handlers[0].processor {
             processor.web_root = "./www-testing".into();
         }
-        manager.change_site_in_connection(&mut sites, site.clone(), false).unwrap();
-        assert!(!Arc::ptr_eq(&updated.processors, &sites[&site.id].load_full().processors));
+        manager.change_site_in_connection(sites, site.clone(), false).unwrap();
+        assert!(!Arc::ptr_eq(&updated.processors, &sites.get(&site.id).unwrap().load_full().processors));
     }
 
     #[tokio::test]
@@ -525,10 +566,10 @@ mod tests {
         let mut updated = manager.get_site_for_request("binding-1", "example.com").unwrap().site.clone();
         updated.hostnames = vec!["changed.example".into()];
         {
-            let mut sites = manager.sites.lock().unwrap();
-            manager.change_site_in_connection(&mut sites, updated.clone(), false).unwrap();
+            let sites = &manager.sites;
+            manager.change_site_in_connection(sites, updated.clone(), false).unwrap();
             assert!(matches!(
-                manager.delete_site_in_connection(&connection, &mut sites, "site-1"),
+                manager.delete_site_in_connection(&connection, sites, "site-1"),
                 Err(GruxiError {
                     kind: GruxiErrorKind::Site(SiteError::Referenced),
                     ..
@@ -555,15 +596,15 @@ mod tests {
             .unwrap();
         let mut site = load_sites_from_db(&connection).unwrap().remove(0);
         site.hostnames = vec!["changed.example".into()];
-        let mut sites = manager.sites.lock().unwrap();
+        let sites = &manager.sites;
         assert!(matches!(
-            manager.change_site_in_connection(&mut sites, site, false),
+            manager.change_site_in_connection(sites, site, false),
             Err(GruxiError {
                 kind: GruxiErrorKind::Database(DatabaseError::QueryFailed),
                 ..
             })
         ));
-        assert_eq!(sites["site-1"].load().site.hostnames, vec!["example.com"]);
+        assert_eq!(sites.get("site-1").unwrap().load().site.hostnames, vec!["example.com"]);
         assert_eq!(load_sites_from_db(&connection).unwrap()[0].hostnames, vec!["example.com"]);
     }
 
@@ -581,9 +622,9 @@ mod tests {
         let manager = SiteManager::new();
 
         {
-            let sites = manager.sites.lock().unwrap();
+            let sites = &manager.sites;
             for binding in ["binding-1", "binding-1", "binding-2"] {
-                manager.change_relationship_in_connection(&connection, &sites, "site-1", binding, true).unwrap();
+                manager.change_relationship_in_connection(&connection, sites, "site-1", binding, true).unwrap();
             }
         }
         assert_eq!(SiteManager::binding_ids_in_connection(&connection, "site-1").unwrap(), vec!["binding-1", "binding-2"]);
@@ -594,12 +635,12 @@ mod tests {
         assert_eq!(reloaded.get_site_for_request("binding-2", "example.com").unwrap().site.id, "site-1");
 
         {
-            let sites = manager.sites.lock().unwrap();
+            let sites = &manager.sites;
             for _ in 0..2 {
-                manager.change_relationship_in_connection(&connection, &sites, "site-1", "binding-1", false).unwrap();
+                manager.change_relationship_in_connection(&connection, sites, "site-1", "binding-1", false).unwrap();
             }
-            assert!(manager.change_relationship_in_connection(&connection, &sites, "site-1", "missing", true).is_err());
-            assert!(manager.change_relationship_in_connection(&connection, &sites, "missing", "binding-2", true).is_err());
+            assert!(manager.change_relationship_in_connection(&connection, sites, "site-1", "missing", true).is_err());
+            assert!(manager.change_relationship_in_connection(&connection, sites, "missing", "binding-2", true).is_err());
         }
         assert!(manager.get_site_for_request("binding-1", "example.com").is_err());
         assert_eq!(manager.get_site_for_request("binding-2", "example.com").unwrap().site.id, "site-1");
@@ -619,8 +660,8 @@ mod tests {
         connection
             .execute("CREATE TRIGGER reject_relation BEFORE INSERT ON binding_sites BEGIN SELECT RAISE(FAIL, 'rejected'); END")
             .unwrap();
-        let sites = manager.sites.lock().unwrap();
-        assert!(manager.change_relationship_in_connection(&connection, &sites, "site-1", "binding-1", true).is_err());
+        let sites = &manager.sites;
+        assert!(manager.change_relationship_in_connection(&connection, sites, "site-1", "binding-1", true).is_err());
         assert!(manager.get_sites_for_binding("binding-1").is_empty());
         assert!(SiteManager::binding_ids_in_connection(&connection, "site-1").unwrap().is_empty());
     }

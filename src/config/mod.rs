@@ -8,7 +8,6 @@ pub mod gzip;
 pub mod server_settings;
 pub mod core;
 pub mod load_configuration;
-pub mod save_configuration;
 pub mod admin_portal;
 pub mod tls_settings;
 pub mod http_caching;

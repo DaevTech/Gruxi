@@ -2,7 +2,7 @@ use crate::config::binding::{DEFAULT_BINDING_ID, DEFAULT_TLS_BINDING_ID};
 use crate::config::binding_site_relation::BindingSiteRelationship;
 use crate::config::request_handler::{Processor, RequestHandler};
 use crate::core::database_connection::get_database_connection;
-use crate::database::data::site_db::{load_sites_from_db, save_site_to_db};
+use crate::database::data::site_db::{delete_site_handlers, load_sites_from_db, save_site_handlers, save_site_to_db};
 use crate::error;
 use crate::error::{
     gruxi_error::GruxiError,
@@ -296,8 +296,8 @@ impl Site {
             if !create && !exists {
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Site(SiteError::NotFound)));
             }
-            crate::config::save_configuration::delete_site_handlers(&connection, &self.id).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
-            crate::config::save_configuration::save_site_handlers(&connection, self).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
+            delete_site_handlers(&connection, &self.id).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
+            save_site_handlers(&connection, self).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
             save_site_to_db(self, &connection).map_err(|e| database_error("Failed to save site", e))
         })
     }
@@ -333,7 +333,7 @@ impl Site {
             if referenced().map_err(|e| database_error("Failed to check site relationships", e))? {
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Site(SiteError::Referenced)));
             }
-            crate::config::save_configuration::delete_site_handlers(connection, id).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
+            delete_site_handlers(connection, id).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
             let delete = || -> Result<(), sqlite::Error> {
                 let mut statement = connection.prepare("DELETE FROM sites WHERE id = ?")?;
                 statement.bind((1, id))?;
