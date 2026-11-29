@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createResourceApi, createSiteBindingApi, globalConfiguration, loadEditorResources, saveEditorResources, saveResourceChanges } from './resourceApi.js';
+import { coreApi, createResourceApi, createSiteBindingApi, loadEditorResources, saveEditorResources, saveResourceChanges } from './resourceApi.js';
 
 const resource = (id, value = id) => ({ id, value });
 const relation = (site_id, binding_id) => ({ site_id, binding_id });
@@ -21,7 +21,7 @@ test('editor loads resources without prefetching site relationships', async () =
     globalThis.fetch = async (path, init) => {
         calls.push([path, init.method]);
         const responses = {
-            '/config': { core: { enabled: true }, bindings: [resource('stale')], sites: [resource('stale')], binding_sites: [], php_cgi_handlers: [resource('stale')] },
+            '/api/core': { enabled: true },
             '/api/bindings': [resource('binding')],
             '/api/sites': [resource('site')],
             '/api/managed-systems': [resource('managed-system')],
@@ -35,12 +35,33 @@ test('editor loads resources without prefetching site relationships', async () =
         assert.deepEqual(result.config.php_cgi_handlers, [resource('managed-system')]);
         assert.deepEqual(result.config.sites, [resource('site')]);
         assert.deepEqual(result.config.binding_sites, []);
-        assert.deepEqual(globalConfiguration(result.config), { core: { enabled: true } });
+        assert.deepEqual(result.config.core, { enabled: true });
         assert.deepEqual(calls, [
-            ['/config', 'GET'], ['/api/bindings', 'GET'], ['/api/sites', 'GET'], ['/api/managed-systems', 'GET'],
+            ['/api/core', 'GET'], ['/api/bindings', 'GET'], ['/api/sites', 'GET'], ['/api/managed-systems', 'GET'],
         ]);
     } finally {
         globalThis.fetch = originalFetch;
+    }
+});
+
+test('core updates use PUT and return the saved settings or report errors', async () => {
+    const originalFetch = globalThis.fetch;
+    const originalDocument = globalThis.document;
+    globalThis.document = { cookie: '__Host-gruxi_admin_csrf=token' };
+    globalThis.fetch = async (path, init) => {
+        assert.equal(path, '/api/core');
+        assert.equal(init.method, 'PUT');
+        assert.equal(init.headers.get('X-CSRF-Token'), 'token');
+        assert.deepEqual(JSON.parse(init.body), { enabled: false });
+        return { ok: true, json: async () => ({ enabled: false }) };
+    };
+    try {
+        assert.deepEqual(await coreApi.update({ enabled: false }), { enabled: false });
+        globalThis.fetch = async () => ({ ok: false, status: 400, json: async () => ({ error: 'Invalid core settings' }) });
+        await assert.rejects(coreApi.update({ enabled: false }), /Invalid core settings/);
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.document = originalDocument;
     }
 });
 

@@ -48,6 +48,9 @@ impl ServerSettings {
             if !pattern.starts_with('.') {
                 errors.push(format!("Blocked file pattern must start with a dot: {}", pattern));
             }
+            if pattern.contains(',') {
+                errors.push("List entries cannot contain commas".to_string());
+            }
         }
 
         // Check max connection duration, should be atleast 10 seconds

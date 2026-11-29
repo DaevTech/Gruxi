@@ -1,5 +1,4 @@
 use crate::config::binding::Binding;
-use crate::config::core::Core;
 use crate::config::request_handler::{Processor, RequestHandler};
 use crate::config::site::HeaderKV;
 use crate::config::site::Site;
@@ -78,101 +77,6 @@ fn save_static_file_processor(connection: &Connection, processor: &StaticFilePro
             processor.web_root_index_file_list.join(",").replace("'", "''")
         ))
         .map_err(|e| format!("Failed to insert static file processor: {}", e))?;
-
-    Ok(())
-}
-
-fn save_core_config(connection: &Connection, core: &Core) -> Result<(), String> {
-    // Save caching settings
-    save_server_settings(connection, "caching_is_short_lived_caches_allowed", &core.caching.is_short_lived_caches_allowed.to_string())?;
-
-    // Save file cache settings
-    save_server_settings(connection, "file_cache_is_enabled", &core.file_cache.is_enabled.to_string())?;
-    save_server_settings(connection, "file_cache_cache_item_size", &core.file_cache.cache_item_size.to_string())?;
-    save_server_settings(connection, "file_cache_cache_max_size_per_file", &core.file_cache.cache_max_size_per_file.to_string())?;
-    save_server_settings(connection, "file_cache_max_item_lifetime", &core.file_cache.max_item_lifetime.to_string())?;
-
-    // Save gzip settings
-    save_server_settings(connection, "gzip_is_enabled", &core.gzip.is_enabled.to_string())?;
-    save_server_settings(connection, "gzip_compressible_content_types", &core.gzip.compressible_content_types.join(","))?;
-
-    // Save server settings
-    save_server_settings(connection, "max_connection_duration_seconds", &core.server_settings.max_connection_duration_seconds.to_string())?;
-    save_server_settings(connection, "max_body_size", &core.server_settings.max_body_size.to_string())?;
-    save_server_settings(connection, "blocked_file_patterns", &core.server_settings.blocked_file_patterns.join(","))?;
-
-    // Save admin portal settings
-    save_server_settings(connection, "admin_portal_domain_name", &core.admin_portal.domain_name.to_string())?;
-
-    save_server_settings(connection, "admin_portal_tls_automatic_enabled", &core.admin_portal.tls_automatic_enabled.to_string())?;
-    if let Some(cert_path) = &core.admin_portal.tls_certificate_path {
-        save_server_settings(connection, "admin_portal_tls_certificate_path", cert_path)?;
-    } else {
-        save_server_settings(connection, "admin_portal_tls_certificate_path", "")?;
-    }
-    if let Some(key_path) = &core.admin_portal.tls_key_path {
-        save_server_settings(connection, "admin_portal_tls_key_path", key_path)?;
-    } else {
-        save_server_settings(connection, "admin_portal_tls_key_path", "")?;
-    }
-    if let Some(token) = &core.telemetry.bearer_token {
-        save_server_settings(connection, "telemetry_bearer_token", token)?;
-    } else {
-        save_server_settings(connection, "telemetry_bearer_token", "")?;
-    }
-
-    save_server_settings(connection, "admin_portal_allow_unauthenticated_access", &core.admin_portal.allow_unauthenticated_access.to_string())?;
-
-    // Save TLS settings
-    save_server_settings(connection, "tls_account_email", &core.tls_settings.account_email)?;
-    save_server_settings(connection, "tls_use_staging_server", &core.tls_settings.use_staging_server.to_string())?;
-
-    // Save HTTP caching settings
-    save_server_settings(connection, "http_caching_enabled_caching", &core.http_caching.enabled_caching.to_string())?;
-
-    // Save logging settings
-    save_server_settings(connection, "logging_log_rotation_enabled", &core.logging.log_rotation_enabled.to_string())?;
-    save_server_settings(connection, "logging_rotate_by_size", &core.logging.rotate_by_size.to_string())?;
-    save_server_settings(connection, "logging_max_log_file_size_mb", &core.logging.max_log_file_size_mb.to_string())?;
-    save_server_settings(connection, "logging_rotate_by_time", &core.logging.rotate_by_time.to_string())?;
-    save_server_settings(connection, "logging_log_time_rotation_type", &core.logging.log_time_rotation_type)?;
-    save_server_settings(connection, "logging_delete_old_logs", &core.logging.delete_old_logs.to_string())?;
-    save_server_settings(connection, "logging_max_log_age_days", &core.logging.max_log_age_days.to_string())?;
-
-    Ok(())
-}
-
-fn save_server_settings(connection: &Connection, key: &str, value: &str) -> Result<(), String> {
-    // check if it is insert or update
-    let mut statement = connection
-        .prepare(format!("SELECT COUNT(*) FROM server_settings WHERE setting_key = '{}'", key.replace("'", "''")))
-        .map_err(|e| format!("Failed to prepare server settings query: {}", e))?;
-    let exists = match statement.next().map_err(|e| format!("Failed to execute server settings query: {}", e))? {
-        State::Row => {
-            let count: i64 = statement.read(0).map_err(|e| format!("Failed to read count: {}", e))?;
-            count > 0
-        }
-        State::Done => false,
-    };
-    drop(statement);
-
-    if exists {
-        connection
-            .execute(format!(
-                "UPDATE server_settings SET setting_value = '{}' WHERE setting_key = '{}'",
-                value.replace("'", "''"),
-                key.replace("'", "''")
-            ))
-            .map_err(|e| format!("Failed to update server setting {}: {}", key, e))?;
-    } else {
-        connection
-            .execute(format!(
-                "INSERT INTO server_settings (setting_key, setting_value) VALUES ('{}', '{}')",
-                key.replace("'", "''"),
-                value.replace("'", "''")
-            ))
-            .map_err(|e| format!("Failed to insert/update server setting {}: {}", key, e))?;
-    }
 
     Ok(())
 }

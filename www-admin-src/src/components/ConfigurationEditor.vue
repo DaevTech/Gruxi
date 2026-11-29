@@ -1,7 +1,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue';
 import { apiFetch } from '../api';
-import { createResourceApi, createSiteBindingApi, globalConfiguration, loadEditorResources, saveEditorResources } from '../resourceApi';
+import { coreApi, createResourceApi, createSiteBindingApi, loadEditorResources, saveEditorResources } from '../resourceApi';
 import TagInput from './TagInput.vue';
 
 // Define props
@@ -210,49 +210,18 @@ const saveConfiguration = async () => {
             },
         });
 
-        if (JSON.stringify(globalConfiguration(originalConfig.value)) === JSON.stringify(globalConfiguration(config.value))) {
+        if (JSON.stringify(originalConfig.value.core) === JSON.stringify(config.value.core)) {
             successMessage.value = 'Bindings, managed systems, sites, and site associations saved and applied.';
             setTimeout(() => { successMessage.value = ''; }, 10000);
             return;
         }
 
-        const response = await apiFetch('/config/editor', {
-            method: 'POST',
-            body: JSON.stringify(globalConfiguration(config.value)),
-        });
-
-        const responseData = await response.json().catch(() => ({}));
-
-        if (response.ok) {
-            // Apply the sanitized configuration returned from the server
-            if (!responseData.configuration) throw new Error('Server did not return the saved configuration');
-            const saved = globalConfiguration(responseData.configuration);
-            originalConfig.value = { ...copy(saved), sites: originalConfig.value.sites, binding_sites: originalConfig.value.binding_sites };
-            config.value = { ...saved, sites: config.value.sites, binding_sites: config.value.binding_sites };
-            successMessage.value = responseData.message || 'Configuration saved successfully!';
-            saveErrorMessage.value = ''; // Clear any previous save errors
-            saveErrors.value = [];
-            setTimeout(() => {
-                successMessage.value = '';
-            }, 10000); // Show for 10 seconds since restart might be required
-        } else {
-            // Handle different types of errors - DON'T reset config, keep user's changes
-            if (response.status === 400) {
-                // Validation error
-                const rawErrors = responseData?.errors;
-                const normalizedErrors = Array.isArray(rawErrors) ? rawErrors : typeof rawErrors === 'string' ? [rawErrors] : [];
-
-                saveErrors.value = normalizedErrors.map((err) => String(err).trim()).filter((err) => err.length > 0);
-
-                // Prefer the top-level message; fall back to the first error string.
-                saveErrorMessage.value = responseData?.error || saveErrors.value[0] || 'Configuration validation failed';
-            } else if (response.status === 401) {
-                saveErrorMessage.value = 'Authentication required. Please log in again.';
-            } else {
-                saveErrorMessage.value = responseData?.error || 'Failed to save configuration';
-            }
-            successMessage.value = ''; // Clear success message if there's an error
-        }
+        const saved = await coreApi.update(config.value.core);
+        if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Server did not return the saved core settings');
+        originalConfig.value.core = copy(saved);
+        config.value.core = saved;
+        successMessage.value = 'Configuration saved. Some settings may require a restart.';
+        setTimeout(() => { successMessage.value = ''; }, 10000);
     } catch (err) {
         console.error('Config saving error:', err);
         successMessage.value = ''; // Clear success message if there's an error

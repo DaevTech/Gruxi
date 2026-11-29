@@ -25,9 +25,12 @@ async fn editor_save_preserves_api_resources_and_applies_new_site_processor() {
     }
 
     let client = ApiClient::login().await;
-    let config = client.get("/config").await.json;
-    for field in ["bindings", "sites", "binding_sites"] {
-        assert!(config.get(field).is_none(), "/config returned {field}");
+    let response = client.get("/api/core").await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let config = response.json;
+    for (method, path) in [("GET", "/config"), ("POST", "/config"), ("POST", "/config/editor")] {
+        let response = client.request(method, path, Some(&config)).await;
+        assert_eq!(response.status, 404, "{method} {path}: {}", response.body);
     }
     let root = WebRoot(std::env::temp_dir().join(format!("gruxi-editor-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir(&root.0).unwrap();
@@ -50,30 +53,34 @@ async fn editor_save_preserves_api_resources_and_applies_new_site_processor() {
     assert_eq!(client.put(&relationship, None).await.status, 200);
     let port = binding.payload["port"].as_u64().unwrap() as u16;
 
-    let original_gzip = config["core"]["gzip"]["is_enabled"].as_bool().unwrap();
-    let mut legacy = config.clone();
-    legacy["request_handlers"] = json!([]);
-    assert_eq!(client.post("/config/editor", Some(&legacy)).await.status, 400);
-    for (path, gzip_enabled) in [("/config", !original_gzip), ("/config/editor", original_gzip)] {
-        let mut stale = config.clone();
-        stale["core"]["gzip"]["is_enabled"] = json!(gzip_enabled);
-        stale["bindings"] = json!([]);
-        stale["sites"] = json!([]);
-        stale["binding_sites"] = json!([]);
-        let response = client.post(path, Some(&stale)).await;
+    let original_gzip = config["gzip"]["is_enabled"].as_bool().unwrap();
+    assert_eq!(client.request_raw("PUT", "/api/core", "{ not json").await.status, 400);
+    let mut invalid = config.clone();
+    invalid["file_cache"]["cache_item_size"] = json!(0);
+    assert_eq!(client.put("/api/core", Some(&invalid)).await.status, 400);
+    invalid = config.clone();
+    invalid["gzip"]["compressible_content_types"] = json!(["text/html,application/json"]);
+    assert_eq!(client.put("/api/core", Some(&invalid)).await.status, 400);
+    invalid = config.clone();
+    invalid["server_settings"]["blocked_file_patterns"] = json!([".php,.secret"]);
+    assert_eq!(client.put("/api/core", Some(&invalid)).await.status, 400);
+    invalid = config.clone();
+    invalid["admin_portal"]["is_enabled"] = json!(!config["admin_portal"]["is_enabled"].as_bool().unwrap());
+    assert_eq!(client.put("/api/core", Some(&invalid)).await.status, 400);
+    assert_eq!(client.get("/api/core").await.json, config);
+    assert_eq!(client.without_csrf().put("/api/core", Some(&config)).await.status, 403);
+    for gzip_enabled in [!original_gzip, original_gzip] {
+        let mut updated = config.clone();
+        updated["gzip"]["is_enabled"] = json!(gzip_enabled);
+        let response = client.put("/api/core", Some(&updated)).await;
         assert_eq!(response.status, 200, "{}", response.body);
-        for field in ["bindings", "sites", "binding_sites"] {
-            assert!(response.json["configuration"].get(field).is_none(), "{path} returned {field}");
-        }
-        assert_eq!(client.get("/config").await.json["core"]["gzip"]["is_enabled"], json!(gzip_enabled));
+        assert_eq!(response.json["gzip"]["is_enabled"], json!(gzip_enabled));
+        assert_eq!(client.get("/api/core").await.json["gzip"]["is_enabled"], json!(gzip_enabled));
         assert_eq!(client.get(site.path()).await.json, site.payload);
         assert_eq!(client.get(binding.path()).await.json, binding.payload);
         assert_eq!(client.get(&format!("{}/bindings", site.path())).await.json, json!([binding.id]));
     }
 
-    let response = client.post("/config/editor", Some(&config)).await;
-    assert_eq!(response.status, 200, "{}", response.body);
-    assert!(response.json["configuration"].get("sites").is_none());
     assert_eq!(client.get(&format!("{}/bindings", site.path())).await.json, json!([binding.id]));
     let response = request_site(port, "example.com").await;
     assert!(response.starts_with("HTTP/1.1 200"), "{}", response);
@@ -90,6 +97,4 @@ async fn editor_save_preserves_api_resources_and_applies_new_site_processor() {
     assert_eq!(client.delete(&relationship).await.status, 200);
     assert_eq!(client.delete(binding.path()).await.status, 200);
     assert_eq!(client.delete(site.path()).await.status, 200);
-    let current = client.get("/config").await.json;
-    assert_eq!(client.post("/config/editor", Some(&current)).await.status, 200);
 }

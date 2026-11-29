@@ -6,7 +6,6 @@ use tokio::io::AsyncWriteExt;
 use crate::logging::logging_util::sanitize_log_entry;
 
 pub struct BufferedLog {
-    capacity: u64,
     log_file_path: PathBuf,
     sender: Sender<String>,
     receiver: Receiver<String>,
@@ -16,7 +15,6 @@ impl BufferedLog {
     pub fn new(full_file_path: String, capacity: u64) -> Self {
         let (sender, receiver) = bounded(capacity as usize);
         let buffered_log = BufferedLog {
-            capacity,
             log_file_path: PathBuf::from(&full_file_path),
             sender,
             receiver,

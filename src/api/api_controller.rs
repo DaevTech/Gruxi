@@ -23,6 +23,14 @@ pub async fn handle_routes(gruxi_request: &mut GruxiRequest, path: &str) -> Resu
         Err(response) => return Ok(response),
     }
 
+    if path == "/api/core" {
+        return match method {
+            "GET" => crate::api::core::get_core::handle().await,
+            "PUT" => crate::api::core::update_core::handle(gruxi_request).await,
+            _ => Err(no_route_matched()),
+        };
+    }
+
     if path == "/api/bindings" || path.starts_with("/api/bindings/") {
         return match method {
             "GET" => get_bindings::handle(gruxi_request).await,

@@ -1,4 +1,5 @@
 use crate::config::binding::{DEFAULT_BINDING_ID, DEFAULT_TLS_BINDING_ID};
+use crate::config::binding_site_relation::BindingSiteRelationship;
 use crate::config::request_handler::{Processor, RequestHandler};
 use crate::core::database_connection::get_database_connection;
 use crate::database::data::site_db::{load_sites_from_db, save_site_to_db};
@@ -406,23 +407,9 @@ pub fn save_default_site() {
         return;
     }
 
-    // Attach the default site to the default bindings
-    let connection = match get_database_connection() {
-        Ok(connection) => connection,
-        Err(e) => {
-            error!("Failed to get database connection to save default site relationships: {}", e);
-            return;
-        }
-    };
     for binding_id in [DEFAULT_BINDING_ID, DEFAULT_TLS_BINDING_ID] {
-        let result = connection.prepare("INSERT INTO binding_sites (binding_id, site_id) VALUES (?, ?) ON CONFLICT(binding_id, site_id) DO NOTHING").and_then(|mut statement| {
-            statement.bind((1, binding_id))?;
-            statement.bind((2, default_site.id.as_str()))?;
-            statement.next().map(|_| ())
-        });
-        if let Err(e) = result {
-            error!("Failed to save default site relationship to binding {}: {}", binding_id, e);
-        }
+        let binding_site_relationship = BindingSiteRelationship::new(binding_id.to_string(), default_site.id.clone());
+        let _ = binding_site_relationship.save();
     }
 }
 

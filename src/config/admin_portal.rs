@@ -53,6 +53,11 @@ impl AdminPortal {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
+        let enabled_by_command_line = !crate::core::command_line_args::cmd_disable_admin_portal();
+        if self.is_enabled != enabled_by_command_line {
+            errors.push("Admin portal enabled state is controlled by the command line".to_string());
+        }
+
         let app_paths = get_app_paths();
 
         // Validate domain_name if tls_automatic_enabled

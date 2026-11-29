@@ -36,15 +36,18 @@ export const createSiteBindingApi = () => {
     };
 };
 
-export const globalConfiguration = ({ bindings, sites, binding_sites, php_cgi_handlers, ...settings }) => settings;
+export const coreApi = {
+    get: () => request('/api/core', 'GET'),
+    update: (core) => request('/api/core', 'PUT', core),
+};
 
 export const loadEditorResources = async (bindingApi, siteApi, managedSystemApi) => {
-    const [settings, bindings, sites, managedSystems] = await Promise.all([request('/config', 'GET'), bindingApi.list(), siteApi.list(), managedSystemApi.list()]);
-    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Invalid configuration response');
+    const [core, bindings, sites, managedSystems] = await Promise.all([coreApi.get(), bindingApi.list(), siteApi.list(), managedSystemApi.list()]);
+    if (!core || typeof core !== 'object' || Array.isArray(core)) throw new Error('Invalid core settings response');
     if (!Array.isArray(bindings)) throw new Error('Invalid bindings response');
     if (!Array.isArray(sites)) throw new Error('Invalid sites response');
     if (!Array.isArray(managedSystems)) throw new Error('Invalid managed systems response');
-    return { config: { ...globalConfiguration(settings), sites, binding_sites: [], php_cgi_handlers: managedSystems }, bindings };
+    return { config: { core, sites, binding_sites: [], php_cgi_handlers: managedSystems }, bindings };
 };
 
 const saveItem = async (path, method, item) => {

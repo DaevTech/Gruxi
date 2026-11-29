@@ -1,6 +1,4 @@
 use crate::admin_portal::login_rate_limiter::get_login_rate_limiter;
-use crate::config::configuration::Configuration;
-use crate::config::core::Core;
 use crate::config::site::Site;
 use crate::core::admin_user::{LoginRequest, Session, authenticate_user, change_user_password, create_session, create_unauthenticated_admin_session, invalidate_session, verify_session_token};
 use crate::core::monitoring::get_monitoring_state;
@@ -25,7 +23,6 @@ use tokio::fs::read_to_string;
 use uuid::Uuid;
 
 use std::fs::{metadata, read_dir};
-use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -37,34 +34,6 @@ const ADMIN_SESSION_COOKIE_NAME: &str = "__Host-gruxi_admin_session";
 const ADMIN_CSRF_COOKIE_NAME: &str = "__Host-gruxi_admin_csrf";
 const ADMIN_CSRF_HEADER_NAME: &str = "X-CSRF-Token";
 const ADMIN_COOKIE_MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
-
-#[derive(Serialize, Deserialize)]
-struct AdminConfiguration {
-    version: i32,
-    core: Core,
-}
-
-impl From<Configuration> for AdminConfiguration {
-    fn from(config: Configuration) -> Self {
-        Self {
-            version: config.version,
-            core: config.core,
-        }
-    }
-}
-
-impl From<AdminConfiguration> for Configuration {
-    fn from(config: AdminConfiguration) -> Self {
-        Self {
-            version: config.version,
-            bindings: Vec::new(),
-            sites: Vec::new(),
-            binding_sites: Vec::new(),
-            core: config.core,
-            php_cgi_handlers: Vec::new(),
-        }
-    }
-}
 
 pub async fn handle_api_routes(gruxi_request: &mut GruxiRequest, site: &Site, _binding_runtime: &Arc<BindingRuntime>) -> Result<GruxiResponse, GruxiError> {
     let path = gruxi_request.get_path();
@@ -94,12 +63,6 @@ pub async fn handle_api_routes(gruxi_request: &mut GruxiRequest, site: &Site, _b
         handle_logout_request(gruxi_request, site).await
     } else if path_cleaned == "/basic" && method == "GET" {
         admin_get_basic_data_endpoint(gruxi_request, site).await
-    } else if path_cleaned == "/config" && method == "GET" {
-        admin_get_configuration_endpoint(gruxi_request, site).await
-    } else if path_cleaned == "/config" && method == "POST" {
-        admin_post_configuration_endpoint(gruxi_request, site).await
-    } else if path_cleaned == "/config/editor" && method == "POST" {
-        admin_post_configuration_endpoint(gruxi_request, site).await
     } else if path_cleaned == "/monitoring" && method == "GET" {
         admin_monitoring_endpoint(gruxi_request, site).await
     } else if path_cleaned == "/healthcheck" && method == "GET" {
@@ -259,48 +222,6 @@ pub async fn handle_logout_request(gruxi_request: &mut GruxiRequest, _admin_site
     }
 }
 
-pub async fn admin_get_configuration_endpoint(gruxi_request: &mut GruxiRequest, _admin_site: &Site) -> Result<GruxiResponse, GruxiError> {
-    // Check authentication first
-    match require_authentication(gruxi_request).await {
-        Ok(Some(_session)) => {
-            // User is authenticated, proceed with getting configuration
-            debug!("User authenticated, retrieving configuration");
-        }
-        Ok(None) => {
-            // This shouldn't happen as require_authentication returns error for None
-            let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::UNAUTHORIZED.as_u16(), bytes::Bytes::from(r#"{"error": "Authentication required"}"#));
-            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-            return Ok(response);
-        }
-        Err(auth_response) => {
-            // Authentication failed, return the auth error response
-            return Ok(auth_response);
-        }
-    }
-
-    // Get configuration
-    let core_config = get_configuration_manager().get_core().load();
-    let core_config_clone = core_config.clone();
-    let core_raw = core_config_clone.deref();
-
-    let json_config = match serde_json::to_string_pretty(core_raw) {
-        Ok(json) => json,
-        Err(e) => {
-            error!("Failed to serialize configuration: {}", e);
-            let mut response = GruxiResponse::new_with_bytes(
-                hyper::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                bytes::Bytes::from(r#"{"error": "Failed to serialize configuration"}"#),
-            );
-            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-            return Ok(response);
-        }
-    };
-
-    let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::OK.as_u16(), bytes::Bytes::from(json_config));
-    response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-    Ok(response)
-}
-
 pub async fn admin_post_configuration_reload(gruxi_request: &mut GruxiRequest, _admin_site: &Site) -> Result<GruxiResponse, GruxiError> {
     // Check authentication first
     match require_authenticated_action(gruxi_request).await {
@@ -340,135 +261,6 @@ pub async fn admin_post_configuration_reload(gruxi_request: &mut GruxiRequest, _
     let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::OK.as_u16(), bytes::Bytes::from(success_response.to_string()));
     response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
     Ok(response)
-}
-
-pub async fn admin_post_configuration_endpoint(gruxi_request: &mut GruxiRequest, _admin_site: &Site) -> Result<GruxiResponse, GruxiError> {
-    // Check if this is a POST request
-    if gruxi_request.get_http_method() != "POST" {
-        trace!("Request with invalid method: {}", gruxi_request.get_http_method());
-        let response = GruxiResponse::new_empty_with_status(hyper::StatusCode::METHOD_NOT_ALLOWED.as_u16());
-        return Ok(response);
-    }
-
-    // Check authentication first
-    match require_authenticated_action(gruxi_request).await {
-        Ok(Some(_session)) => {
-            debug!("User authenticated for configuration update");
-        }
-        Ok(None) => {
-            let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::UNAUTHORIZED.as_u16(), bytes::Bytes::from(r#"{"error": "Authentication required"}"#));
-            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-            return Ok(response);
-        }
-        Err(auth_response) => {
-            return Ok(auth_response);
-        }
-    }
-
-    // Read the request body
-    if gruxi_request.get_body_size() == 0 {
-        let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::BAD_REQUEST.as_u16(), bytes::Bytes::from(r#"{"error": "Empty request body"}"#));
-        response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-        return Ok(response);
-    }
-    let body_bytes = gruxi_request.get_body_bytes().await;
-
-    let value: serde_json::Value = match serde_json::from_slice(&body_bytes) {
-        Ok(value) => value,
-        Err(error) => return Ok(crate::api::common::json_error(hyper::StatusCode::BAD_REQUEST, &format!("Invalid JSON format: {}", error))),
-    };
-
-    let core_config = match serde_json::from_value::<Core>(value) {
-        Ok(config) => config,
-        Err(e) => {
-            error!("Failed to parse JSON: {}", e);
-            let error_response = serde_json::json!({
-                "error": "Invalid JSON format",
-                "details": e.to_string()
-            });
-
-            let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::BAD_REQUEST.as_u16(), bytes::Bytes::from(error_response.to_string()));
-            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-            return Ok(response);
-        }
-    };
-
-    /*
-    // Save the configuration
-    let result = save_configuration_preserving_resources(&mut configuration);
-    match result {
-        Ok(true) => {
-            info!("Configuration updated successfully");
-
-            // Serialize the sanitized configuration to return to the client
-            let config_json = match serde_json::to_value(AdminConfiguration::from(configuration)) {
-                Ok(json) => json,
-                Err(e) => {
-                    error!("Failed to serialize updated configuration: {}", e);
-
-                    let mut response = GruxiResponse::new_with_bytes(
-                        hyper::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        bytes::Bytes::from(r#"{"error": "Configuration saved but failed to serialize response"}"#),
-                    );
-                    response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-                    return Ok(response);
-                }
-            };
-
-            let message = "Configuration saved. Site processor changes are applied; other settings may require a restart.";
-            let success_response = serde_json::json!({
-                "success": true,
-                "message": message,
-                "configuration": config_json
-            });
-
-            let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::OK.as_u16(), bytes::Bytes::from(success_response.to_string()));
-            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-            Ok(response)
-        }
-        Ok(false) => {
-            info!("Configuration save requested, but no changes detected");
-
-            // Even if no changes were made, return the current configuration
-            let config_json = match serde_json::to_value(AdminConfiguration::from(configuration)) {
-                Ok(json) => json,
-                Err(e) => {
-                    error!("Failed to serialize configuration: {}", e);
-                    let mut response = GruxiResponse::new_with_bytes(
-                        hyper::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        bytes::Bytes::from(r#"{"error": "Failed to serialize configuration response"}"#),
-                    );
-                    response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-                    return Ok(response);
-                }
-            };
-
-            let success_response = serde_json::json!({
-                "success": true,
-                "message": "Configuration is up to date. No changes were needed.",
-                "configuration": config_json
-            });
-
-            let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::OK.as_u16(), bytes::Bytes::from(success_response.to_string()));
-            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-            Ok(response)
-        }
-        Err(validation_errors) => {
-            info!("Configuration validation failed: {}", validation_errors.join("; "));
-            let error_response = serde_json::json!({
-                "errors": validation_errors
-            });
-
-            let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::BAD_REQUEST.as_u16(), bytes::Bytes::from(error_response.to_string()));
-            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-            Ok(response)
-        }
-    }
-    */
-
-    let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::BAD_REQUEST.as_u16(), bytes::Bytes::from(r#"{"error": "TODO"}"#));
-    response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-    return Ok(response);
 }
 
 // Helper function to extract session token from request

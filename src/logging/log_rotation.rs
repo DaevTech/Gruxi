@@ -5,8 +5,7 @@ use std::{path::PathBuf, sync::OnceLock};
 use tokio::select;
 
 pub struct LogRotation {
-    log_thread: tokio::task::JoinHandle<()>,
-    core_config: Arc<ArcSwap<Core>>,
+    _log_thread: tokio::task::JoinHandle<()>,
 }
 
 impl LogRotation {
@@ -19,8 +18,7 @@ impl LogRotation {
         let log_dir = app_paths.logs_dir.clone();
 
         LogRotation {
-            log_thread: tokio::spawn(Self::do_rotation_wait(Arc::clone(&core), log_dir)),
-            core_config: core,
+            _log_thread: tokio::spawn(Self::do_rotation_wait(Arc::clone(&core), log_dir)),
         }
     }
 

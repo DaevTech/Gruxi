@@ -48,6 +48,9 @@ impl Gzip {
             if content_type.trim().is_empty() {
                 errors.push(format!("Content type {} cannot be empty", content_type_idx + 1));
             }
+            if content_type.contains(',') {
+                errors.push("List entries cannot contain commas".to_string());
+            }
 
             // Basic validation for content type format
             if !content_type.contains('/') && !content_type.ends_with('/') {
