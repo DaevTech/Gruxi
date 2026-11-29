@@ -71,12 +71,13 @@ impl SiteManager {
     fn change_site(&self, site: Site, create: bool) -> Result<(), GruxiError> {
         let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
 
-        self.change_site_in_connection(&self.sites, site, create)?;
+        let connection = get_database_connection().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ConnectionFailed), e))?;
+        self.change_site_in_connection(&connection, &self.sites, site, create)?;
         self.notify_change();
         Ok(())
     }
 
-    fn change_site_in_connection(&self, sites: &DashMap<String, Arc<ArcSwap<SiteRuntime>>>, site: Site, create: bool) -> Result<(), GruxiError> {
+    fn change_site_in_connection(&self, connection: &sqlite::Connection, sites: &DashMap<String, Arc<ArcSwap<SiteRuntime>>>, site: Site, create: bool) -> Result<(), GruxiError> {
         // If creating a new site, ensure it doesn't already exist in the current sites map
         if create && sites.contains_key(&site.id) {
             return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Site(SiteError::Conflict)));
@@ -109,7 +110,7 @@ impl SiteManager {
 
         // Create a new SiteRuntime instance with the site and its processors
         let runtime = SiteRuntime { site, processors };
-        runtime.site.save(create)?;
+        runtime.site.save_in_connection(connection, create)?;
         if let Some(slot) = sites.get(&runtime.site.id) {
             slot.store(Arc::new(runtime));
         } else {
@@ -414,6 +415,16 @@ mod tests {
     use super::*;
     use crate::database::database_schema::DatabaseSchema;
 
+    fn manager_from_connection(connection: &sqlite::Connection) -> SiteManager {
+        let mut manager = SiteManager::new();
+        for site in load_sites_from_db(connection).unwrap() {
+            manager.sites.insert(site.id.clone(), Arc::new(ArcSwap::from_pointee(SiteRuntime::new(site))));
+        }
+        let relationships = manager.get_sites_bindings_from_db(connection).unwrap();
+        manager.add_site_relationships(relationships);
+        manager
+    }
+
     #[test]
     fn site_reads_do_not_wait_for_update_lock() {
         let manager = Arc::new(SiteManager::new());
@@ -513,10 +524,10 @@ mod tests {
         handler.processor = Processor::Static(StaticFileProcessor::new("./www-default".into(), vec![]));
         handler.name = "before".into();
         site.request_handlers.push(handler);
-        manager.change_site_in_connection(sites, site.clone(), true).unwrap();
+        manager.change_site_in_connection(&connection, sites, site.clone(), true).unwrap();
         let original = sites.get(&site.id).unwrap().load_full();
         site.request_handlers[0].name = "after".into();
-        manager.change_site_in_connection(sites, site.clone(), false).unwrap();
+        manager.change_site_in_connection(&connection, sites, site.clone(), false).unwrap();
         let updated = sites.get(&site.id).unwrap().load_full();
         assert_eq!(original.site.request_handlers[0].name, "before");
         assert_eq!(updated.site.request_handlers[0].name, "after");
@@ -524,7 +535,7 @@ mod tests {
         if let Processor::Static(processor) = &mut site.request_handlers[0].processor {
             processor.web_root = "./www-testing".into();
         }
-        manager.change_site_in_connection(sites, site.clone(), false).unwrap();
+        manager.change_site_in_connection(&connection, sites, site.clone(), false).unwrap();
         assert!(!Arc::ptr_eq(&updated.processors, &sites.get(&site.id).unwrap().load_full().processors));
     }
 
@@ -561,13 +572,13 @@ mod tests {
         connection.execute("INSERT INTO sites (id, hostnames) VALUES ('site-1', 'example.com')").unwrap();
         connection.execute("INSERT INTO binding_sites (binding_id, site_id) VALUES ('binding-1', 'site-1')").unwrap();
 
-        let manager = SiteManager::new();
+        let manager = manager_from_connection(&connection);
 
         let mut updated = manager.get_site_for_request("binding-1", "example.com").unwrap().site.clone();
         updated.hostnames = vec!["changed.example".into()];
         {
             let sites = &manager.sites;
-            manager.change_site_in_connection(sites, updated.clone(), false).unwrap();
+            manager.change_site_in_connection(&connection, sites, updated.clone(), false).unwrap();
             assert!(matches!(
                 manager.delete_site_in_connection(&connection, sites, "site-1"),
                 Err(GruxiError {
@@ -589,7 +600,7 @@ mod tests {
             connection.execute(sql).unwrap();
         }
         connection.execute("INSERT INTO sites (id, hostnames) VALUES ('site-1', 'example.com')").unwrap();
-        let manager = SiteManager::new();
+        let manager = manager_from_connection(&connection);
 
         connection
             .execute("CREATE TRIGGER reject_update BEFORE UPDATE ON sites BEGIN SELECT RAISE(FAIL, 'rejected'); END")
@@ -598,7 +609,7 @@ mod tests {
         site.hostnames = vec!["changed.example".into()];
         let sites = &manager.sites;
         assert!(matches!(
-            manager.change_site_in_connection(sites, site, false),
+            manager.change_site_in_connection(&connection, sites, site, false),
             Err(GruxiError {
                 kind: GruxiErrorKind::Database(DatabaseError::QueryFailed),
                 ..
@@ -619,7 +630,7 @@ mod tests {
             .execute("INSERT INTO bindings (id, ip, port) VALUES ('binding-1', '127.0.0.1', 1234), ('binding-2', '127.0.0.1', 1235)")
             .unwrap();
         connection.execute("INSERT INTO sites (id, hostnames) VALUES ('site-1', 'example.com')").unwrap();
-        let manager = SiteManager::new();
+        let manager = manager_from_connection(&connection);
 
         {
             let sites = &manager.sites;
@@ -630,7 +641,7 @@ mod tests {
         assert_eq!(SiteManager::binding_ids_in_connection(&connection, "site-1").unwrap(), vec!["binding-1", "binding-2"]);
         assert_eq!(manager.get_sites_for_binding("binding-1").len(), 1);
         assert_eq!(manager.get_site_for_request("binding-1", "example.com").unwrap().site.id, "site-1");
-        let reloaded = SiteManager::new();
+        let reloaded = manager_from_connection(&connection);
 
         assert_eq!(reloaded.get_site_for_request("binding-2", "example.com").unwrap().site.id, "site-1");
 
@@ -655,7 +666,7 @@ mod tests {
         }
         connection.execute("INSERT INTO bindings (id, ip, port) VALUES ('binding-1', '127.0.0.1', 1234)").unwrap();
         connection.execute("INSERT INTO sites (id, hostnames) VALUES ('site-1', 'example.com')").unwrap();
-        let manager = SiteManager::new();
+        let manager = manager_from_connection(&connection);
 
         connection
             .execute("CREATE TRIGGER reject_relation BEFORE INSERT ON binding_sites BEGIN SELECT RAISE(FAIL, 'rejected'); END")

@@ -12,6 +12,7 @@ pub struct BufferedLog {
 }
 
 impl BufferedLog {
+    /// Use a file path; the file is opened or created when buffered entries are flushed.
     pub fn new(full_file_path: String, capacity: u64) -> Self {
         let (sender, receiver) = bounded(capacity as usize);
         let buffered_log = BufferedLog {
@@ -84,21 +85,18 @@ impl BufferedLog {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_buffered_log_new_path_is_directory() {
-        let log = BufferedLog::new("./temp_test_data/".to_string(), 100);
-        assert!(log.log_file_path.ends_with("logfile.log"));
-    }
-
-    #[test]
-    fn test_buffered_log_check_log_created() {
-        let log = BufferedLog::new("./temp_test_data/test_access.log".to_string(), 100);
-        assert!(log.log_file_path.exists());
-        assert!(log.log_file_path.is_file());
-        let log_str = std::fs::read_to_string(&log.log_file_path);
-        match log_str {
-            Ok(s) => assert!(s.is_empty()),
-            Err(e) => panic!("Failed to read created log file: {}", e),
-        }
+    #[tokio::test]
+    async fn test_buffered_log_creates_file_on_flush() {
+        let dir = std::env::temp_dir().join(format!("gruxi-buffered-log-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("access.log");
+        let log = BufferedLog::new(path.to_string_lossy().into_owned(), 100);
+        assert_eq!(log.log_file_path, path);
+        assert!(!path.exists());
+        log.add_log("entry".to_string());
+        log.flush(true).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "entry\n");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

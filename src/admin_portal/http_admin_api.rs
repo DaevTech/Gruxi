@@ -4,7 +4,6 @@ use crate::core::admin_user::{LoginRequest, Session, authenticate_user, change_u
 use crate::core::monitoring::get_monitoring_state;
 use crate::core::operation_mode::{get_operation_mode_as_string, is_valid_operation_mode, set_new_operation_mode};
 use crate::core::running_state_manager::get_running_state_manager;
-use crate::core::triggers::get_trigger_handler;
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{AdminApiError, GruxiErrorKind};
 use crate::file::app_paths::get_app_paths;
@@ -69,8 +68,6 @@ pub async fn handle_api_routes(gruxi_request: &mut GruxiRequest, site: &Site, _b
         admin_healthcheck_endpoint(gruxi_request, site).await
     } else if (path_cleaned == "/logs" || path_cleaned.starts_with("/logs/")) && method == "GET" {
         admin_logs_endpoint(gruxi_request, site).await
-    } else if (path_cleaned == "/configuration/reload") && method == "POST" {
-        admin_post_configuration_reload(gruxi_request, site).await
     } else if path_cleaned == "/operation-mode" && method == "GET" {
         admin_get_operation_mode_endpoint(gruxi_request, site).await
     } else if path_cleaned == "/operation-mode" && method == "POST" {
@@ -220,47 +217,6 @@ pub async fn handle_logout_request(gruxi_request: &mut GruxiRequest, _admin_site
         clear_admin_auth_cookies(gruxi_request, &mut response)?;
         Ok(response)
     }
-}
-
-pub async fn admin_post_configuration_reload(gruxi_request: &mut GruxiRequest, _admin_site: &Site) -> Result<GruxiResponse, GruxiError> {
-    // Check authentication first
-    match require_authenticated_action(gruxi_request).await {
-        Ok(Some(_session)) => {
-            // User is authenticated, proceed with reloading configuration
-            debug!("User authenticated, reloading configuration");
-        }
-        Ok(None) => {
-            // This shouldn't happen as require_authentication returns error for None
-            let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::UNAUTHORIZED.as_u16(), bytes::Bytes::from(r#"{"error": "Authentication required"}"#));
-            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-            return Ok(response);
-        }
-        Err(auth_response) => {
-            // Authentication failed, return the auth error response
-            return Ok(auth_response);
-        }
-    }
-
-    tokio::spawn(async {
-        // Wait 500ms, to let the API response complete
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-        // Trigger the configuration cache reload
-        let triggers = get_trigger_handler();
-        triggers.run_trigger("refresh_cached_configuration").await;
-        triggers.run_trigger("reload_configuration").await;
-    });
-
-    info!("Configuration reload triggered by admin user");
-
-    let success_response = serde_json::json!({
-        "success": true,
-        "message": "Configuration reload initiated. Server is restarting..."
-    });
-
-    let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::OK.as_u16(), bytes::Bytes::from(success_response.to_string()));
-    response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-    Ok(response)
 }
 
 // Helper function to extract session token from request

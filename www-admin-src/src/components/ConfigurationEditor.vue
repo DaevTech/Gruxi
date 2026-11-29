@@ -95,57 +95,6 @@ const loadConfiguration = async () => {
     }
 };
 
-// Configuration reload state
-const isReloading = ref(false);
-const showReloadModal = ref(false);
-const reloadError = ref('');
-
-// Reload configuration (server restart)
-const showReloadConfirmation = () => {
-    showReloadModal.value = true;
-};
-
-const hideReloadConfirmation = () => {
-    showReloadModal.value = false;
-};
-
-const confirmReloadConfiguration = async () => {
-    isReloading.value = true;
-    reloadError.value = '';
-    showReloadModal.value = false;
-
-    const maxRetries = 5;
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-        try {
-            const response = await apiFetch('/configuration/reload', {
-                method: 'POST',
-            });
-
-            if (response.ok) {
-                successMessage.value = 'Configuration reload initiated. The server is restarting...';
-                setTimeout(() => {
-                    window.location.reload();
-                }, 3000);
-                isReloading.value = false;
-                return;
-            } else {
-                const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
-                reloadError.value = errorData.error || 'Failed to reload configuration';
-            }
-        } catch (err) {
-            console.error(`Config reload error (attempt ${attempt}/${maxRetries}):`, err);
-            reloadError.value = 'Network error while reloading configuration';
-        }
-
-        if (attempt < maxRetries) {
-            await new Promise((resolve) => setTimeout(resolve, 1000));
-        }
-    }
-
-    showReloadModal.value = true;
-    isReloading.value = false;
-};
-
 // Save configuration
 const saveConfiguration = async () => {
     isSaving.value = true;
@@ -702,11 +651,6 @@ onMounted(() => {
                     <span v-else>Save Configuration</span>
                 </button>
                 <button v-if="hasUnsavedChanges" @click="resetChanges" class="reset-button" :disabled="isSaving || isLoadingSiteBindings">Reset Changes</button>
-                <button @click="showReloadConfirmation" class="reload-button" :disabled="isReloading || isSaving">
-                    <span v-if="isReloading">Reloading...</span>
-                    <span v-else>Reload Configuration</span>
-                </button>
-
                 <button v-if="!inline" @click="emit('close')" class="close-button">Close</button>
             </div>
         </div>
@@ -760,11 +704,6 @@ onMounted(() => {
                         <span v-else>Save Configuration</span>
                     </button>
                     <button v-if="hasUnsavedChanges" @click="resetChanges" class="reset-button top" :disabled="isSaving || isLoadingSiteBindings">Reset Changes</button>
-                    <button @click="showReloadConfirmation" class="reload-button top" :disabled="isReloading || isSaving">
-                        <span v-if="isReloading">Reloading...</span>
-                        <span v-else>Reload Config</span>
-                    </button>
-
                     <!-- Unsaved changes indicator -->
                     <div v-if="hasUnsavedChanges" class="changes-indicator-top">You have unsaved changes</div>
                 </div>
@@ -1727,64 +1666,6 @@ onMounted(() => {
             </div>
         </div>
 
-        <!-- Reload Configuration Modal -->
-        <div v-if="showReloadModal" class="modal-overlay" @click="hideReloadConfirmation">
-            <div class="modal-content" @click.stop>
-                <div class="modal-header">
-                    <h3>Reload Configuration</h3>
-                    <button @click="hideReloadConfirmation" class="modal-close-button">×</button>
-                </div>
-
-                <div class="modal-body">
-                    <div v-if="reloadError" class="modal-error">
-                        <div class="error-icon">❌</div>
-                        <div>
-                            <strong>Reload Failed</strong>
-                            <p>{{ reloadError }}</p>
-                        </div>
-                    </div>
-
-                    <div v-else class="modal-warning">
-                        <div class="warning-icon">⚠️</div>
-                        <div>
-                            <strong>Are you sure you want to reload the configuration?</strong>
-                            <p>This action will:</p>
-                            <ul>
-                                <li>Restart the server with the current saved configuration</li>
-                                <li>Disconnect all active connections</li>
-                            </ul>
-                            <p class="warning-note">Make sure you have saved your configuration changes before reloading!</p>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="modal-footer">
-                    <div v-if="reloadError" class="modal-actions-error">
-                        <button @click="hideReloadConfirmation" class="modal-button secondary">Close</button>
-                        <button
-                            @click="
-                                () => {
-                                    reloadError = '';
-                                    confirmReloadConfiguration();
-                                }
-                            "
-                            class="modal-button danger"
-                            :disabled="isReloading"
-                        >
-                            <span v-if="isReloading">Reloading...</span>
-                            <span v-else>Try Again</span>
-                        </button>
-                    </div>
-                    <div v-else class="modal-actions">
-                        <button @click="hideReloadConfirmation" class="modal-button secondary">Cancel</button>
-                        <button @click="confirmReloadConfiguration" class="modal-button danger" :disabled="isReloading">
-                            <span v-if="isReloading">Reloading...</span>
-                            <span v-else>Reload Configuration</span>
-                        </button>
-                    </div>
-                </div>
-            </div>
-        </div>
     </div>
 </template>
 
@@ -2081,40 +1962,6 @@ hr {
     box-shadow: 0 4px 8px rgba(245, 158, 11, 0.3);
 }
 
-.reload-button {
-    padding: 0.75rem 1.5rem;
-    background: linear-gradient(135deg, #8b5cf6, #7c3aed);
-    color: white;
-    border: none;
-    border-radius: 8px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.2s ease;
-    box-shadow: 0 2px 4px rgba(139, 92, 246, 0.2);
-}
-
-.reload-button.top {
-    padding: 0.625rem 1.25rem;
-    font-size: 0.875rem;
-    box-shadow: 0 1px 3px rgba(139, 92, 246, 0.2);
-    background: linear-gradient(135deg, #7c3aed, #6d28d9);
-}
-
-.reload-button:disabled {
-    background: #9ca3af;
-    cursor: not-allowed;
-    box-shadow: none;
-}
-
-.reload-button:not(:disabled):hover {
-    transform: translateY(-2px);
-    box-shadow: 0 8px 16px rgba(139, 92, 246, 0.3);
-}
-
-.reload-button.top:not(:disabled):hover {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(139, 92, 246, 0.2);
-}
 
 .close-button {
     padding: 0.75rem 1.5rem;

@@ -116,6 +116,7 @@ impl AccessLogBuffer {
             ));
         }
 
+        let log_file_path = log_path_buf.to_string_lossy().into_owned();
         self.site_log_full_paths.insert(site_id.to_string(), log_file_path.clone());
 
         // Update the buffered log for this site ID if it exists otherwise create it
@@ -204,4 +205,28 @@ pub fn get_access_logging() -> &'static Arc<AccessLogBuffer> {
         tokio::spawn(AccessLogBuffer::start_flushing_thread(access_log_buffer_arc.clone()));
         access_log_buffer_arc
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn directory_log_path_writes_to_site_file_on_create_and_update() {
+        let dir = std::env::temp_dir().join(format!("gruxi-access-log-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let buffer = AccessLogBuffer::new();
+        let directory = dir.to_string_lossy();
+        for entry in ["first", "second"] {
+            buffer.update_site_log_path("site", &directory).unwrap();
+            let log = buffer.buffered_logs.get("site").unwrap();
+            log.add_log(entry.to_string());
+            log.flush(true).await;
+        }
+        let path = dir.join("site.log");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        assert_eq!(PathBuf::from(buffer.site_log_full_paths.get("site").unwrap().as_str()), path);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 }

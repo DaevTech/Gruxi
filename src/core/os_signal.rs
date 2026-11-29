@@ -29,14 +29,6 @@ async fn handle_unix_signals() -> Result<(), Box<dyn std::error::Error>> {
                 triggers.run_trigger("shutdown").await;
             }
         } => {},
-        _ = async {
-            loop {
-                sighup.recv().await;
-                let triggers = get_trigger_handler();
-                info!("Reload configuration signal received, starting reload process");
-                triggers.run_trigger("reload_configuration").await;
-            }
-        } => {},
     };
 
     Ok(())

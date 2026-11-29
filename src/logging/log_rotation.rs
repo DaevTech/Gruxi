@@ -48,6 +48,20 @@ impl LogRotation {
             return;
         }
 
+        let max_age = if logging_config.rotate_by_time {
+            match logging_config.log_time_rotation_type.as_str() {
+                "daily" => Some(1),
+                "weekly" => Some(7),
+                "monthly" => Some(30),
+                _ => {
+                    warn!("Invalid log time rotation type: {} - Skipping time-based rotation", logging_config.log_time_rotation_type);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // Read the files in the log directory
         let read_dir_result = tokio::fs::read_dir(log_dir).await;
         let mut read_dir = match read_dir_result {
@@ -113,28 +127,19 @@ impl LogRotation {
             }
 
             // Second up, we check if we need to rotate by age
-            if logging_config.rotate_by_time {
+            if let Some(max_age) = max_age {
                 let created_time = match metadata.created() {
                     Ok(t) => t,
-                    Err(_) => {
-                        // Created is not support, so we skip time-based rotation globally and let the user know
-                        warn!("File system does not support created time for log rotation; disabling time-based log rotation");
-                        return;
+                    Err(e) => {
+                        warn!("Failed to get creation time for log file {:?}; skipping time-based rotation: {}", file_path, e);
+                        continue;
                     }
                 };
 
                 let age_duration = chrono::Duration::from_std(std::time::SystemTime::now().duration_since(created_time).unwrap_or_default()).unwrap_or_default();
                 trace!("Log file {:?} age duration: {:?}", entry.path(), age_duration);
 
-                let should_rotate = match logging_config.log_time_rotation_type.as_str() {
-                    "daily" => age_duration.num_days() >= 1,
-                    "weekly" => age_duration.num_days() >= 7,
-                    "monthly" => age_duration.num_days() >= 30,
-                    _ => {
-                        warn!("Invalid log time rotation type: {} - Skipping time-based rotation", logging_config.log_time_rotation_type);
-                        return;
-                    }
-                };
+                let should_rotate = age_duration.num_days() >= max_age;
 
                 if should_rotate {
                     // Perform rotation
@@ -206,12 +211,10 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir() -> PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let dir = PathBuf::from(format!("./temp_test_data/log_rotation_tests_{}", nanos));
-        fs::create_dir_all(&dir).expect("Failed to create temp test directory");
+        let dir = std::env::temp_dir().join(format!("gruxi-log-rotation-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).expect("Failed to create temp test directory");
         dir
     }
 
@@ -296,20 +299,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_perform_rotation_invalid_time_type_disables_time_rotation() {
+    async fn test_invalid_time_type_skips_time_rotation_but_processes_other_files() {
         let temp_dir = make_temp_dir();
         let log_file = temp_dir.join("time.log");
+        let large_log_file = temp_dir.join("large.log");
+        let old_log_file = temp_dir.join("old.rotated.log");
         create_file_with_size(&log_file, 10);
+        create_file_with_size(&large_log_file, 2 * 1024 * 1024);
+        create_file_with_size(&old_log_file, 10);
 
         let mut core = Core::new();
 
         let logging_config = Logging {
             log_rotation_enabled: true,
-            rotate_by_size: false,
+            rotate_by_size: true,
             max_log_file_size_mb: 1,
             rotate_by_time: true,
             log_time_rotation_type: "invalid".to_string(),
-            delete_old_logs: false,
+            delete_old_logs: true,
             max_log_age_days: 0,
         };
         core.logging = logging_config;
@@ -317,8 +324,10 @@ mod tests {
 
         LogRotation::perform_rotation_as_needed(Arc::clone(&core), &temp_dir).await;
 
-        assert!(!core.load().logging.rotate_by_time, "Time-based rotation should be disabled for invalid type");
+        assert!(core.load().logging.rotate_by_time, "Rotation must not mutate the configuration");
         assert!(log_file.exists(), "Log file should remain when time rotation is invalid");
+        assert!(!large_log_file.exists(), "Size-based rotation should still run");
+        assert!(!old_log_file.exists(), "Old rotated logs should still be deleted");
 
         // Clean up directory
         fs::remove_dir_all(&temp_dir).expect("Failed to clean up temp test directory");

@@ -276,7 +276,6 @@ impl Site {
         query().map_err(|e| database_error("Failed to check whether site exists", e))
     }
 
-    /// Check existence and write on the same connection to keep the operation atomic.
     pub fn save(&self, create: bool) -> Result<(), GruxiError> {
         let connection = match get_database_connection() {
             Ok(conn) => conn,
@@ -288,17 +287,22 @@ impl Site {
             }
         };
 
-        site_transaction(&connection, || {
-            let exists = Site::exists(&connection, &self.id)?;
+        self.save_in_connection(&connection, create)
+    }
+
+    /// Check existence and write on the same connection to keep the operation atomic.
+    pub(crate) fn save_in_connection(&self, connection: &Connection, create: bool) -> Result<(), GruxiError> {
+        site_transaction(connection, || {
+            let exists = Site::exists(connection, &self.id)?;
             if create && exists {
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Site(SiteError::Conflict)));
             }
             if !create && !exists {
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Site(SiteError::NotFound)));
             }
-            delete_site_handlers(&connection, &self.id).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
-            save_site_handlers(&connection, self).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
-            save_site_to_db(self, &connection).map_err(|e| database_error("Failed to save site", e))
+            delete_site_handlers(connection, &self.id).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
+            save_site_handlers(connection, self).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
+            save_site_to_db(self, connection).map_err(|e| database_error("Failed to save site", e))
         })
     }
 
@@ -443,23 +447,23 @@ fn test_site_persistence_existence_and_conflicts() {
     site.id = "quoted'id".to_string();
     assert!(!Site::exists(&connection, &site.id).unwrap());
     assert!(matches!(
-        site.save(false),
+        site.save_in_connection(&connection, false),
         Err(GruxiError {
             kind: GruxiErrorKind::Site(SiteError::NotFound),
             ..
         })
     ));
-    site.save(true).unwrap();
+    site.save_in_connection(&connection, true).unwrap();
     assert!(Site::exists(&connection, &site.id).unwrap());
     assert!(matches!(
-        site.save(true),
+        site.save_in_connection(&connection, true),
         Err(GruxiError {
             kind: GruxiErrorKind::Site(SiteError::Conflict),
             ..
         })
     ));
     site.hostnames = vec!["changed.example".to_string()];
-    site.save(false).unwrap();
+    site.save_in_connection(&connection, false).unwrap();
     assert_eq!(load_sites_from_db(&connection).unwrap()[0].hostnames, site.hostnames);
     Site::delete(&connection, &site.id).unwrap();
     assert!(!Site::exists(&connection, &site.id).unwrap());
@@ -489,21 +493,21 @@ fn site_handlers_round_trip_and_save_atomically() {
     };
     let mut site = Site::new();
     site.request_handlers = vec![make_handler("first"), make_handler("second")];
-    site.save(true).unwrap();
+    site.save_in_connection(&connection, true).unwrap();
     let loaded = load_sites_from_db(&connection).unwrap();
     assert_eq!(loaded[0].request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["first", "second"]);
 
     site.request_handlers.reverse();
     site.request_handlers[0].name = "changed".into();
-    site.save(false).unwrap();
+    site.save_in_connection(&connection, false).unwrap();
     let loaded = load_sites_from_db(&connection).unwrap();
     assert_eq!(loaded[0].request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["changed", "first"]);
 
     let mut other = Site::new();
     other.request_handlers.push(make_handler("other"));
-    other.save(true).unwrap();
+    other.save_in_connection(&connection, true).unwrap();
     site.request_handlers.push(other.request_handlers[0].clone());
-    assert!(site.save(false).is_err());
+    assert!(site.save_in_connection(&connection, false).is_err());
     let loaded = load_sites_from_db(&connection).unwrap();
     let saved = loaded.iter().find(|saved| saved.id == site.id).unwrap();
     assert_eq!(saved.request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["changed", "first"]);

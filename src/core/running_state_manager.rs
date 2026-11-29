@@ -20,9 +20,6 @@ impl RunningStateManager {
     pub async fn set_new_running_state(&self) {
         let triggers = crate::core::triggers::get_trigger_handler();
 
-        // cancel current token to notify any tasks depending on it
-        triggers.run_trigger("stop_services").await;
-
         // Give a small delay to allow tasks to notice cancellationd
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 

@@ -1,7 +1,7 @@
 use http::Uri;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio::time::{self, Duration};
 
@@ -69,15 +69,6 @@ async fn load_balancer_task<T: LoadBalancerImpl>(mut lb: T, mut rx: mpsc::Receiv
         }
     };
 
-    let stop_services_token_option = triggers.get_token("stop_services").await;
-    let stop_services_token = match stop_services_token_option {
-        Some(token) => token,
-        None => {
-            error!("Failed to get stop_services token - Could not start load balancer task. Please report a bug");
-            return;
-        }
-    };
-
     loop {
         tokio::select! {
             _ = interval.tick() => {
@@ -97,11 +88,6 @@ async fn load_balancer_task<T: LoadBalancerImpl>(mut lb: T, mut rx: mpsc::Receiv
                 trace!("Shutting down load balancer task because of shutdown trigger");
                 return;
             },
-            _ = stop_services_token.cancelled() => {
-                trace!("Shutting down load balancer task because of stop_services trigger");
-                return;
-
-            }
         }
     }
 }

@@ -131,7 +131,6 @@ post_install_script = "/usr/share/gruxi/rpm/postinst"
 [package.metadata.generate-rpm.requires]
 shadow-utils = "*"
 
-
-# [[bench]]
-# name = "gruxi"
-# harness = false
+#[[bench]]
+#name = "gruxi"
+#harness = false

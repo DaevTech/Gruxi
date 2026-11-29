@@ -402,10 +402,10 @@ mod tests {
             RequestHandler { id: "handler-php".into(), is_enabled: true, name: "PHP".into(), processor: Processor::Php(php), url_match: vec!["*.PHP".into()] },
             RequestHandler { id: "handler-static".into(), is_enabled: true, name: "Static".into(), processor: Processor::Static(static_processor), url_match: vec!["*".into()] },
         ];
-        site.save(true).unwrap();
+        site.save_in_connection(&connection, true).unwrap();
         let mut empty_site = Site::new();
         empty_site.hostnames = vec!["empty.example".into()];
-        empty_site.save(true).unwrap();
+        empty_site.save_in_connection(&connection, true).unwrap();
 
         let loaded = load_sites_from_db(&connection).unwrap();
         let loaded_site = loaded.iter().find(|loaded_site| loaded_site.id == site.id).unwrap();

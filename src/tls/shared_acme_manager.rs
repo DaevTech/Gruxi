@@ -222,7 +222,7 @@ fn collect_acme_domains() -> Result<BTreeSet<String>, Box<dyn std::error::Error 
 }
 
 /// Spawn a background task that drives certificate acquisition and renewal for a single host.
-/// The task stops when its cancellation token is cancelled or on shutdown. It deliberately ignores stop_services,
+/// The task stops when its cancellation token is cancelled or on shutdown.
 /// which fires on every config reload; hosts are reconciled incrementally by initialize_shared_acme_manager instead.
 fn spawn_acme_polling_task(host: String, mut acme_state: rustls_acme::AcmeState<Box<dyn std::fmt::Debug>, Box<dyn std::fmt::Debug>>, cancel_token: CancellationToken, start_delay: Duration) {
     tokio::spawn(async move {
