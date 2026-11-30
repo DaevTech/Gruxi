@@ -1,7 +1,7 @@
 use email_address::{EmailAddress, Options};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TlsSettings {
     pub account_email: String,
     pub use_staging_server: bool,

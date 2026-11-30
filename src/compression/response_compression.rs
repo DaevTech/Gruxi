@@ -1,4 +1,5 @@
-use crate::core::running_state::RunningState;
+use crate::compression::compression_cache::get_compression_cache;
+use crate::file::file_reader_cache::get_file_reader_cache;
 use crate::http::request_response::gruxi_body::GruxiBody::Buffered;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
@@ -9,7 +10,7 @@ use http::HeaderValue;
 use hyper::body::Bytes;
 use std::io::Write;
 
-pub async fn maybe_compress_response(request: &GruxiRequest, response: &mut GruxiResponse, running_state: &RunningState, is_short_lived_caches_allowed: bool) {
+pub async fn maybe_compress_response(request: &GruxiRequest, response: &mut GruxiResponse, is_short_lived_caches_allowed: bool) {
     let mut should_compress = false;
     let content_encoding_header_option = response.headers().get(hyper::header::CONTENT_ENCODING);
     trace!("Checking if response should be compressed. Content-Encoding header: {:?}", content_encoding_header_option);
@@ -50,7 +51,7 @@ pub async fn maybe_compress_response(request: &GruxiRequest, response: &mut Grux
                     content_type_header.to_str().unwrap_or(""),
                     content_length
                 );
-                if running_state.get_file_reader_cache().should_compress(content_type_header.to_str().unwrap_or(""), content_length) {
+                if get_file_reader_cache().should_compress(content_type_header.to_str().unwrap_or(""), content_length) {
                     trace!("Content is eligible for compression, will compress response");
                     should_compress = true;
                 }
@@ -60,13 +61,13 @@ pub async fn maybe_compress_response(request: &GruxiRequest, response: &mut Grux
 
     if should_compress {
         trace!("Compressing response");
-        compress_response(response, running_state, is_short_lived_caches_allowed).await;
+        compress_response(response, is_short_lived_caches_allowed).await;
     }
 }
 
 /// This is only called from maybe_compress_response, which checks if the response is eligible for compression before calling this function.
 /// When file cache is enabled, this is entirely bypassed
-async fn compress_response(response: &mut GruxiResponse, running_state: &RunningState, is_short_lived_caches_allowed: bool) {
+async fn compress_response(response: &mut GruxiResponse, is_short_lived_caches_allowed: bool) {
     // We hit the access counter for this resource, which will help us determine what to keep in the compression cache
     let mut should_cache = false;
 
@@ -79,7 +80,7 @@ async fn compress_response(response: &mut GruxiResponse, running_state: &Running
             trace!("Recorded access for resource ID {}. Hits ceiling: {}", resource_id, hits_ceiling);
             should_cache = hits_ceiling;
 
-            if should_cache && let Some(cached_compressed_response) = running_state.get_compression_cache().get(&resource_id).await {
+            if should_cache && let Some(cached_compressed_response) = get_compression_cache().get(&resource_id).await {
                 trace!("Found cached compressed response for resource ID {}, using cached version", resource_id);
                 response.set_body(Buffered(cached_compressed_response));
                 response.headers_mut().insert("Content-Encoding", HeaderValue::from_static("gzip"));
@@ -103,7 +104,7 @@ async fn compress_response(response: &mut GruxiResponse, running_state: &Running
 
     if should_cache {
         trace!("Caching compressed response for resource ID {}", response.get_resource_id());
-        running_state.get_compression_cache().insert(response.get_resource_id().to_string(), compressed_bytes.clone()).await;
+        get_compression_cache().insert(response.get_resource_id().to_string(), compressed_bytes.clone()).await;
     }
 
     response.set_body(Buffered(compressed_bytes));

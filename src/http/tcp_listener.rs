@@ -237,12 +237,93 @@ where
 
     // Serve the connection and listen for shutdown signals
     let binding_runtime = binding_runtime.clone();
+    let hard_connection_timeout = binding_runtime.config.load().hard_connection_timeout;
     let result = tokio::select! {
-        res = timeout(binding_runtime.config.hard_connection_timeout, binding_runtime.http_builder.serve_connection_with_upgrades(io, svc)) => res,
+        res = timeout(hard_connection_timeout, binding_runtime.http_builder.serve_connection_with_upgrades(io, svc)) => res,
           _ = binding_runtime.stop_binding_token.cancelled() => return,
     };
 
     if result.is_err() {
         trace!("Connection timed out due to hard timeout");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::binding::Binding;
+    use crate::runtime::binding_manager::BindingRuntimeConfiguration;
+    use arc_swap::ArcSwap;
+    use hyper_util::{rt::TokioExecutor, server::conn::auto::Builder};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+
+    struct NotifyingIo {
+        stream: DuplexStream,
+        started: Option<oneshot::Sender<()>>,
+    }
+
+    impl AsyncRead for NotifyingIo {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            if let Some(started) = self.started.take() {
+                let _ = started.send(());
+            }
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for NotifyingIo {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.stream).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    fn start_connection(runtime: Arc<BindingRuntime>) -> (DuplexStream, oneshot::Receiver<()>, tokio::task::JoinHandle<()>) {
+        let (client, server) = tokio::io::duplex(1024);
+        let (started, ready) = oneshot::channel();
+        let io = TokioIo::new(NotifyingIo { stream: server, started: Some(started) });
+        let task = tokio::spawn(serve_connection(io, runtime, Ok("127.0.0.1:12345".parse().unwrap())));
+        (client, ready, task)
+    }
+
+    #[tokio::test]
+    async fn binding_config_updated_timeout_applies_to_new_connections_only() {
+        let runtime = Arc::new(BindingRuntime {
+            binding: Binding::new(),
+            config: ArcSwap::from_pointee(BindingRuntimeConfiguration {
+                hard_connection_timeout: Duration::from_secs(10),
+            }),
+            stop_binding_token: CancellationToken::new(),
+            http_builder: Builder::new(TokioExecutor::new()),
+        });
+
+        let (_old_client, old_ready, mut old_connection) = start_connection(Arc::clone(&runtime));
+        timeout(Duration::from_secs(1), old_ready).await.unwrap().unwrap();
+        runtime.config.store(Arc::new(BindingRuntimeConfiguration {
+            hard_connection_timeout: Duration::from_millis(300),
+        }));
+
+        let (_new_client, new_ready, mut new_connection) = start_connection(Arc::clone(&runtime));
+        timeout(Duration::from_secs(1), new_ready).await.unwrap().unwrap();
+        assert!(timeout(Duration::from_millis(50), &mut new_connection).await.is_err());
+        timeout(Duration::from_secs(2), new_connection).await.unwrap().unwrap();
+        assert!(timeout(Duration::from_millis(100), &mut old_connection).await.is_err());
+
+        runtime.stop_binding_token.cancel();
+        timeout(Duration::from_secs(1), old_connection).await.unwrap().unwrap();
     }
 }

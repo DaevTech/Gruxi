@@ -4,7 +4,7 @@ use qsu::rt::{InitCtx, RunEnv, SvcEvt, TermCtx, TokioServiceHandler};
 use crate::{
     admin_portal::init::initialize_admin_site,
     config::load_configuration,
-    core::{background_tasks::start_background_tasks, operation_mode::get_operation_mode, running_state_manager::get_running_state_manager, triggers::get_trigger_handler},
+    core::{background_tasks::start_background_tasks, operation_mode::get_operation_mode, triggers::get_trigger_handler},
     database::database_schema::initialize_database,
     error::gruxi_error_enums::{GruxiErrorKind, InitAdminPortalError},
     info,
@@ -28,9 +28,6 @@ impl TokioServiceHandler for GruxiService {
         // Start the runtime manager
         let _runtime_manager = get_runtime_manager().await;
         crate::tls::shared_acme_manager::start_acme_reconciliation();
-
-        // Start the running state, which are all the configuration dependent parts
-        let _running_state_manager = get_running_state_manager().await;
 
         let triggers = get_trigger_handler();
         let shutdown_token_trigger_option = triggers.get_trigger("shutdown");

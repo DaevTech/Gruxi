@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{config::site::Site, file::app_paths::get_app_paths};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AdminPortal {
     pub is_enabled: bool,
     pub domain_name: String,

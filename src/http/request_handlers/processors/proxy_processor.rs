@@ -1,5 +1,5 @@
-use crate::core::running_state_manager::get_running_state_manager;
 use crate::error;
+use crate::http::client::http_client::get_http_client;
 use crate::http::request_handlers::processors::load_balancers::load_balancer::get_load_balancer_registry_manager;
 use crate::runtime::binding_manager::BindingRuntime;
 use crate::{
@@ -292,8 +292,7 @@ impl ProcessorTrait for ProxyProcessor {
         };
 
         // Get the client appropriate for TLS verification settings
-        let running_state = get_running_state_manager().await.get_running_state();
-        let client = running_state.get_http_client().get_client(self.verify_tls_certificates);
+        let client = get_http_client().get_client(self.verify_tls_certificates);
 
         // Get the client-side upgrade on the request side
         let client_upgrade = gruxi_request.take_upgrade();

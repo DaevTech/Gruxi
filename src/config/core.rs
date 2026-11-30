@@ -13,7 +13,7 @@ use crate::util::string_manipulation::parse_comma_separated_list;
 use serde::{Deserialize, Serialize};
 use sqlite::Connection;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Core {
     pub caching: Caching,
     pub file_cache: FileCache,

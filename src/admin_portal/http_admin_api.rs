@@ -1,12 +1,13 @@
 use crate::admin_portal::login_rate_limiter::get_login_rate_limiter;
+use crate::compression::compression_cache::get_compression_cache;
 use crate::config::site::Site;
 use crate::core::admin_user::{LoginRequest, Session, authenticate_user, change_user_password, create_session, create_unauthenticated_admin_session, invalidate_session, verify_session_token};
 use crate::core::monitoring::get_monitoring_state;
 use crate::core::operation_mode::{get_operation_mode_as_string, is_valid_operation_mode, set_new_operation_mode};
-use crate::core::running_state_manager::get_running_state_manager;
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{AdminApiError, GruxiErrorKind};
 use crate::file::app_paths::get_app_paths;
+use crate::file::file_reader_cache::get_file_reader_cache;
 use crate::file::normalized_path::NormalizedPath;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
@@ -698,9 +699,8 @@ pub async fn admin_post_cache_clear_endpoint(gruxi_request: &mut GruxiRequest, _
     }
 
     // Clear the file reader cache
-    let running_state = get_running_state_manager().await.get_running_state();
-    running_state.get_file_reader_cache().clear_cache().await;
-    running_state.get_compression_cache().clear_cache().await;
+    get_file_reader_cache().clear_cache().await;
+    get_compression_cache().clear_cache().await;
 
     let return_message = "Caches cleared".to_string();
     let success_response = serde_json::json!({

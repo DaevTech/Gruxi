@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -13,6 +13,7 @@ use crate::{
     warn,
 };
 
+use arc_swap::{ArcSwap, Guard};
 use dashmap::DashMap;
 use hyper::body::Bytes;
 use moka::future::Cache;
@@ -342,5 +343,21 @@ impl FileReaderCache {
         // Cache the computed value for future use
         self.cache_control_header_cache.insert(mime_type.to_string(), control_value.to_string());
         Some(control_value.to_string())
+    }
+}
+
+static FILE_READER_CACHE_SINGLETON: OnceLock<ArcSwap<FileReaderCache>> = OnceLock::new();
+
+fn get_file_reader_cache_static() -> &'static ArcSwap<FileReaderCache> {
+    FILE_READER_CACHE_SINGLETON.get_or_init(|| ArcSwap::from_pointee(FileReaderCache::new()))
+}
+
+pub fn get_file_reader_cache() -> Guard<Arc<FileReaderCache>> {
+    get_file_reader_cache_static().load()
+}
+
+pub fn reload_file_reader_cache() {
+    if let Some(cache) = FILE_READER_CACHE_SINGLETON.get() {
+        cache.store(Arc::new(FileReaderCache::new()));
     }
 }

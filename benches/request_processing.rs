@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use arc_swap::ArcSwap;
 use criterion::Criterion;
 use gruxi::{
     http::{handle_request::handle_request, request_response::gruxi_request::GruxiRequest},
@@ -27,7 +28,7 @@ pub fn request_processing_benchmark(c: &mut Criterion) {
 
     let binding_runtime = BindingRuntime {
         binding: first_binding.clone(),
-        config: binding_runtime_configuration,
+        config: ArcSwap::from_pointee(binding_runtime_configuration),
         stop_binding_token: CancellationToken::new(),
         http_builder: HttpAutoBuilder::new(TokioExecutor::new()),
     };

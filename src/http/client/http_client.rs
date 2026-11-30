@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
@@ -65,4 +65,10 @@ impl HttpClient {
             self.client_without_tls_verify.clone()
         }
     }
+}
+
+static HTTP_CLIENT_SINGLETON: OnceLock<HttpClient> = OnceLock::new();
+
+pub fn get_http_client() -> &'static HttpClient {
+    HTTP_CLIENT_SINGLETON.get_or_init(|| HttpClient::new())
 }

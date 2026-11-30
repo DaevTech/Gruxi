@@ -1,5 +1,6 @@
 use crate::admin_portal::init::get_admin_portal_binding;
 use crate::config::binding::Protocol;
+use crate::config::core::Core;
 use crate::core::database_connection::get_database_connection;
 use crate::error;
 use crate::error::gruxi_error_enums::{DatabaseError, GruxiErrorKind, GruxiRuntimeError};
@@ -7,6 +8,7 @@ use crate::http::tcp_listener::{create_tcp_listener_with_retry, tcp_connection_h
 use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::telemetry::init::get_telemetry_binding;
 use crate::{config::binding::Binding, error::gruxi_error::GruxiError, info};
+use arc_swap::ArcSwap;
 use hyper_util::rt::TokioExecutor;
 use hyper_util::server::conn::auto::Builder;
 use std::collections::HashMap;
@@ -31,10 +33,15 @@ impl Default for BindingRuntimeConfiguration {
         // Fetch our current configuration for init
         let core_config = get_configuration_manager().get_core().load();
 
-        let runtime_binding_configuration = Self {
-            hard_connection_timeout: Duration::from_secs(core_config.server_settings.max_connection_duration_seconds),
-        };
-        runtime_binding_configuration
+        Self::from(core_config.as_ref())
+    }
+}
+
+impl From<&Core> for BindingRuntimeConfiguration {
+    fn from(core: &Core) -> Self {
+        Self {
+            hard_connection_timeout: Duration::from_secs(core.server_settings.max_connection_duration_seconds),
+        }
     }
 }
 
@@ -47,7 +54,7 @@ impl BindingRuntimeConfiguration {
 #[derive(Debug)]
 pub struct BindingRuntime {
     pub binding: Binding,
-    pub config: BindingRuntimeConfiguration,
+    pub config: ArcSwap<BindingRuntimeConfiguration>,
     pub stop_binding_token: CancellationToken,
     pub http_builder: Builder<TokioExecutor>,
 }
@@ -83,7 +90,7 @@ impl BindingManager {
         self.remove_binding(&binding.id);
         let binding_runtime = BindingRuntime {
             binding: binding,
-            config: config,
+            config: ArcSwap::from_pointee(config),
             stop_binding_token: CancellationToken::new(),
             http_builder: Builder::new(TokioExecutor::new()),
         };
@@ -128,6 +135,13 @@ impl BindingManager {
 
     pub fn get_binding_runtimes(&self) -> &Vec<Arc<BindingRuntime>> {
         &self.binding_runtimes
+    }
+
+    pub fn update_config_on_bindings(&self) {
+        let config = Arc::new(BindingRuntimeConfiguration::default());
+        for binding_runtime in &self.binding_runtimes {
+            binding_runtime.config.store(Arc::clone(&config));
+        }
     }
 
     pub fn get_configuration_bindings(&self) -> Result<Vec<Binding>, GruxiError> {
@@ -201,4 +215,56 @@ static BINDING_MANAGER_SINGLETON: OnceLock<Mutex<BindingManager>> = OnceLock::ne
 
 pub fn get_binding_manager() -> &'static Mutex<BindingManager> {
     BINDING_MANAGER_SINGLETON.get_or_init(|| Mutex::new(BindingManager::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn binding_config_update_keeps_runtimes_and_listeners() {
+        let mut manager = BindingManager::new();
+        let current_timeout = get_configuration_manager().get_core().load().server_settings.max_connection_duration_seconds;
+        let old_timeout = Duration::from_secs(current_timeout ^ 1);
+        let binding = Binding {
+            ip: "127.0.0.1".to_string(),
+            port: 0,
+            ..Binding::new()
+        };
+        manager
+            .add_binding(
+                binding.clone(),
+                BindingRuntimeConfiguration {
+                    hard_connection_timeout: old_timeout,
+                },
+            )
+            .unwrap();
+        let second_binding = Binding {
+            ip: "127.0.0.1".to_string(),
+            port: 0,
+            ..Binding::new()
+        };
+        manager
+            .add_binding(
+                second_binding.clone(),
+                BindingRuntimeConfiguration {
+                    hard_connection_timeout: old_timeout,
+                },
+            )
+            .unwrap();
+        let runtime = Arc::clone(&manager.binding_runtimes[0]);
+        let listener = Arc::clone(&manager.tcp_listeners[&binding.id]);
+        let old_config = runtime.config.load_full();
+
+        manager.update_config_on_bindings();
+
+        assert!(Arc::ptr_eq(&runtime, &manager.binding_runtimes[0]));
+        assert!(Arc::ptr_eq(&listener, &manager.tcp_listeners[&binding.id]));
+        assert!(!runtime.stop_binding_token.is_cancelled());
+        assert_eq!(old_config.hard_connection_timeout, old_timeout);
+        assert_eq!(runtime.config.load().hard_connection_timeout, Duration::from_secs(current_timeout));
+        assert_eq!(manager.binding_runtimes[1].config.load().hard_connection_timeout, Duration::from_secs(current_timeout));
+        manager.remove_binding(&binding.id);
+        manager.remove_binding(&second_binding.id);
+    }
 }

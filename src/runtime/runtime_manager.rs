@@ -7,7 +7,6 @@ use crate::{
         site_manager::get_site_manager,
     },
 };
-use std::time::Duration;
 use tokio::sync::OnceCell;
 
 pub struct RuntimeManager;
@@ -38,12 +37,9 @@ impl RuntimeManager {
     }
 
     fn init_bindings(&mut self) {
-        let core_config = get_configuration_manager().get_core().load();
-        let runtime_binding_configuration = BindingRuntimeConfiguration {
-            hard_connection_timeout: Duration::from_secs(core_config.server_settings.max_connection_duration_seconds),
-        };
-
         let mut binding_manager = get_binding_manager().lock().expect("binding manager lock poisoned");
+        let core_config = get_configuration_manager().get_core().load();
+        let runtime_binding_configuration = BindingRuntimeConfiguration::from(core_config.as_ref());
 
         let bindings = match binding_manager.get_configuration_bindings() {
             Ok(bindings) => bindings,

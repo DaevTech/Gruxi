@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio::time::{self, Duration};
 
-use crate::core::running_state_manager;
+use crate::http::client::http_client::get_http_client;
 use crate::core::triggers::get_trigger_handler;
 use crate::{debug, error, trace};
 
@@ -31,10 +31,7 @@ pub trait LoadBalancerImpl: Send + 'static {
         };
 
         tokio::spawn(async move {
-            // Get a client from the running state
-            let running_state_manager = running_state_manager::get_running_state_manager().await;
-            let running_state = running_state_manager.get_running_state();
-            let client = running_state.get_http_client().get_client(false);
+            let client = get_http_client().get_client(false);
 
             // Make the request and make sure it times out after X seconds
             let start_time = tokio::time::Instant::now();

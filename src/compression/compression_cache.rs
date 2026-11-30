@@ -1,4 +1,5 @@
 use std::time::Duration;
+use std::sync::OnceLock;
 
 use hyper::body::Bytes;
 use moka::future::{Cache, CacheBuilder};
@@ -44,4 +45,10 @@ impl Default for CompressionCache {
     fn default() -> Self {
         Self::new()
     }
+}
+
+static COMPRESSION_CACHE_SINGLETON: OnceLock<CompressionCache> = OnceLock::new();
+
+pub fn get_compression_cache() -> &'static CompressionCache {
+    COMPRESSION_CACHE_SINGLETON.get_or_init(|| CompressionCache::new())
 }

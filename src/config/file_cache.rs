@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct FileCache {
     pub is_enabled: bool,                   // Whether main file cache is enabled
     pub cache_item_size: u64,               // in number of items, to aim for, not a hard limit

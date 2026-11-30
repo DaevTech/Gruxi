@@ -1,6 +1,6 @@
 use crate::error;
 use crate::file::file_entry::ContentResult;
-use crate::core::running_state_manager::get_running_state_manager;
+use crate::file::file_reader_cache::get_file_reader_cache;
 use crate::http::http_util::trailing_slash_check;
 use crate::runtime::binding_manager::BindingRuntime;
 use crate::runtime::configuration_manager::get_configuration_manager;
@@ -135,8 +135,7 @@ impl ProcessorTrait for StaticFileProcessor {
             }
         };
 
-        let running_state = get_running_state_manager().await.get_running_state();
-        let file_reader_cache = running_state.get_file_reader_cache();
+        let file_reader_cache = get_file_reader_cache();
 
         let file_data_result = file_reader_cache.get_file(normalized_path.get_full_path()).await;
         let mut file_data = file_data_result;

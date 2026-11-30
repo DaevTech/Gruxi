@@ -1,6 +1,5 @@
 use crate::admin_portal::http_admin_api::*;
 use crate::compression::response_compression::maybe_compress_response;
-use crate::core::running_state_manager::get_running_state_manager;
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{AdminApiError, GruxiErrorKind, TelemetryApiError};
 use crate::http::http_util::*;
@@ -49,9 +48,6 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
     let site = &site_runtime.site;
 
     trace!("Matched site with request: {:?}", &site);
-
-    // Get the running state
-    let running_state = get_running_state_manager().await.get_running_state();
 
     // Validate the request
     if let Err(gruxi_response) = validate_request(&mut gruxi_request, &binding_runtime.binding, site).await {
@@ -178,7 +174,7 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
     // Consider gzipping content if not already gzipped
     let core_config = get_configuration_manager().get_core().load();
     if core_config.gzip.is_enabled {
-        maybe_compress_response(&gruxi_request, &mut response, &running_state, core_config.caching.is_short_lived_caches_allowed).await;
+        maybe_compress_response(&gruxi_request, &mut response, core_config.caching.is_short_lived_caches_allowed).await;
     }
 
     // Vector for additional headers to set

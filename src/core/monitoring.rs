@@ -1,7 +1,6 @@
 use crate::config::core::Core;
-use crate::core::running_state_manager::get_running_state_manager;
 use crate::debug;
-use crate::file::file_reader_cache::CACHE_404_MAX_SIZE;
+use crate::file::file_reader_cache::{CACHE_404_MAX_SIZE, get_file_reader_cache};
 use crate::runtime::configuration_manager::get_configuration_manager;
 use arc_swap::ArcSwap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -71,9 +70,6 @@ impl MonitoringState {
         let monitoring_state = get_monitoring_state();
 
         loop {
-            // Update state from configuration
-            let core_config = monitoring_state.core_config.load();
-
             let elapsed_secs = last_update_instant.elapsed().as_secs_f64();
             last_update_instant = Instant::now();
 
@@ -87,18 +83,17 @@ impl MonitoringState {
             monitoring_state.requests_served_per_sec.store(requests_per_sec.to_bits() as usize, Ordering::Relaxed);
             monitoring_state.requests_served_last.store(current_requests, Ordering::Relaxed);
 
-            // Fetch some data from file cache
             {
-                let running_state_manager = get_running_state_manager().await;
-                let running_state = running_state_manager.get_running_state();
-                let file_reader_cache = running_state.get_file_reader_cache();
-
+                let file_reader_cache = get_file_reader_cache();
                 monitoring_state.file_cache.current_items.store(file_reader_cache.get_current_item_count() as usize, Ordering::Relaxed);
                 monitoring_state
                     .file_cache
                     .not_found_cache_items
                     .store(file_reader_cache.get_404_cache_item_count() as usize, Ordering::Relaxed);
+            }
 
+            {
+                let core_config = monitoring_state.core_config.load();
                 monitoring_state.file_cache.enabled.store(core_config.file_cache.is_enabled, Ordering::Relaxed);
                 monitoring_state.file_cache.max_items.store(core_config.file_cache.cache_item_size as usize, Ordering::Relaxed);
             }

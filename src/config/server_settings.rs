@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ServerSettings {
     pub max_connection_duration_seconds: u64, // in seconds
     pub max_body_size: u64,                   // in bytes
