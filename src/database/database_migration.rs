@@ -2,9 +2,24 @@ use sqlite::Connection;
 
 use crate::{core::database_connection::get_database_connection, database::database_schema::get_schema_version};
 
+type Migration = (i32, i32, fn(&Connection) -> Result<(), sqlite::Error>);
+
+const MIGRATIONS: &[Migration] = &[
+    (2, 3, migrate_db_2_to_3),
+    (3, 4, migrate_db_3_to_4),
+    (4, 5, migrate_db_4_to_5),
+    (5, 6, migrate_db_5_to_6),
+    (6, 7, migrate_db_6_to_7),
+    (7, 8, migrate_db_7_to_8),
+    (8, 9, migrate_db_8_to_9),
+    (9, 10, migrate_db_9_to_10),
+    (10, 11, migrate_db_10_to_11),
+    (11, 12, migrate_db_11_to_12),
+];
+
 pub fn migrate_database() -> i32 {
     // Get our current schema version from db
-    let mut schema_version = get_schema_version();
+    let schema_version = get_schema_version();
     if schema_version < 1 {
         return 0;
     }
@@ -17,77 +32,17 @@ pub fn migrate_database() -> i32 {
         }
     };
 
-    // Migration from 2 to 3
-    if schema_version == 2 {
-        let result = migrate_db_helper(&connection, 2, 3, migrate_db_2_to_3);
-        if let Err(e) = result {
-            panic!("Database migration from version 2 to 3 failed: {}", e);
+    apply_migrations(&connection, schema_version)
+}
+
+fn apply_migrations(connection: &Connection, mut schema_version: i32) -> i32 {
+    for &(from, to, migrate) in MIGRATIONS {
+        if schema_version == from {
+            if let Err(e) = migrate_db_helper(connection, from, to, migrate) {
+                panic!("Database migration from version {} to {} failed: {}", from, to, e);
+            }
+            schema_version = to;
         }
-        schema_version = 3;
-    }
-    // Migration from 3 to 4
-    if schema_version == 3 {
-        let result = migrate_db_helper(&connection, 3, 4, migrate_db_3_to_4);
-        if let Err(e) = result {
-            panic!("Database migration from version 3 to 4 failed: {}", e);
-        }
-        schema_version = 4;
-    }
-    if schema_version == 4 {
-        let result = migrate_db_helper(&connection, 4, 5, migrate_db_4_to_5);
-        if let Err(e) = result {
-            panic!("Database migration from version 4 to 5 failed: {}", e);
-        }
-        schema_version = 5;
-    }
-    if schema_version == 5 {
-        let result = migrate_db_helper(&connection, 5, 6, migrate_db_5_to_6);
-        if let Err(e) = result {
-            panic!("Database migration from version 5 to 6 failed: {}", e);
-        }
-        schema_version = 6;
-    }
-    if schema_version == 6 {
-        let result = migrate_db_helper(&connection, 6, 7, migrate_db_6_to_7);
-        if let Err(e) = result {
-            panic!("Database migration from version 6 to 7 failed: {}", e);
-        }
-        schema_version = 7;
-    }
-    if schema_version == 7 {
-        let result = migrate_db_helper(&connection, 7, 8, migrate_db_7_to_8);
-        if let Err(e) = result {
-            panic!("Database migration from version 7 to 8 failed: {}", e);
-        }
-        schema_version = 8;
-    }
-    if schema_version == 8 {
-        let result = migrate_db_helper(&connection, 8, 9, migrate_db_8_to_9);
-        if let Err(e) = result {
-            panic!("Database migration from version 8 to 9 failed: {}", e);
-        }
-        schema_version = 9;
-    }
-    if schema_version == 9 {
-        let result = migrate_db_helper(&connection, 9, 10, migrate_db_9_to_10);
-        if let Err(e) = result {
-            panic!("Database migration from version 9 to 10 failed: {}", e);
-        }
-        schema_version = 10;
-    }
-    if schema_version == 10 {
-        let result = migrate_db_helper(&connection, 10, 11, migrate_db_10_to_11);
-        if let Err(e) = result {
-            panic!("Database migration from version 10 to 11 failed: {}", e);
-        }
-        schema_version = 11;
-    }
-    if schema_version == 11 {
-        let result = migrate_db_helper(&connection, 11, 12, migrate_db_11_to_12);
-        if let Err(e) = result {
-            panic!("Database migration from version 11 to 12 failed: {}", e);
-        }
-        schema_version = 12;
     }
 
     schema_version
@@ -204,6 +159,62 @@ fn migrate_db_11_to_12(connection: &Connection) -> Result<(), sqlite::Error> {
 mod tests {
     use super::*;
     use crate::database::database_schema::DatabaseSchema;
+
+    #[test]
+    fn migrations_run_in_sequence_from_version_2() {
+        let connection = sqlite::open(":memory:").unwrap();
+        connection
+            .execute("CREATE TABLE gruxi (gruxi_key TEXT, gruxi_value TEXT); INSERT INTO gruxi VALUES ('schema_version', '2');")
+            .unwrap();
+        connection
+            .execute("CREATE TABLE php_processors (id TEXT); CREATE TABLE php_cgi_handlers (id TEXT, request_timeout INTEGER);")
+            .unwrap();
+        connection
+            .execute("CREATE TABLE sites (tls_cert_path TEXT, tls_key_path TEXT); CREATE TABLE bindings (id TEXT, is_admin BOOLEAN);")
+            .unwrap();
+        connection.execute("CREATE TABLE server_settings (setting_key TEXT, setting_value TEXT);").unwrap();
+        connection.execute("INSERT INTO sites VALUES ('./certs/site.pem', 'certs/key.pem');").unwrap();
+
+        assert_eq!(apply_migrations(&connection, 2), 12);
+
+        let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
+        assert_eq!(version.next().unwrap(), sqlite::State::Row);
+        assert_eq!(version.read::<String, _>(0).unwrap(), "12");
+        let mut site = connection.prepare("SELECT tls_cert_path, tls_key_path, force_tls_port FROM sites").unwrap();
+        assert_eq!(site.next().unwrap(), sqlite::State::Row);
+        assert_eq!(site.read::<String, _>(0).unwrap(), "site.pem");
+        assert_eq!(site.read::<String, _>(1).unwrap(), "key.pem");
+        assert_eq!(site.read::<i64, _>(2).unwrap(), 443);
+        assert!(connection.prepare("SELECT server_software_spoof FROM php_processors").is_ok());
+        assert!(connection.prepare("SELECT protocol FROM bindings").is_ok());
+        assert!(connection.prepare("SELECT is_admin FROM bindings").is_err());
+        assert!(connection.prepare("SELECT is_telemetry FROM bindings").is_err());
+        assert!(connection.prepare("SELECT request_timeout FROM php_cgi_handlers").is_err());
+    }
+
+    #[test]
+    fn migrations_leave_unmatched_versions_unchanged() {
+        let connection = sqlite::open(":memory:").unwrap();
+        assert_eq!(apply_migrations(&connection, 1), 1);
+        assert_eq!(apply_migrations(&connection, 12), 12);
+        assert_eq!(apply_migrations(&connection, 13), 13);
+    }
+
+    #[test]
+    fn failed_intermediate_migration_keeps_last_committed_version() {
+        let connection = sqlite::open(":memory:").unwrap();
+        connection
+            .execute("CREATE TABLE gruxi (gruxi_key TEXT, gruxi_value TEXT); INSERT INTO gruxi VALUES ('schema_version', '10');")
+            .unwrap();
+        connection.execute("CREATE TABLE bindings (id TEXT); CREATE TABLE php_cgi_handlers (id TEXT);").unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_migrations(&connection, 10)));
+        assert!(result.is_err());
+        let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
+        assert_eq!(version.next().unwrap(), sqlite::State::Row);
+        assert_eq!(version.read::<String, _>(0).unwrap(), "11");
+        assert!(connection.prepare("SELECT protocol FROM bindings").is_ok());
+    }
 
     #[test]
     fn migration_11_to_12_removes_only_managed_system_timeout() {
