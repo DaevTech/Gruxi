@@ -30,7 +30,7 @@ impl ManagedSystemsHandler {
             self.stop_managed_system(&config.id).await?;
         }
 
-        let mut process = PhpCgi::new(config.id.clone(), config.name.clone(), config.request_timeout, config.concurrent_threads, config.executable.clone());
+        let mut process = PhpCgi::new(config.id.clone(), config.name.clone(), config.concurrent_threads, config.executable.clone());
         let shared_port = process.get_shared_port();
         process.start().await.map_err(|error| {
             GruxiError::new(

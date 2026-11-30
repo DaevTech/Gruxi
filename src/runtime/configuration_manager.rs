@@ -2,12 +2,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use arc_swap::ArcSwap;
 
-use crate::config::core::Core;
+use crate::config::{binding::Binding, core::Core};
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::GruxiErrorKind;
 use crate::file::file_reader_cache::reload_file_reader_cache;
-use crate::runtime::binding_manager::get_binding_manager;
-use crate::runtime::site_manager::get_site_manager;
+use crate::runtime::binding_manager::{BindingManager, get_binding_manager};
+use crate::runtime::site_manager::{SiteManager, get_site_manager};
+use crate::telemetry::init::get_telemetry_binding;
 use crate::tls::http_tls::validate_admin_certificate;
 
 pub struct ConfigurationManager {
@@ -68,6 +69,13 @@ impl ConfigurationManager {
     }
 
     fn check_core_diff(&self, old_core: &Core, new_core: &Core) -> Result<(), GruxiError> {
+        self.apply_core_diff(old_core, new_core, get_site_manager(), get_binding_manager(), get_telemetry_binding())
+    }
+
+    pub(crate) fn apply_core_diff(&self, old_core: &Core, new_core: &Core, sites: &SiteManager, bindings: &Mutex<BindingManager>, telemetry_binding: Binding) -> Result<(), GruxiError> {
+        if old_core.tls_settings != new_core.tls_settings {
+            sites.notify_bindings_changed();
+        }
         // Check for file cache changes
         if old_core.file_cache != new_core.file_cache || old_core.caching != new_core.caching || old_core.gzip != new_core.gzip || old_core.http_caching != new_core.http_caching {
             reload_file_reader_cache();
@@ -75,7 +83,7 @@ impl ConfigurationManager {
 
         // Check for binding config changes
         if old_core.server_settings.max_connection_duration_seconds != new_core.server_settings.max_connection_duration_seconds {
-            let binding_manager = get_binding_manager().lock().map_err(|_| {
+            let binding_manager = bindings.lock().map_err(|_| {
                 GruxiError::new(
                     GruxiErrorKind::Internal("Binding manager lock poisoned"),
                     "Core settings saved and reloaded, but binding configuration could not be updated".to_string(),
@@ -85,18 +93,26 @@ impl ConfigurationManager {
         }
         let old_admin = &old_core.admin_portal;
         let new_admin = &new_core.admin_portal;
-        if old_admin.domain_name != new_admin.domain_name
+        let admin_result = if old_admin.domain_name != new_admin.domain_name
             || old_admin.tls_automatic_enabled != new_admin.tls_automatic_enabled
             || old_admin.tls_certificate_path != new_admin.tls_certificate_path
             || old_admin.tls_key_path != new_admin.tls_key_path
         {
-            get_site_manager()
+            sites
                 .refresh_admin_tls(new_admin)
-                .map_err(|error| GruxiError::new(error.kind, format!("Core settings saved and reloaded, but admin TLS refresh failed: {}", error.message)))?;
-        } else if old_core.tls_settings != new_core.tls_settings {
-            get_site_manager().notify_bindings_changed();
+                .map_err(|error| GruxiError::new(error.kind, format!("Core settings saved and reloaded, but admin TLS refresh failed: {}", error.message)))
+        } else {
+            Ok(())
+        };
+        let telemetry_result = bindings.lock()
+            .map_err(|_| GruxiError::new(GruxiErrorKind::Internal("Binding manager lock poisoned"), "Core settings saved and reloaded, but telemetry could not be updated".to_string()))
+            .and_then(|mut bindings| sites.update_telemetry(&mut bindings, telemetry_binding, new_core))
+            .map_err(|error| GruxiError::new(error.kind, format!("Core settings saved and reloaded, but telemetry update failed: {}", error.message)));
+        match (admin_result, telemetry_result) {
+            (Err(admin), Err(telemetry)) => Err(GruxiError::new(admin.kind, format!("{}; {}", admin.message, telemetry.message))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
         }
-        Ok(())
     }
 }
 

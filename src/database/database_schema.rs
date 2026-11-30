@@ -187,7 +187,6 @@ fn get_init_sql() -> Vec<String> {
         "CREATE TABLE IF NOT EXISTS php_cgi_handlers (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL DEFAULT '',
-        request_timeout INTEGER NOT NULL DEFAULT 30,
         concurrent_threads INTEGER NOT NULL DEFAULT 0,
         executable TEXT NOT NULL DEFAULT ''
     );"

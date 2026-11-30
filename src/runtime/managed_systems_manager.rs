@@ -121,28 +121,26 @@ impl ManagedSystemsManager {
     }
 
     fn load_managed_systems_from_db(&self, connection: &sqlite::Connection) -> Result<Vec<PhpCgi>, sqlite::Error> {
-        let mut statement = connection.prepare("SELECT id, name, request_timeout, concurrent_threads, executable FROM php_cgi_handlers ORDER BY id")?;
+        let mut statement = connection.prepare("SELECT id, name, concurrent_threads, executable FROM php_cgi_handlers ORDER BY id")?;
         let mut systems = Vec::new();
         while let sqlite::State::Row = statement.next()? {
             let id = statement.read(0)?;
             let name = statement.read(1)?;
-            let request_timeout = statement.read::<i64, _>(2)? as u32;
-            let concurrent_threads = statement.read::<i64, _>(3)? as u32;
-            let executable = statement.read(4)?;
-            systems.push(PhpCgi::new(id, name, request_timeout, concurrent_threads, executable));
+            let concurrent_threads = statement.read::<i64, _>(2)? as u32;
+            let executable = statement.read(3)?;
+            systems.push(PhpCgi::new(id, name, concurrent_threads, executable));
         }
         Ok(systems)
     }
 
     fn load_managed_system_from_db(&self, connection: &sqlite::Connection, id: &str) -> Result<Option<PhpCgi>, sqlite::Error> {
-        let mut statement = connection.prepare("SELECT name, request_timeout, concurrent_threads, executable FROM php_cgi_handlers WHERE id = ?")?;
+        let mut statement = connection.prepare("SELECT name, concurrent_threads, executable FROM php_cgi_handlers WHERE id = ?")?;
         statement.bind((1, id))?;
         if let sqlite::State::Row = statement.next()? {
             let name = statement.read(0)?;
-            let request_timeout = statement.read::<i64, _>(1)? as u32;
-            let concurrent_threads = statement.read::<i64, _>(2)? as u32;
-            let executable = statement.read(3)?;
-            Ok(Some(PhpCgi::new(id.to_string(), name, request_timeout, concurrent_threads, executable)))
+            let concurrent_threads = statement.read::<i64, _>(1)? as u32;
+            let executable = statement.read(2)?;
+            Ok(Some(PhpCgi::new(id.to_string(), name, concurrent_threads, executable)))
         } else {
             Ok(None)
         }
@@ -156,23 +154,21 @@ impl ManagedSystemsManager {
     }
 
     fn insert_managed_system(&self, connection: &sqlite::Connection, system: &PhpCgi) -> Result<(), sqlite::Error> {
-        let mut statement = connection.prepare("INSERT INTO php_cgi_handlers (id, name, request_timeout, concurrent_threads, executable) VALUES (?, ?, ?, ?, ?)")?;
+        let mut statement = connection.prepare("INSERT INTO php_cgi_handlers (id, name, concurrent_threads, executable) VALUES (?, ?, ?, ?)")?;
         statement.bind((1, system.id.as_str()))?;
         statement.bind((2, system.name.as_str()))?;
-        statement.bind((3, system.request_timeout as i64))?;
-        statement.bind((4, system.concurrent_threads as i64))?;
-        statement.bind((5, system.executable.as_str()))?;
+        statement.bind((3, system.concurrent_threads as i64))?;
+        statement.bind((4, system.executable.as_str()))?;
         statement.next()?;
         Ok(())
     }
 
     fn update_managed_system_in_db(&self, connection: &sqlite::Connection, system: &PhpCgi) -> Result<(), sqlite::Error> {
-        let mut statement = connection.prepare("UPDATE php_cgi_handlers SET name = ?, request_timeout = ?, concurrent_threads = ?, executable = ? WHERE id = ?")?;
+        let mut statement = connection.prepare("UPDATE php_cgi_handlers SET name = ?, concurrent_threads = ?, executable = ? WHERE id = ?")?;
         statement.bind((1, system.name.as_str()))?;
-        statement.bind((2, system.request_timeout as i64))?;
-        statement.bind((3, system.concurrent_threads as i64))?;
-        statement.bind((4, system.executable.as_str()))?;
-        statement.bind((5, system.id.as_str()))?;
+        statement.bind((2, system.concurrent_threads as i64))?;
+        statement.bind((3, system.executable.as_str()))?;
+        statement.bind((4, system.id.as_str()))?;
         statement.next()?;
         Ok(())
     }
@@ -199,4 +195,50 @@ pub async fn get_managed_systems_manager() -> &'static RwLock<ManagedSystemsMana
             RwLock::new(manager)
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::database_schema::DatabaseSchema;
+    use serde_json::json;
+
+    #[test]
+    fn managed_systems_round_trip_without_timeout() {
+        let connection = sqlite::open(":memory:").unwrap();
+        for sql in DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
+        assert!(connection.prepare("SELECT request_timeout FROM php_cgi_handlers").is_err());
+        let manager = ManagedSystemsManager::new();
+        let mut system: PhpCgi = serde_json::from_value(json!({
+            "id": "handler",
+            "name": "PHP",
+            "concurrent_threads": 4,
+            "executable": "php-cgi.exe",
+            "request_timeout": 75
+        }))
+        .unwrap();
+        let expected = json!({"id": "handler", "name": "PHP", "concurrent_threads": 4, "executable": "php-cgi.exe"});
+        assert_eq!(serde_json::to_value(&system).unwrap(), expected);
+        let without_timeout: PhpCgi = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(serde_json::to_value(without_timeout).unwrap(), expected);
+
+        manager.insert_managed_system(&connection, &system).unwrap();
+        let systems = manager.load_managed_systems_from_db(&connection).unwrap();
+        assert_eq!(systems.len(), 1);
+        assert_eq!(serde_json::to_value(&systems[0]).unwrap(), expected);
+        assert_eq!(serde_json::to_value(manager.load_managed_system_from_db(&connection, "handler").unwrap().unwrap()).unwrap(), expected);
+
+        system.name = "Updated".into();
+        system.concurrent_threads = 8;
+        system.executable = "updated-php-cgi.exe".into();
+        manager.update_managed_system_in_db(&connection, &system).unwrap();
+        assert_eq!(
+            serde_json::to_value(manager.load_managed_system_from_db(&connection, "handler").unwrap().unwrap()).unwrap(),
+            json!({"id": "handler", "name": "Updated", "concurrent_threads": 8, "executable": "updated-php-cgi.exe"})
+        );
+        manager.delete_managed_system_from_db(&connection, "handler").unwrap();
+        assert!(manager.load_managed_system_from_db(&connection, "handler").unwrap().is_none());
+    }
 }

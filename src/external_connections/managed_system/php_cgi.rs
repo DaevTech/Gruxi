@@ -23,7 +23,6 @@ pub struct PhpCgi {
     pub id: String,
     // Inputs from configuration
     pub name: String,
-    pub request_timeout: u32,
     pub concurrent_threads: u32,
     pub executable: String,
 
@@ -41,14 +40,13 @@ pub struct PhpCgi {
 }
 
 impl PhpCgi {
-    pub fn new(id: String, name: String, request_timeout: u32, concurrent_threads: u32, executable: String) -> Self {
+    pub fn new(id: String, name: String, concurrent_threads: u32, executable: String) -> Self {
         // Get the singleton port manager instance
         let port_manager = get_port_manager().clone();
 
         Self {
             id,
             name,
-            request_timeout,
             concurrent_threads,
             executable,
             process: None,
@@ -88,11 +86,6 @@ impl PhpCgi {
         // Should have non-empty name
         if self.name.is_empty() {
             errors.push("PHP-CGI name cannot be empty.".to_string());
-        }
-
-        // Validate that request is larger than zero
-        if self.request_timeout < 1 {
-            errors.push("PHP-CGI request timeout must be at least 1 second.".to_string());
         }
 
         // Verify that it can be normalized

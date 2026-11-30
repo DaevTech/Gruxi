@@ -82,6 +82,13 @@ pub fn migrate_database() -> i32 {
         }
         schema_version = 11;
     }
+    if schema_version == 11 {
+        let result = migrate_db_helper(&connection, 11, 12, migrate_db_11_to_12);
+        if let Err(e) = result {
+            panic!("Database migration from version 11 to 12 failed: {}", e);
+        }
+        schema_version = 12;
+    }
 
     schema_version
 }
@@ -186,4 +193,59 @@ fn migrate_db_10_to_11(connection: &Connection) -> Result<(), sqlite::Error> {
     // Add "protocol" to "bindings" table
     connection.execute("ALTER TABLE bindings ADD COLUMN protocol TEXT NOT NULL DEFAULT 'tcp';")?;
     Ok(())
+}
+
+fn migrate_db_11_to_12(connection: &Connection) -> Result<(), sqlite::Error> {
+    connection.execute("ALTER TABLE php_cgi_handlers DROP COLUMN request_timeout;")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::database_schema::DatabaseSchema;
+
+    #[test]
+    fn migration_11_to_12_removes_only_managed_system_timeout() {
+        let connection = sqlite::open(":memory:").unwrap();
+        for sql in DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
+        connection.execute("UPDATE gruxi SET gruxi_value = '11' WHERE gruxi_key = 'schema_version'").unwrap();
+        connection.execute("DROP TABLE php_cgi_handlers").unwrap();
+        connection.execute("CREATE TABLE php_cgi_handlers (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', request_timeout INTEGER NOT NULL DEFAULT 30, concurrent_threads INTEGER NOT NULL DEFAULT 0, executable TEXT NOT NULL DEFAULT '')").unwrap();
+        connection.execute("INSERT INTO php_cgi_handlers (id, name, request_timeout, concurrent_threads, executable) VALUES ('handler', 'PHP', 75, 4, 'php-cgi.exe')").unwrap();
+        connection.execute("INSERT INTO php_processors (id, request_timeout) VALUES ('processor', 90)").unwrap();
+
+        migrate_db_helper(&connection, 11, 12, migrate_db_11_to_12).unwrap();
+
+        assert!(connection.prepare("SELECT request_timeout FROM php_cgi_handlers").is_err());
+        let mut handler = connection.prepare("SELECT id, name, concurrent_threads, executable FROM php_cgi_handlers").unwrap();
+        assert_eq!(handler.next().unwrap(), sqlite::State::Row);
+        assert_eq!(handler.read::<String, _>(0).unwrap(), "handler");
+        assert_eq!(handler.read::<String, _>(1).unwrap(), "PHP");
+        assert_eq!(handler.read::<i64, _>(2).unwrap(), 4);
+        assert_eq!(handler.read::<String, _>(3).unwrap(), "php-cgi.exe");
+        assert_eq!(handler.next().unwrap(), sqlite::State::Done);
+        let mut processor = connection.prepare("SELECT request_timeout FROM php_processors WHERE id = 'processor'").unwrap();
+        assert_eq!(processor.next().unwrap(), sqlite::State::Row);
+        assert_eq!(processor.read::<i64, _>(0).unwrap(), 90);
+        let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
+        assert_eq!(version.next().unwrap(), sqlite::State::Row);
+        assert_eq!(version.read::<String, _>(0).unwrap(), "12");
+    }
+
+    #[test]
+    fn failed_migration_does_not_update_version() {
+        let connection = sqlite::open(":memory:").unwrap();
+        for sql in DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
+        connection.execute("UPDATE gruxi SET gruxi_value = '11' WHERE gruxi_key = 'schema_version'").unwrap();
+
+        assert!(migrate_db_helper(&connection, 11, 12, migrate_db_11_to_12).is_err());
+        let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
+        assert_eq!(version.next().unwrap(), sqlite::State::Row);
+        assert_eq!(version.read::<String, _>(0).unwrap(), "11");
+    }
 }

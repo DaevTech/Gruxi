@@ -1,6 +1,6 @@
+use crate::config::admin_portal::AdminPortal;
 use crate::config::binding::Protocol;
 use crate::config::{binding::Binding, site::Site};
-use crate::runtime::configuration_manager::get_configuration_manager;
 use uuid::Uuid;
 
 pub fn get_telemetry_binding() -> Binding {
@@ -15,11 +15,8 @@ pub fn get_telemetry_binding() -> Binding {
     }
 }
 
-pub fn get_telemetry_site() -> Site {
-    let core_config = get_configuration_manager().get_core().load();
-
+pub fn get_telemetry_site(admin_portal: &AdminPortal) -> Site {
     // Reuse TLS config from admin portal
-    let admin_portal = &core_config.admin_portal;
     let tls_automatic_enabled = admin_portal.tls_automatic_enabled;
     let tls_cert_path = admin_portal.get_tls_certificate_path();
     let tls_key_path = admin_portal.get_tls_key_path();

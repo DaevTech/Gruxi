@@ -413,7 +413,6 @@ const addPhpCgiHandler = () => {
     config.value.php_cgi_handlers.push({
         id: newId,
         name: 'PHP X.Y.Z Handler',
-        request_timeout: 30,
         concurrent_threads: 0,
         executable: '',
     });
@@ -1305,10 +1304,6 @@ onMounted(() => {
                                         <span class="help-icon" data-tooltip="Full path to php-cgi.exe. This must exist on the server running Gruxi.">?</span>
                                     </label>
                                     <input v-model="handler.executable" type="text" placeholder="C:/path/to/php-cgi.exe" />
-                                </div>
-                                <div class="form-field">
-                                    <label>Request Timeout (seconds)</label>
-                                    <input v-model.number="handler.request_timeout" type="number" min="1" max="3600" />
                                 </div>
                                 <div class="form-field">
                                     <label>Concurrent Threads (0 = auto)</label>

@@ -9,9 +9,7 @@ use tokio::sync::watch;
 
 use crate::{
     admin_portal::init::{get_admin_portal_binding, get_admin_portal_site},
-    telemetry::init::{get_telemetry_binding, get_telemetry_site},
-    runtime::configuration_manager::get_configuration_manager,
-    config::{admin_portal::AdminPortal, binding::Binding, binding_site_relation::BindingSiteRelationship, site::Site},
+    config::{admin_portal::AdminPortal, binding::Binding, binding_site_relation::BindingSiteRelationship, core::Core, site::Site},
     core::database_connection::get_database_connection,
     database::data::site_db::load_sites_from_db,
     error::{
@@ -19,6 +17,8 @@ use crate::{
         gruxi_error_enums::{DatabaseError, GruxiErrorKind, GruxiRuntimeError::RequestHandling, SiteError},
     },
     http::{request_handlers::processors::processor_manager::ProcessorManager, site_match::site_matcher::find_best_match_site},
+    runtime::{binding_manager::{BindingManager, BindingRuntimeConfiguration}, configuration_manager::get_configuration_manager},
+    telemetry::init::{get_telemetry_binding, get_telemetry_site},
     warn,
 };
 
@@ -128,6 +128,7 @@ impl SiteManager {
     fn delete_site_in_connection(&self, connection: &sqlite::Connection, sites: &DashMap<String, Arc<ArcSwap<SiteRuntime>>>, id: &str) -> Result<(), GruxiError> {
         Site::delete(connection, id)?;
         sites.remove(id);
+        self.notify_change();
         Ok(())
     }
 
@@ -178,6 +179,49 @@ impl SiteManager {
 
     pub fn notify_bindings_changed(&self) {
         self.notify_change();
+    }
+
+    pub(crate) fn update_telemetry(&self, bindings: &mut BindingManager, binding: Binding, core: &Core) -> Result<(), GruxiError> {
+        let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
+        let running = bindings.get_binding_runtimes().iter().find(|runtime| runtime.binding.id == binding.id);
+        let enabled = core.telemetry.bearer_token.is_some();
+        if running.is_some_and(|runtime| !runtime.binding.is_telemetry) {
+            if !enabled {
+                return Ok(());
+            }
+            return Err(GruxiError::new(GruxiErrorKind::Internal("telemetry binding ID in use"), binding.id));
+        }
+        let running = running.is_some();
+        if enabled == running {
+            return Ok(());
+        }
+
+        let mut lookup = (**self.binding_to_sites_lookup.load()).clone();
+        if enabled {
+            let site = get_telemetry_site(&core.admin_portal);
+            let site_id = site.id.clone();
+            let slot = Arc::new(ArcSwap::from_pointee(SiteRuntime::new(site)));
+            self.sites.insert(site_id.clone(), Arc::clone(&slot));
+            lookup.insert(binding.id.clone(), vec![slot]);
+            self.binding_to_sites_lookup.store(Arc::new(lookup));
+            if let Err(error) = bindings.add_binding(binding.clone(), BindingRuntimeConfiguration::from(core)) {
+                let mut lookup = (**self.binding_to_sites_lookup.load()).clone();
+                lookup.remove(&binding.id);
+                self.binding_to_sites_lookup.store(Arc::new(lookup));
+                self.sites.remove(&site_id);
+                return Err(error);
+            }
+        } else {
+            bindings.remove_binding(&binding.id);
+            if let Some(slots) = lookup.remove(&binding.id) {
+                for slot in slots {
+                    self.sites.remove(&slot.load().site.id);
+                }
+            }
+            self.binding_to_sites_lookup.store(Arc::new(lookup));
+        }
+        self.notify_change();
+        Ok(())
     }
 
     pub fn refresh_admin_tls(&self, admin: &AdminPortal) -> Result<(), GruxiError> {
@@ -360,8 +404,8 @@ impl SiteManager {
         sites.push(admin_site);
 
         // Telemetry site is runtime-only as well, and only active when a bearer token is configured
-        let telemetry_enabled = get_configuration_manager().get_core().load().telemetry.bearer_token.is_some();
-        let telemetry_site = if telemetry_enabled { Some(get_telemetry_site()) } else { None };
+        let core = get_configuration_manager().get_core().load_full();
+        let telemetry_site = if core.telemetry.bearer_token.is_some() { Some(get_telemetry_site(&core.admin_portal)) } else { None };
         let telemetry_site_id = telemetry_site.as_ref().map(|site| site.id.clone());
         if let Some(site) = telemetry_site {
             sites.push(site);
@@ -438,7 +482,10 @@ pub fn get_site_manager() -> &'static SiteManager {
     //SITE_MANAGER_SINGLETON.get().expect("site manager must be initialized before serving requests")
     SITE_MANAGER_SINGLETON.get_or_init(|| {
         let mut site_manager = SiteManager::new();
-        let _init_problem = site_manager.init();
+        match site_manager.init() {
+            Ok(_) => {},
+            Err(e) => panic!("Failed to initialize site manager: {:?}", e),
+        }
         site_manager
     })
 }
@@ -447,6 +494,8 @@ pub fn get_site_manager() -> &'static SiteManager {
 mod tests {
     use super::*;
     use crate::database::database_schema::DatabaseSchema;
+    use crate::runtime::configuration_manager::ConfigurationManager;
+    use std::time::Duration;
 
     fn manager_from_connection(connection: &sqlite::Connection) -> SiteManager {
         let mut manager = SiteManager::new();
@@ -456,6 +505,155 @@ mod tests {
         let relationships = manager.get_sites_bindings_from_db(connection).unwrap();
         manager.add_site_relationships(relationships);
         manager
+    }
+
+    #[test]
+    fn site_deletion_notifies_only_after_success() {
+        let connection = sqlite::open(":memory:").unwrap();
+        for sql in DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
+        connection.execute("INSERT INTO bindings (id, ip, port) VALUES ('binding-1', '127.0.0.1', 1234)").unwrap();
+        connection.execute("INSERT INTO sites (id, hostnames) VALUES ('site-1', 'example.com')").unwrap();
+        connection.execute("INSERT INTO binding_sites (binding_id, site_id) VALUES ('binding-1', 'site-1')").unwrap();
+        let manager = manager_from_connection(&connection);
+        let mut changes = manager.subscribe_changes();
+
+        assert!(manager.delete_site_in_connection(&connection, &manager.sites, "site-1").is_err());
+        assert!(manager.delete_site_in_connection(&connection, &manager.sites, "missing").is_err());
+        assert!(!changes.has_changed().unwrap());
+        assert!(manager.get_site_by_id("site-1").is_ok());
+
+        manager.change_relationship_in_connection(&connection, &manager.sites, "site-1", "binding-1", false).unwrap();
+        let version = *changes.borrow_and_update();
+        connection.execute("CREATE TRIGGER reject_site_delete BEFORE DELETE ON sites BEGIN SELECT RAISE(FAIL, 'rejected'); END").unwrap();
+        assert!(manager.delete_site_in_connection(&connection, &manager.sites, "site-1").is_err());
+        assert!(!changes.has_changed().unwrap());
+        assert!(manager.get_site_by_id("site-1").is_ok());
+        connection.execute("DROP TRIGGER reject_site_delete").unwrap();
+
+        manager.delete_site_in_connection(&connection, &manager.sites, "site-1").unwrap();
+        assert!(manager.get_site_by_id("site-1").is_err());
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(*changes.borrow_and_update(), version + 1);
+        assert!(!changes.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn core_telemetry_updates_start_stop_and_retry_listener() {
+        let sites = SiteManager::new();
+        let bindings = Mutex::new(BindingManager::new());
+        let manager = ConfigurationManager::new();
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        let binding = Binding { ip: "127.0.0.1".into(), port, ..get_telemetry_binding() };
+        let old = Core::new();
+        let mut enabled = old.clone();
+        enabled.telemetry.bearer_token = Some("first-token".into());
+        let mut changes = sites.subscribe_changes();
+
+        assert!(manager.apply_core_diff(&old, &enabled, &sites, &bindings, binding.clone()).is_err());
+        assert!(sites.get_sites_for_binding(&binding.id).is_empty());
+        assert!(bindings.lock().unwrap().get_binding_runtimes().is_empty());
+        assert!(!changes.has_changed().unwrap());
+        drop(reserved);
+
+        // A retry with unchanged saved settings must still start the listener.
+        manager.apply_core_diff(&enabled, &enabled, &sites, &bindings, binding.clone()).unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        let telemetry_sites = sites.get_sites_for_binding(&binding.id);
+        assert_eq!(telemetry_sites.len(), 1);
+        let telemetry_site_id = telemetry_sites[0].site.id.clone();
+        let runtime = Arc::clone(&bindings.lock().unwrap().get_binding_runtimes()[0]);
+        tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", port))).await.unwrap().unwrap();
+
+        let mut rotated = enabled.clone();
+        rotated.telemetry.bearer_token = Some("second-token".into());
+        manager.apply_core_diff(&enabled, &rotated, &sites, &bindings, binding.clone()).unwrap();
+        assert!(Arc::ptr_eq(&runtime, &bindings.lock().unwrap().get_binding_runtimes()[0]));
+        assert!(!changes.has_changed().unwrap());
+
+        manager.apply_core_diff(&rotated, &old, &sites, &bindings, binding.clone()).unwrap();
+        assert!(runtime.stop_binding_token.is_cancelled());
+        assert!(bindings.lock().unwrap().get_binding_runtimes().is_empty());
+        assert!(sites.get_sites_for_binding(&binding.id).is_empty());
+        assert!(sites.get_site_by_id(&telemetry_site_id).is_err());
+        assert!(changes.has_changed().unwrap());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+
+        manager.apply_core_diff(&old, &enabled, &sites, &bindings, binding.clone()).unwrap();
+        assert_eq!(sites.get_sites_for_binding(&binding.id).len(), 1);
+        manager.apply_core_diff(&enabled, &old, &sites, &bindings, binding).unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_acme_changes_notify_even_with_admin_and_telemetry_changes() {
+        let mut sites = SiteManager::new();
+        let admin_site = Site::new();
+        sites.sites.insert(admin_site.id.clone(), Arc::new(ArcSwap::from_pointee(SiteRuntime::new(admin_site.clone()))));
+        sites.add_site_relationships(vec![BindingSiteRelationship { binding_id: get_admin_portal_binding().id, site_id: admin_site.id }]);
+        let bindings = Mutex::new(BindingManager::new());
+        let manager = ConfigurationManager::new();
+        let binding = Binding { ip: "127.0.0.1".into(), port: 0, ..get_telemetry_binding() };
+        let old = Core::new();
+        let mut updated = old.clone();
+        updated.tls_settings.account_email = "admin@example.com".into();
+        updated.admin_portal.domain_name = "admin.example.com".into();
+        updated.admin_portal.tls_automatic_enabled = true;
+        updated.telemetry.bearer_token = Some("token".into());
+        let mut changes = sites.subscribe_changes();
+
+        manager.apply_core_diff(&old, &updated, &sites, &bindings, binding.clone()).unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        assert_eq!(sites.get_sites_for_binding(&binding.id).len(), 1);
+        assert_eq!(sites.get_sites_for_binding(&get_admin_portal_binding().id)[0].site.hostnames, vec!["admin.example.com"]);
+        assert_eq!(sites.get_sites_for_binding(&binding.id)[0].site.hostnames, vec!["admin.example.com"]);
+
+        let mut staging = updated.clone();
+        staging.tls_settings.use_staging_server = !updated.tls_settings.use_staging_server;
+        manager.apply_core_diff(&updated, &staging, &sites, &bindings, binding.clone()).unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        manager.apply_core_diff(&staging, &staging, &sites, &bindings, binding.clone()).unwrap();
+        assert!(!changes.has_changed().unwrap());
+
+        let mut disabled = staging.clone();
+        disabled.telemetry.bearer_token = None;
+        manager.apply_core_diff(&staging, &disabled, &sites, &bindings, binding.clone()).unwrap();
+        changes.borrow_and_update();
+        let mut no_email = disabled.clone();
+        no_email.tls_settings.account_email.clear();
+        manager.apply_core_diff(&disabled, &no_email, &sites, &bindings, binding).unwrap();
+        assert!(changes.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn failed_admin_refresh_does_not_skip_acme_notification_or_telemetry_update() {
+        let sites = SiteManager::new();
+        let bindings = Mutex::new(BindingManager::new());
+        let manager = ConfigurationManager::new();
+        let binding = Binding { ip: "127.0.0.1".into(), port: 0, ..get_telemetry_binding() };
+        let old = Core::new();
+        let mut updated = old.clone();
+        updated.admin_portal.domain_name = "admin.example.com".into();
+        updated.tls_settings.account_email = "admin@example.com".into();
+        updated.telemetry.bearer_token = Some("token".into());
+        let changes = sites.subscribe_changes();
+        assert!(manager.apply_core_diff(&old, &updated, &sites, &bindings, binding.clone()).is_err());
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(sites.get_sites_for_binding(&binding.id).len(), 1);
+        let mut disabled = updated.clone();
+        disabled.telemetry.bearer_token = None;
+        manager.apply_core_diff(&updated, &disabled, &sites, &bindings, binding).unwrap();
     }
 
     #[test]
