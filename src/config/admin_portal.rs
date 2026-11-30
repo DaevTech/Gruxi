@@ -98,6 +98,9 @@ impl AdminPortal {
                         errors.push(format!("TLS key path is not a file: {}", key_path.display()));
                     }
                 }
+            if let Err(error) = crate::tls::http_tls::validate_admin_certificate(self) {
+                errors.push(error);
+            }
         }
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }
@@ -109,5 +112,16 @@ impl AdminPortal {
 
     pub fn get_tls_key_path(&self) -> String {
         self.tls_key_path.clone().unwrap_or_default()
+    }
+
+    pub fn apply_site_tls(&self, site: &mut Site) {
+        site.hostnames = if self.tls_automatic_enabled && !self.domain_name.is_empty() {
+            vec![self.domain_name.clone()]
+        } else {
+            vec!["*".to_string()]
+        };
+        site.tls_automatic_enabled = self.tls_automatic_enabled;
+        site.tls_cert_path = self.get_tls_certificate_path();
+        site.tls_key_path = self.get_tls_key_path();
     }
 }

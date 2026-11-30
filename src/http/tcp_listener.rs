@@ -91,7 +91,6 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                         Ok(acceptor) => tls_acceptor = acceptor,
                         Err(e) => {
                             error!("TLS refresh failed for {}:{}: {}", binding_runtime.binding.ip, binding_runtime.binding.port, e);
-                            break;
                         }
                     }
                 },

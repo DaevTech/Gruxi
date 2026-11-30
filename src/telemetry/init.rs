@@ -24,16 +24,9 @@ pub fn get_telemetry_site() -> Site {
     let tls_cert_path = admin_portal.get_tls_certificate_path();
     let tls_key_path = admin_portal.get_tls_key_path();
 
-    let telemetry_hostnames = if tls_automatic_enabled {
-        let domain = &admin_portal.domain_name;
-        if !domain.is_empty() { vec![domain.clone()] } else { vec!["*".to_string()] }
-    } else {
-        vec!["*".to_string()]
-    };
-
     let mut telemetry_site = Site {
         id: Uuid::new_v4().to_string(),
-        hostnames: telemetry_hostnames,
+        hostnames: vec![],
         is_default: true,
         is_enabled: true,
         tls_automatic_enabled,
@@ -51,6 +44,7 @@ pub fn get_telemetry_site() -> Site {
         canonical_host: "".to_string(),
     };
 
+    admin_portal.apply_site_tls(&mut telemetry_site);
     telemetry_site.init();
     telemetry_site
 }

@@ -73,21 +73,11 @@ pub fn get_admin_portal_site() -> Site {
         url_match: vec!["*".to_string()],
     };
 
-    // Get the admin portal configuration
-    // If automatic TLS is enabled and a domain is configured, use that domain
-    // Otherwise use wildcard to match any hostname
     let core_config = get_configuration_manager().get_core().load();
-
-    let admin_hostnames = if core_config.admin_portal.tls_automatic_enabled {
-        let domain = &core_config.admin_portal.domain_name;
-        if !domain.is_empty() { vec![domain.clone()] } else { vec!["*".to_string()] }
-    } else {
-        vec!["*".to_string()]
-    };
 
     let mut admin_site = Site {
         id: Uuid::new_v4().to_string(),
-        hostnames: admin_hostnames,
+        hostnames: vec![],
         is_default: true,
         is_enabled: true,
         tls_automatic_enabled: core_config.admin_portal.tls_automatic_enabled,
@@ -134,6 +124,7 @@ pub fn get_admin_portal_site() -> Site {
         canonical_host: "".to_string(),
     };
 
+    core_config.admin_portal.apply_site_tls(&mut admin_site);
     admin_site.init();
 
     admin_site

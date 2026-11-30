@@ -11,7 +11,7 @@ use crate::{
     admin_portal::init::{get_admin_portal_binding, get_admin_portal_site},
     telemetry::init::{get_telemetry_binding, get_telemetry_site},
     runtime::configuration_manager::get_configuration_manager,
-    config::{binding::Binding, binding_site_relation::BindingSiteRelationship, site::Site},
+    config::{admin_portal::AdminPortal, binding::Binding, binding_site_relation::BindingSiteRelationship, site::Site},
     core::database_connection::get_database_connection,
     database::data::site_db::load_sites_from_db,
     error::{
@@ -180,6 +180,31 @@ impl SiteManager {
         self.notify_change();
     }
 
+    pub fn refresh_admin_tls(&self, admin: &AdminPortal) -> Result<(), GruxiError> {
+        let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
+        self.refresh_admin_tls_locked(admin)?;
+        self.notify_change();
+        Ok(())
+    }
+
+    fn refresh_admin_tls_locked(&self, admin: &AdminPortal) -> Result<(), GruxiError> {
+        let lookup = self.binding_to_sites_lookup.load();
+        let admin_id = get_admin_portal_binding().id;
+        let telemetry_id = get_telemetry_binding().id;
+        let admin_slots = lookup.get(&admin_id).filter(|slots| slots.len() == 1)
+            .ok_or_else(|| GruxiError::new(GruxiErrorKind::Internal("admin site missing from runtime"), admin_id))?;
+        for slot in admin_slots.iter().chain(lookup.get(&telemetry_id).into_iter().flatten()) {
+            let previous = slot.load_full();
+            let mut site = previous.site.clone();
+            admin.apply_site_tls(&mut site);
+            slot.store(Arc::new(SiteRuntime {
+                site,
+                processors: Arc::clone(&previous.processors),
+            }));
+        }
+        Ok(())
+    }
+
     pub fn get_binding_ids_for_site(&self, site_id: &str) -> Result<Vec<String>, GruxiError> {
         let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
         let connection = get_database_connection().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ConnectionFailed), e))?;
@@ -267,6 +292,8 @@ impl SiteManager {
     }
 
     pub fn record_generated_tls_paths(&self, original: &Arc<SiteRuntime>, is_admin: bool, cert_path: &str, key_path: &str) -> Result<(), GruxiError> {
+        let configuration = get_configuration_manager();
+        let _core_guard = configuration.lock_core_updates()?;
         let _guard = self.update_lock.lock().map_err(|e| GruxiError::new(GruxiErrorKind::Internal("site manager lock poisoned"), e.to_string()))?;
         let slot = self.sites
             .get(&original.site.id)
@@ -300,13 +327,19 @@ impl SiteManager {
             statement.bind((3, original.site.id.as_str())).map_err(db_error)?;
             statement.next().map_err(db_error)?;
         }
-        let mut site = original.site.clone();
-        site.tls_cert_path = cert_path.to_string();
-        site.tls_key_path = key_path.to_string();
-        slot.store(Arc::new(SiteRuntime {
-            site,
-            processors: Arc::clone(&original.processors),
-        }));
+        if is_admin {
+            let core = configuration.set_generated_admin_tls_paths(&_core_guard, cert_path, key_path);
+            self.refresh_admin_tls_locked(&core.admin_portal)?;
+            self.notify_change();
+        } else {
+            let mut site = original.site.clone();
+            site.tls_cert_path = cert_path.to_string();
+            site.tls_key_path = key_path.to_string();
+            slot.store(Arc::new(SiteRuntime {
+                site,
+                processors: Arc::clone(&original.processors),
+            }));
+        }
         Ok(())
     }
 
@@ -423,6 +456,69 @@ mod tests {
         let relationships = manager.get_sites_bindings_from_db(connection).unwrap();
         manager.add_site_relationships(relationships);
         manager
+    }
+
+    #[test]
+    fn admin_tls_refresh_updates_existing_slots_and_notifies_once() {
+        let mut manager = SiteManager::new();
+        let mut relationships = Vec::new();
+        for binding in [get_admin_portal_binding(), get_telemetry_binding()] {
+            let site = Site::new();
+            relationships.push(BindingSiteRelationship { binding_id: binding.id, site_id: site.id.clone() });
+            manager.sites.insert(site.id.clone(), Arc::new(ArcSwap::from_pointee(SiteRuntime::new(site))));
+        }
+        manager.add_site_relationships(relationships);
+        let admin_id = get_admin_portal_binding().id;
+        let telemetry_id = get_telemetry_binding().id;
+        let before_admin = manager.get_sites_for_binding(&admin_id).remove(0);
+        let before_telemetry = manager.get_sites_for_binding(&telemetry_id).remove(0);
+        let mut changes = manager.subscribe_changes();
+        let mut admin = AdminPortal {
+            is_enabled: true,
+            domain_name: "admin.example.com".into(),
+            tls_automatic_enabled: true,
+            tls_certificate_path: Some("cert.pem".into()),
+            tls_key_path: Some("key.pem".into()),
+            allow_unauthenticated_access: false,
+        };
+        manager.refresh_admin_tls(&admin).unwrap();
+        assert_eq!(*changes.borrow_and_update(), 1);
+        for (binding_id, before) in [(&admin_id, &before_admin), (&telemetry_id, &before_telemetry)] {
+            let after = manager.get_sites_for_binding(binding_id).remove(0);
+            assert_eq!(after.site.id, before.site.id);
+            assert_eq!(after.site.hostnames, vec!["admin.example.com"]);
+            assert!(after.site.tls_automatic_enabled);
+            assert_eq!(after.site.tls_cert_path, "cert.pem");
+            assert_eq!(after.site.tls_key_path, "key.pem");
+            assert!(Arc::ptr_eq(&after.processors, &before.processors));
+        }
+        assert_eq!(before_admin.site.hostnames, vec!["*"]);
+        admin.tls_automatic_enabled = false;
+        manager.refresh_admin_tls(&admin).unwrap();
+        assert_eq!(*changes.borrow_and_update(), 2);
+        for binding_id in [&admin_id, &telemetry_id] {
+            let site = manager.get_sites_for_binding(binding_id).remove(0);
+            assert_eq!(site.site.hostnames, vec!["*"]);
+            assert!(!site.site.tls_automatic_enabled);
+        }
+    }
+
+    #[test]
+    fn admin_tls_refresh_does_not_create_absent_telemetry_site() {
+        let mut manager = SiteManager::new();
+        let site = Site::new();
+        manager.sites.insert(site.id.clone(), Arc::new(ArcSwap::from_pointee(SiteRuntime::new(site.clone()))));
+        manager.add_site_relationships(vec![BindingSiteRelationship { binding_id: get_admin_portal_binding().id, site_id: site.id }]);
+        let admin = AdminPortal {
+            is_enabled: true,
+            domain_name: String::new(),
+            tls_automatic_enabled: false,
+            tls_certificate_path: None,
+            tls_key_path: None,
+            allow_unauthenticated_access: false,
+        };
+        manager.refresh_admin_tls(&admin).unwrap();
+        assert!(manager.get_sites_for_binding(&get_telemetry_binding().id).is_empty());
     }
 
     #[test]

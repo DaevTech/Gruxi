@@ -17,10 +17,28 @@ use tokio_rustls::rustls::sign::CertifiedKey as RustlsCertifiedKey;
 use tokio_rustls::rustls::{self, ServerConfig as RustlsServerConfig};
 
 use crate::config::binding::Binding;
+use crate::config::admin_portal::AdminPortal;
 use crate::config::site::Site;
 use std::sync::Arc;
 
 static CERT_BUILD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub fn validate_admin_certificate(admin: &AdminPortal) -> Result<(), String> {
+    let cert_path = admin.get_tls_certificate_path();
+    let key_path = admin.get_tls_key_path();
+    if cert_path.is_empty() && key_path.is_empty() {
+        return Ok(());
+    }
+    if cert_path.is_empty() || key_path.is_empty() {
+        return Err("Both admin TLS certificate and key paths must be provided".to_string());
+    }
+    let mut site = Site::new();
+    site.tls_cert_path = cert_path;
+    site.tls_key_path = key_path;
+    let (certs, key) = read_certificates_from_disk(&site).map_err(|error| format!("Unable to load admin TLS certificate and private key: {}", error))?;
+    let signing_key = aws_lc_rs::sign::any_supported_type(&key).map_err(|e| format!("Invalid admin TLS private key: {}", e))?;
+    RustlsCertifiedKey::new(certs, signing_key).keys_match().map_err(|e| format!("Admin TLS certificate and private key do not match: {}", e))
+}
 
 // Persist generated cert/key to disk and update configuration for a specific site
 pub async fn persist_generated_tls_for_site(site: &Arc<SiteRuntime>, cert_pem: &str, key_pem: &str, is_admin: bool) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
@@ -124,13 +142,17 @@ impl ResolvesServerCert for UnifiedCertResolver {
 /// Build a unified certificate resolver that handles both ACME and manual certificates.
 pub async fn build_unified_cert_resolver(binding: &Binding) -> Result<UnifiedCertResolver, Box<dyn std::error::Error + Send + Sync>> {
     let _build = CERT_BUILD_LOCK.lock().await;
+    let sites = get_site_manager().get_sites_for_binding(&binding.id);
+    build_unified_cert_resolver_for_sites(binding, &sites).await
+}
+
+async fn build_unified_cert_resolver_for_sites(binding: &Binding, sites: &[Arc<SiteRuntime>]) -> Result<UnifiedCertResolver, Box<dyn std::error::Error + Send + Sync>> {
     debug!("Building unified cert resolver for {}:{}", binding.ip, binding.port);
 
     let mut resolver = UnifiedCertResolver::new();
     let mut fallback_certificate: Option<std::sync::Arc<RustlsCertifiedKey>> = None;
 
     // Get sites for this binding
-    let sites = get_site_manager().get_sites_for_binding(&binding.id);
     for runtime in sites.iter().filter(|runtime| runtime.site.is_enabled && runtime.site.tls_automatic_enabled) {
         resolver.acme_hosts.extend(runtime.site.hostnames.iter().map(|hostname| hostname.trim().to_lowercase()));
     }
@@ -138,6 +160,9 @@ pub async fn build_unified_cert_resolver(binding: &Binding) -> Result<UnifiedCer
     // Skip sites that are disabled or have ACME enabled - they'll be handled by the ACME resolver
     for runtime in sites.iter().filter(|runtime| runtime.site.is_enabled && !runtime.site.tls_automatic_enabled) {
         let site = &runtime.site;
+        if (binding.is_admin || binding.is_telemetry) && (site.tls_cert_path.is_empty() != site.tls_key_path.is_empty()) {
+            return Err(format!("Both TLS certificate and key paths are required for binding {}", binding.id).into());
+        }
         // Determine SANs for this site
         let mut sans: Vec<String> = site.hostnames.iter().filter(|&h| !h.trim().is_empty() && h != "*").cloned().collect();
         let has_wildcard = site.hostnames.contains(&"*".to_string());
@@ -167,6 +192,9 @@ pub async fn build_unified_cert_resolver(binding: &Binding) -> Result<UnifiedCer
                     // We dont want to fallback to other methods if user explicitly set paths
                     // And also, we dont want to overwrite it with a self signed cert
                     if !site.tls_cert_path.is_empty() && !site.tls_key_path.is_empty() {
+                        if binding.is_admin || binding.is_telemetry {
+                            return Err(format!("Failed to load configured TLS certificate for binding {}", binding.id).into());
+                        }
                         error!(
                             "Site: '{}' with hostnames '{:?}' Failed to load TLS certificates from disk paths - Administrator is needed to fix this issue",
                             site.id, site.hostnames
@@ -201,7 +229,7 @@ pub async fn build_unified_cert_resolver(binding: &Binding) -> Result<UnifiedCer
 
         // Final attempt is to create self-signed certificates
         if certificates.is_none() {
-            let generated_certs = generate_self_signed_certificate_and_persist(runtime, sans.clone(), binding.is_admin).await;
+            let generated_certs = generate_self_signed_certificate_and_persist(runtime, sans.clone(), binding.is_admin || binding.is_telemetry).await;
             if let Some(certs) = generated_certs {
                 debug!("Generated self-signed certificate, because of missing certificates, for site '{}' with hostnames: {:?}", site.id, sans);
                 certificates = Some(certs);
@@ -220,6 +248,9 @@ pub async fn build_unified_cert_resolver(binding: &Binding) -> Result<UnifiedCer
         // Build certified key
         let signing_key = aws_lc_rs::sign::any_supported_type(&priv_key).map_err(|e| format!("Unsupported private key type: {}", e))?;
         let certified = RustlsCertifiedKey::new(cert_chain, signing_key);
+        if binding.is_admin || binding.is_telemetry {
+            certified.keys_match().map_err(|e| format!("TLS certificate and key do not match: {}", e))?;
+        }
         let certified_arc = std::sync::Arc::new(certified);
 
         // Set as fallback if this is the first certificate
@@ -384,75 +415,42 @@ fn get_certificates_from_config(site: &Site) -> Option<(Vec<CertificateDer<'stat
 }
 
 fn get_certificates_from_disk(site: &Site) -> Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    // Load certificates from disk if paths are provided
     if site.tls_cert_path.is_empty() || site.tls_key_path.is_empty() {
         return None;
     }
+    match read_certificates_from_disk(site) {
+        Ok(certificates) => Some(certificates),
+        Err(error) => {
+            warn!("Site: '{}' Failed to load TLS certificates: {}", site.id, error);
+            None
+        }
+    }
+}
 
-    // Load from PEM files
-    let path_test = Path::new(&site.tls_cert_path);
-    let cert_file_result = if path_test.is_absolute() {
-        std::fs::File::open(&site.tls_cert_path)
-    } else {
-        // If relative path, we assume it's relative to the certificates directory
-        let app_paths = get_app_paths();
-        let full_path = app_paths.certificates_dir.join(&site.tls_cert_path);
-        std::fs::File::open(full_path)
-    };
-
-    let cert_file = match cert_file_result {
-        Ok(f) => f,
-        Err(e) => {
-            warn!("Site: '{}' Failed to open TLS cert file '{}': {}", site.id, site.tls_cert_path, e);
-            return None;
+fn read_certificates_from_disk(site: &Site) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+    let resolve_path = |path: &str| {
+        if Path::new(path).is_absolute() {
+            Path::new(path).to_path_buf()
+        } else {
+            get_app_paths().certificates_dir.join(path)
         }
     };
-
-    let key_file_result = if Path::new(&site.tls_key_path).is_absolute() {
-        std::fs::File::open(&site.tls_key_path)
-    } else {
-        let app_paths = get_app_paths();
-        let full_path = app_paths.certificates_dir.join(&site.tls_key_path);
-        std::fs::File::open(full_path)
-    };
-    let key_file = match key_file_result {
-        Ok(f) => f,
-        Err(e) => {
-            warn!("Site: '{}' Failed to open TLS key file '{}': {}", site.id, site.tls_key_path, e);
-            return None;
-        }
-    };
-
+    let cert_file = std::fs::File::open(resolve_path(&site.tls_cert_path))
+        .map_err(|e| format!("Failed to open certificate '{}': {}", site.tls_cert_path, e))?;
+    let key_file = std::fs::File::open(resolve_path(&site.tls_key_path))
+        .map_err(|e| format!("Failed to open private key '{}': {}", site.tls_key_path, e))?;
     let mut cert_reader = BufReader::new(cert_file);
     let mut key_reader = BufReader::new(key_file);
-
-    let certs_result: Result<Vec<CertificateDer<'static>>, _> = rustls_pemfile::certs(&mut cert_reader).collect();
-    let cert_chain = match certs_result {
-        Ok(certs) if certs.is_empty() => {
-            warn!("Site: '{}' Certificate file '{}' contains no valid certificates", site.id, site.tls_cert_path);
-            return None;
-        }
-        Ok(certs) => certs,
-        Err(e) => {
-            warn!("Site: '{}' Failed to parse TLS cert file '{}': {}", site.id, site.tls_cert_path, e);
-            return None;
-        }
-    };
-
-    let key_result = rustls_pemfile::private_key(&mut key_reader);
-    let priv_key = match key_result {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            warn!("Site: '{}' No private key found in '{}'", site.id, site.tls_key_path);
-            return None;
-        }
-        Err(e) => {
-            warn!("Site: '{}' Failed to parse TLS key file '{}': {}", site.id, site.tls_key_path, e);
-            return None;
-        }
-    };
-
-    Some((cert_chain, priv_key))
+    let cert_chain: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("Failed to parse certificate '{}': {}", site.tls_cert_path, e))?;
+    if cert_chain.is_empty() {
+        return Err(format!("Certificate file '{}' contains no certificates", site.tls_cert_path));
+    }
+    let priv_key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| format!("Failed to parse private key '{}': {}", site.tls_key_path, e))?
+        .ok_or_else(|| format!("No private key found in '{}'", site.tls_key_path))?;
+    Ok((cert_chain, priv_key))
 }
 
 /// Build a unified TLS acceptor that handles both ACME and manual certificates.
@@ -484,4 +482,106 @@ pub async fn build_unified_tls_acceptor(binding: &Binding) -> Result<TlsAcceptor
     let tls_acceptor = TlsAcceptor::from(std::sync::Arc::new(server_config));
 
     Ok(tls_acceptor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acceptor(resolver: UnifiedCertResolver) -> TlsAcceptor {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let server_config = RustlsServerConfig::builder_with_provider(provider.clone().into())
+            .with_safe_default_protocol_versions().unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver));
+        TlsAcceptor::from(Arc::new(server_config))
+    }
+
+    async fn handshake_certificate(acceptor: TlsAcceptor, trusted: &[CertificateDer<'static>]) -> Vec<u8> {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in trusted {
+            roots.add(cert.clone()).unwrap();
+        }
+        let client_config = rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions().unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let (client, server) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move { acceptor.accept(server).await.unwrap() });
+        let client = tokio_rustls::TlsConnector::from(Arc::new(client_config))
+            .connect(rustls_pki_types::ServerName::try_from("localhost").unwrap(), client).await.unwrap();
+        let served = client.get_ref().1.peer_certificates().unwrap()[0].as_ref().to_vec();
+        server.await.unwrap();
+        served
+    }
+
+    #[tokio::test]
+    async fn admin_certificate_refresh_serves_new_certificate_and_rejects_bad_files() {
+        let name = uuid::Uuid::new_v4();
+        let cert_path = std::env::temp_dir().join(format!("gruxi-{}-first-cert.pem", name));
+        let key_path = std::env::temp_dir().join(format!("gruxi-{}-first-key.pem", name));
+        let new_cert_path = std::env::temp_dir().join(format!("gruxi-{}-second-cert.pem", name));
+        let new_key_path = std::env::temp_dir().join(format!("gruxi-{}-second-key.pem", name));
+        let first = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let second = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certs = vec![first.cert.der().clone(), second.cert.der().clone()];
+        let binding = Binding { is_admin: true, is_tls: true, ..Binding::new() };
+        let mut site = Site::new();
+        site.tls_cert_path = cert_path.to_string_lossy().into_owned();
+        site.tls_key_path = key_path.to_string_lossy().into_owned();
+
+        std::fs::write(&cert_path, first.cert.pem()).unwrap();
+        std::fs::write(&key_path, first.signing_key.serialize_pem()).unwrap();
+        let old = build_unified_cert_resolver_for_sites(&binding, &[Arc::new(SiteRuntime::new(site.clone()))]).await.unwrap();
+        let old = acceptor(old);
+        assert_eq!(handshake_certificate(old.clone(), &certs).await, certs[0].as_ref());
+
+        std::fs::write(&new_cert_path, second.cert.pem()).unwrap();
+        std::fs::write(&new_key_path, second.signing_key.serialize_pem()).unwrap();
+        site.tls_cert_path = new_cert_path.to_string_lossy().into_owned();
+        site.tls_key_path = new_key_path.to_string_lossy().into_owned();
+        let runtime = Arc::new(SiteRuntime::new(site));
+        let updated = build_unified_cert_resolver_for_sites(&binding, &[Arc::clone(&runtime)]).await.unwrap();
+        let updated = acceptor(updated);
+        assert_eq!(handshake_certificate(updated.clone(), &certs).await, certs[1].as_ref());
+
+        std::fs::write(&new_key_path, first.signing_key.serialize_pem()).unwrap();
+        assert!(build_unified_cert_resolver_for_sites(&binding, &[runtime]).await.is_err());
+        assert_eq!(handshake_certificate(updated, &certs).await, certs[1].as_ref());
+        std::fs::remove_file(cert_path).unwrap();
+        std::fs::remove_file(key_path).unwrap();
+        std::fs::remove_file(new_cert_path).unwrap();
+        std::fs::remove_file(new_key_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_certificate_validation_rejects_missing_invalid_and_mismatched_keys() {
+        let name = uuid::Uuid::new_v4();
+        let cert_path = std::env::temp_dir().join(format!("gruxi-{}-cert.pem", name));
+        let key_path = std::env::temp_dir().join(format!("gruxi-{}-key.pem", name));
+        let first = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let second = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        std::fs::write(&cert_path, first.cert.pem()).unwrap();
+        std::fs::write(&key_path, first.signing_key.serialize_pem()).unwrap();
+        let mut admin = AdminPortal {
+            is_enabled: true,
+            domain_name: String::new(),
+            tls_automatic_enabled: false,
+            tls_certificate_path: Some(cert_path.to_string_lossy().into_owned()),
+            tls_key_path: Some(key_path.to_string_lossy().into_owned()),
+            allow_unauthenticated_access: false,
+        };
+        assert!(validate_admin_certificate(&admin).is_ok());
+        std::fs::write(&key_path, second.signing_key.serialize_pem()).unwrap();
+        assert!(validate_admin_certificate(&admin).is_err());
+        std::fs::write(&key_path, "invalid key").unwrap();
+        assert!(validate_admin_certificate(&admin).is_err());
+        admin.tls_key_path = None;
+        assert!(validate_admin_certificate(&admin).is_err());
+        admin.tls_certificate_path = None;
+        assert!(validate_admin_certificate(&admin).is_ok());
+        std::fs::remove_file(cert_path).unwrap();
+        std::fs::remove_file(key_path).unwrap();
+    }
 }
