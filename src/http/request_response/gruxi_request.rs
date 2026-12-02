@@ -39,6 +39,7 @@ struct GruxiRequestData {
     body_size_hint: u64,
     hostname: String,
     remote_ip: Option<SocketAddr>,
+    is_tls_connection: Option<bool>,
 }
 
 impl GruxiRequestData {
@@ -47,6 +48,7 @@ impl GruxiRequestData {
             body_size_hint,
             hostname,
             remote_ip: None,
+            is_tls_connection: None,
         }
     }
 }
@@ -161,6 +163,11 @@ impl GruxiRequest {
         self.data.remote_ip = Some(remote_ip);
     }
 
+    // Records whether the connection the request arrived on is TLS, as the URI scheme is absent for HTTP/1.x
+    pub fn set_tls_connection(&mut self, is_tls: bool) {
+        self.data.is_tls_connection = Some(is_tls);
+    }
+
     pub fn get_remote_ip(&self) -> Option<SocketAddr> {
         self.data.remote_ip
     }
@@ -190,7 +197,12 @@ impl GruxiRequest {
     }
 
     pub fn get_scheme(&self) -> &str {
-        self.parts.uri.scheme_str().unwrap_or("http")
+        match self.data.is_tls_connection {
+            Some(true) => "https",
+            Some(false) => "http",
+            // Origin-form requests (HTTP/1.x) carry no scheme, so it is only a fallback when the connection type is unknown
+            None => self.parts.uri.scheme_str().unwrap_or("http"),
+        }
     }
 
     pub fn get_http_version(&self) -> &'static str {
@@ -233,17 +245,29 @@ impl GruxiRequest {
     }
 
     pub fn is_https(&self) -> bool {
-        self.parts.uri.scheme_str().map(|s| s.eq_ignore_ascii_case("https")).unwrap_or(false)
+        self.get_scheme().eq_ignore_ascii_case("https")
     }
 
+    // The port the client connected to, as given by the URI authority or the Host header, otherwise the default for the scheme
     pub fn get_server_port(&self) -> u16 {
         if let Some(port) = self.parts.uri.port_u16() {
-            port
-        } else if self.is_https() {
-            443
-        } else {
-            80
+            return port;
         }
+        if let Some(host) = self.parts.headers.get(HOST).and_then(|h| h.to_str().ok())
+            && let Some(port) = Self::port_from_host(host)
+        {
+            return port;
+        }
+        if self.is_https() { 443 } else { 80 }
+    }
+
+    fn port_from_host(host: &str) -> Option<u16> {
+        // For IPv6 literals ("[::1]:8080") only a colon after the closing bracket separates a port
+        let after_host = match host.rfind(']') {
+            Some(bracket) => &host[bracket + 1..],
+            None => &host[host.find(':')?..],
+        };
+        after_host.strip_prefix(':')?.parse().ok()
     }
     // Returns the full body bytes. Beware this consumes the internal body bytes
     pub async fn get_body_bytes(&mut self) -> Bytes {
@@ -362,10 +386,10 @@ impl GruxiRequest {
         }
 
         // Add X-Forwarded-Proto header
-        let scheme = self.parts.uri.scheme_str().unwrap_or("http");
+        let scheme = self.get_scheme().to_string();
         self.parts
             .headers
-            .insert("X-Forwarded-Proto", HeaderValue::from_str(scheme).unwrap_or(HeaderValue::from_static("http")));
+            .insert("X-Forwarded-Proto", HeaderValue::from_str(&scheme).unwrap_or(HeaderValue::from_static("http")));
 
         // X-Forwarded-Host header
         let hostname_port = self.get_original_host();
@@ -498,5 +522,23 @@ mod tests {
         let req = make_request_with_accept_encoding("identity;q=0, gzip");
         assert!(!req.check_accepted_encoding("identity"));
         assert!(req.check_accepted_encoding("gzip"));
+    }
+
+    #[test]
+    fn scheme_and_port_follow_the_connection_for_origin_form_requests() {
+        let req = Request::builder().uri("/path").header("Host", "example.com").body(Bytes::new()).unwrap();
+        let mut req = GruxiRequest::new(req);
+        assert_eq!((req.get_scheme(), req.is_https(), req.get_server_port()), ("http", false, 80));
+
+        req.set_tls_connection(true);
+        assert_eq!((req.get_scheme(), req.is_https(), req.get_server_port()), ("https", true, 443));
+    }
+
+    #[test]
+    fn server_port_is_taken_from_the_host_header() {
+        let port = |host: &str| GruxiRequest::new(Request::builder().uri("/").header("Host", host).body(Bytes::new()).unwrap()).get_server_port();
+        assert_eq!(port("example.com:8080"), 8080);
+        assert_eq!(port("[::1]:8443"), 8443);
+        assert_eq!(port("[::1]"), 80);
     }
 }

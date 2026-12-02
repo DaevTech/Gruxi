@@ -114,6 +114,13 @@ impl GruxiResponse {
         self.data.body_size_hint
     }
 
+    pub fn get_buffered_body(&self) -> Option<Bytes> {
+        match &self.body {
+            GruxiBody::Buffered(bytes) => Some(bytes.clone()),
+            GruxiBody::Streaming(_) | GruxiBody::StreamingBoxed(_) => None,
+        }
+    }
+
     pub fn get_status(&self) -> u16 {
         self.parts.status.as_u16()
     }
@@ -154,7 +161,6 @@ impl GruxiResponse {
             GruxiBody::Streaming(incoming) => BoxBody::new(incoming.map_err(box_err)),
             GruxiBody::StreamingBoxed(boxed_body) => boxed_body,
         };
-
 
         Response::from_parts(self.parts, body)
     }

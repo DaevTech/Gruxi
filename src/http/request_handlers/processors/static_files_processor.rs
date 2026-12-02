@@ -2,6 +2,7 @@ use crate::error;
 use crate::file::file_entry::ContentResult;
 use crate::file::file_reader_cache::get_file_reader_cache;
 use crate::http::http_util::trailing_slash_check;
+use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
 use crate::runtime::binding_manager::BindingRuntime;
 use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::{
@@ -102,7 +103,7 @@ impl ProcessorTrait for StaticFileProcessor {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
-    async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site, _binding_runtime: &BindingRuntime) -> Result<GruxiResponse, GruxiError> {
+    async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site, _binding_runtime: &BindingRuntime, _processors: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
         // Check and normalize web root if not already done
         if self.normalized_web_root.is_none() {
             error!("StaticFileProcessor web root is not initialized as expected for id: '{}'", self.id);
@@ -191,9 +192,10 @@ impl ProcessorTrait for StaticFileProcessor {
 
             // Check if we can find a index file in the directory
             let mut found_index = false;
+            let directory_path = normalized_path.get_path().trim_end_matches('/').to_string();
             for file in &self.web_root_index_file_list {
                 // Get the file, if it exists
-                let file_index_to_check = format!("{}/{}", normalized_path.get_path(), file);
+                let file_index_to_check = format!("{}/{}", directory_path, file);
                 let normalized_path_result = normalized_path.set_path(&file_index_to_check, true);
                 match normalized_path_result {
                     Ok(_) => {}
@@ -237,14 +239,14 @@ impl ProcessorTrait for StaticFileProcessor {
         let (stream, content_result) = file_data.get_content_stream(gruxi_request).await;
 
         // Determine response status and handle range-specific logic
-        let (status_code, content_type_override, content_range_header, encoding) = match content_result {
+        let (status_code, content_type_override, content_range_header, encoding, buffered_content) = match content_result {
             ContentResult::SingleRange { content_range } => {
                 // Single range - 206 Partial Content
-                (206, None, Some(content_range), None)
+                (206, None, Some(content_range), None, None)
             }
             ContentResult::MultipartRange { content_type } => {
                 // Multiple ranges - 206 Partial Content with multipart/byteranges
-                (206, Some(content_type), None, None)
+                (206, Some(content_type), None, None, None)
             }
             ContentResult::RangeNotSatisfiable => {
                 // 416 Range Not Satisfiable
@@ -258,9 +260,9 @@ impl ProcessorTrait for StaticFileProcessor {
                 response.headers_mut().insert(hyper::header::ACCEPT_RANGES, accept_ranges_bytes());
                 return Ok(response);
             }
-            ContentResult::Full { encoding } => {
+            ContentResult::Full { encoding, buffered_content } => {
                 // Normal 200 OK response
-                (200, None, None, encoding)
+                (200, None, None, encoding, buffered_content)
             }
             ContentResult::Error => {
                 // If there was an error getting the content, we return a 404 Not Found to avoid revealing information
@@ -269,7 +271,10 @@ impl ProcessorTrait for StaticFileProcessor {
             }
         };
 
-        let mut response = GruxiResponse::new_with_body(status_code, stream);
+        let mut response = match buffered_content {
+            Some(bytes) => GruxiResponse::new_with_bytes(status_code, bytes),
+            None => GruxiResponse::new_with_body(status_code, stream),
+        };
 
         // Set a resource id on the response, for caching
         response.set_resource_id(normalized_path.get_full_path().to_string());
@@ -372,8 +377,53 @@ impl StaticFileProcessor {
                     response.headers_mut().insert(header_name, value);
                 }
             }
-
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::binding::Binding;
+    use crate::runtime::binding_manager::BindingRuntimeConfiguration;
+    use arc_swap::ArcSwap;
+    use hyper::body::Bytes;
+    use hyper_util::{rt::TokioExecutor, server::conn::auto::Builder};
+    use tokio_util::sync::CancellationToken;
+
+    fn test_binding_runtime() -> BindingRuntime {
+        BindingRuntime {
+            binding: Binding::new(),
+            config: ArcSwap::from_pointee(BindingRuntimeConfiguration {
+                hard_connection_timeout: std::time::Duration::from_secs(10),
+            }),
+            stop_binding_token: CancellationToken::new(),
+            http_builder: Builder::new(TokioExecutor::new()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn later_index_files_are_found_when_earlier_ones_are_missing() {
+        let dir = std::env::temp_dir().join(format!("gruxi-static-index-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("index.htm"), "root").unwrap();
+        std::fs::write(dir.join("sub").join("default.html"), "sub").unwrap();
+
+        let mut processor = StaticFileProcessor::new(dir.to_string_lossy().to_string(), vec!["index.html".to_string(), "index.htm".to_string(), "default.html".to_string()]);
+        processor.initialize();
+        let site = Site::new();
+        let binding_runtime = test_binding_runtime();
+        let processors = ProcessorManager::from_site(&site);
+
+        for (uri, expected) in [("http://localhost/", "root"), ("http://localhost/sub/", "sub")] {
+            let request = hyper::Request::builder().uri(uri).header("Host", "localhost").body(Bytes::new()).unwrap();
+            let mut gruxi_request = GruxiRequest::new(request);
+            let mut response = processor.handle_request(&mut gruxi_request, &site, &binding_runtime, &processors).await.unwrap();
+            assert_eq!(response.get_status(), 200, "uri {}", uri);
+            assert_eq!(response.get_body_bytes().await, Bytes::from(expected), "uri {}", uri);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

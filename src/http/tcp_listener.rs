@@ -211,6 +211,7 @@ where
             }
 
             let mut gruxi_request = GruxiRequest::from_hyper(req);
+            gruxi_request.set_tls_connection(binding_runtime.binding.is_tls);
             if let Ok(remote_ip) = &*remote_addr_local {
                 gruxi_request.set_remote_ip(*remote_ip);
             }

@@ -48,7 +48,7 @@ pub struct FileMeta {
 }
 
 pub enum ContentResult {
-    Full { encoding: Option<String> },
+    Full { encoding: Option<String>, buffered_content: Option<Bytes> },
     SingleRange { content_range: String },
     MultipartRange { content_type: String },
     RangeNotSatisfiable,
@@ -222,8 +222,15 @@ impl FileEntry {
                         return (empty_body(), ContentResult::Error);
                     }
                 };
-                let full_body = Full::new(Bytes::from(file_bytes)).map_err(|never| -> BodyError { match never {} });
-                return (BoxBody::new(full_body), ContentResult::Full { encoding: None });
+                let bytes = Bytes::from(file_bytes);
+                let full_body = Full::new(bytes.clone()).map_err(|never| -> BodyError { match never {} });
+                return (
+                    BoxBody::new(full_body),
+                    ContentResult::Full {
+                        encoding: None,
+                        buffered_content: Some(bytes),
+                    },
+                );
             }
 
             // Otherwise we stream, to maintain low memory usage by not loading the full file into memory
@@ -237,7 +244,13 @@ impl FileEntry {
 
             let stream = ReaderStream::with_capacity(file, 64 * 1024).map_ok(Frame::data);
             let streambody = http_body_util::BodyExt::map_err(StreamBody::new(stream), box_err);
-            return (BoxBody::new(streambody), ContentResult::Full { encoding: None });
+            return (
+                BoxBody::new(streambody),
+                ContentResult::Full {
+                    encoding: None,
+                    buffered_content: None,
+                },
+            );
         }
 
         // We prefer gzip if the client accepts it
@@ -246,16 +259,28 @@ impl FileEntry {
         {
             trace!("Serving gzipped content from cache");
             let gzipped_bytes = gzip_content.clone();
-            let boxbody = BoxBody::new(Full::new(gzipped_bytes).map_err(|never| -> BodyError { match never {} }));
-            return (boxbody, ContentResult::Full { encoding: Some("gzip".to_string()) });
+            let boxbody = BoxBody::new(Full::new(gzipped_bytes.clone()).map_err(|never| -> BodyError { match never {} }));
+            return (
+                boxbody,
+                ContentResult::Full {
+                    encoding: Some("gzip".to_string()),
+                    buffered_content: Some(gzipped_bytes),
+                },
+            );
         }
 
         // Otherwise serve raw content
         if let Some(raw_content) = &self.content.raw {
             trace!("Serving raw content from cache");
             let raw_bytes = raw_content.clone();
-            let boxbody = BoxBody::new(Full::new(raw_bytes).map_err(|never| -> BodyError { match never {} }));
-            return (boxbody, ContentResult::Full { encoding: None });
+            let boxbody = BoxBody::new(Full::new(raw_bytes.clone()).map_err(|never| -> BodyError { match never {} }));
+            return (
+                boxbody,
+                ContentResult::Full {
+                    encoding: None,
+                    buffered_content: Some(raw_bytes),
+                },
+            );
         }
 
         // If nothing falls to taste, return empty

@@ -2,7 +2,6 @@ use crate::admin_portal::http_admin_api::*;
 use crate::compression::response_compression::maybe_compress_response;
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{AdminApiError, GruxiErrorKind, TelemetryApiError};
-use crate::http::http_util::*;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
 use crate::http::request_response::request_validation::validate_request;
@@ -63,15 +62,6 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
         return Ok(resp);
     }
 
-    // Handle EXPECT: 100-continue header
-    if let Some(expect_header) = gruxi_request.get_headers().get("expect")
-        && expect_header.to_str().unwrap_or("").eq_ignore_ascii_case("100-continue")
-    {
-        // Send 100 Continue response
-        let resp = empty_response_with_status(hyper::StatusCode::CONTINUE);
-        return Ok(resp);
-    }
-
     // Check if the request is for the telemetry endpoint - handle these first
     let telemetry_response = if binding_runtime.binding.is_telemetry {
         match handle_telemetry_routes(&mut gruxi_request, site, &binding_runtime).await {
@@ -129,7 +119,7 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
             // Check that it matches
             if handler.matches_url(&lowercased_path) {
                 // We call the handle request. If we get an error, we continue to the next one
-                let handler_response_result = handler.handle_request(&mut gruxi_request, site, &binding_runtime).await;
+                let handler_response_result = handler.handle_request(&mut gruxi_request, site, &binding_runtime, &site_runtime.processors).await;
                 match handler_response_result {
                     Ok(response) => {
                         response_result = Some(response);
@@ -147,28 +137,7 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
             return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
         }
 
-        let response = response_result.unwrap();
-        response
-
-        /*
-
-        // Now we let the request handler manager process the request in the order defined by the site's request_handlers list.
-        let processing = running_state.get_site_processing();
-        let response_result = processing.request_handlers.handle_request(&mut gruxi_request, site, binding_runtime, &site_runtime.processors).await;
-        if response_result.is_err() {
-            trace!("No request handler matched for URL path: {}", &gruxi_request.get_path_and_query());
-            return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
-        }
-
-        match response_result {
-            Ok(response) => response,
-            Err(_) => {
-                trace!("No request handler matched for URL path: {}", &gruxi_request.get_path_and_query());
-                return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
-            }
-        }
-
-         */
+        response_result.unwrap()
     };
 
     // Consider gzipping content if not already gzipped

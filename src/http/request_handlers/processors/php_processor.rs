@@ -6,6 +6,7 @@ use crate::external_connections::fastcgi::FastCgi;
 use crate::file::file_reader_cache::get_file_reader_cache;
 use crate::file::normalized_path::NormalizedPath;
 use crate::http::http_util::trailing_slash_check;
+use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
 use crate::http::request_response::gruxi_request_processor_data::{GruxiRequestProcessorData, PhpProcessorFastCgiData};
 use crate::http::request_response::gruxi_response::GruxiResponse;
 use crate::runtime::binding_manager::BindingRuntime;
@@ -153,7 +154,7 @@ impl ProcessorTrait for PHPProcessor {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
-    async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site, _binding_runtime: &BindingRuntime) -> Result<GruxiResponse, GruxiError> {
+    async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site, _binding_runtime: &BindingRuntime, _processors: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
         // Get our web roots, based on normalized paths, so we know they are safe
         let local_web_root_option = self.normalized_local_web_root.as_ref();
         let local_web_root = match local_web_root_option {

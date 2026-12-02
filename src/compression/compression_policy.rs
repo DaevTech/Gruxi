@@ -37,7 +37,7 @@ impl CompressionPolicy {
     }
 
     fn should_compress_content_length(&self, content_length: u64) -> bool {
-        if (content_length == 0 || content_length > 1024) && content_length < 10 * 1024 * 1024 {
+        if content_length > 1024 && content_length < 10 * 1024 * 1024 {
             trace!("[Compression]: Content length '{}' is compression friendly", content_length);
             true
         } else {
@@ -59,6 +59,7 @@ mod tests {
         assert!(compression.should_compress("text/html", 2048));
         assert!(compression.should_compress("application/json", 2048));
         assert!(!compression.should_compress("image/png", 2048));
+        assert!(!compression.should_compress("text/html", 0)); // Unknown/empty bodies are not compressed
         assert!(!compression.should_compress("text/html", 512)); // Too small
         assert!(!compression.should_compress("text/html", 11 * 1024 * 1024)); // Too large
     }

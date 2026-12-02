@@ -1,6 +1,6 @@
 use crate::error;
 use crate::http::client::http_client::get_http_client;
-use crate::http::request_handlers::processors::load_balancers::load_balancer::get_load_balancer_registry_manager;
+use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
 use crate::runtime::binding_manager::BindingRuntime;
 use crate::{
     config::site::Site,
@@ -263,10 +263,10 @@ impl ProcessorTrait for ProxyProcessor {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
-    async fn handle_request(&self, gruxi_request: &mut GruxiRequest, _site: &Site, _binding_runtime: &BindingRuntime) -> Result<GruxiResponse, GruxiError> {
+    async fn handle_request(&self, gruxi_request: &mut GruxiRequest, _site: &Site, _binding_runtime: &BindingRuntime, processors: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
         trace!("ProxyProcessor handling request - {:?}", &self);
 
-        let server_to_handle_request_option = get_load_balancer_registry_manager().get_next_server(self.id.as_str()).await;
+        let server_to_handle_request_option = processors.load_balancer_registry.get_next_server(self.id.as_str()).await;
         let server_to_handle_request = match server_to_handle_request_option {
             Some(s) => s,
             None => {
@@ -412,5 +412,47 @@ impl ProcessorTrait for ProxyProcessor {
 
     fn get_default_pretty_name(&self) -> String {
         "Proxy Processor".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::request_handler::{Processor, RequestHandler};
+    use crate::config::binding::Binding;
+    use crate::error::gruxi_error_enums::ProxyProcessorError;
+    use crate::runtime::binding_manager::BindingRuntimeConfiguration;
+    use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
+    use arc_swap::ArcSwap;
+    use hyper::body::Bytes;
+    use hyper_util::{rt::TokioExecutor, server::conn::auto::Builder};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn proxy_selects_upstream_from_the_site_load_balancer_registry() {
+        let mut proxy = ProxyProcessor::new();
+        proxy.upstream_servers = vec!["http://127.0.0.1:1".to_string()];
+        proxy.health_check_path = String::new();
+
+        let mut site = Site::new();
+        let mut handler = RequestHandler::new();
+        handler.processor = Processor::Proxy(proxy.clone());
+        site.request_handlers = vec![handler];
+        let processors = ProcessorManager::from_site(&site);
+
+        let binding_runtime = BindingRuntime {
+            binding: Binding::new(),
+            config: ArcSwap::from_pointee(BindingRuntimeConfiguration {
+                hard_connection_timeout: Duration::from_secs(10),
+            }),
+            stop_binding_token: CancellationToken::new(),
+            http_builder: Builder::new(TokioExecutor::new()),
+        };
+
+        // A buffered body cannot be streamed upstream, so reaching Internal proves an upstream was selected (otherwise UpstreamUnavailable)
+        let request = hyper::Request::builder().uri("/").header("Host", "localhost").body(Bytes::new()).unwrap();
+        let mut gruxi_request = GruxiRequest::new(request);
+        let error = proxy.handle_request(&mut gruxi_request, &site, &binding_runtime, &processors).await.unwrap_err();
+        assert!(matches!(error.kind, GruxiErrorKind::ProxyProcessor(ProxyProcessorError::Internal)), "unexpected error: {:?}", error.kind);
     }
 }

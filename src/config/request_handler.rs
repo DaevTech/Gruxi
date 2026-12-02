@@ -7,7 +7,7 @@ use crate::{
     http::{
         request_handlers::{
             processor_trait::ProcessorTrait,
-            processors::{php_processor::PHPProcessor, proxy_processor::ProxyProcessor, static_files_processor::StaticFileProcessor},
+            processors::{processor_manager::ProcessorManager, php_processor::PHPProcessor, proxy_processor::ProxyProcessor, static_files_processor::StaticFileProcessor},
         },
         request_response::{gruxi_request::GruxiRequest, gruxi_response::GruxiResponse},
     },
@@ -167,12 +167,12 @@ impl RequestHandler {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
-    pub async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site, binding_runtime: &BindingRuntime) -> Result<GruxiResponse, GruxiError> {
+    pub async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site,     binding_runtime: &BindingRuntime, processors: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
         // Depending on request handler type, we get the appropriate processor
         let response_result = match &self.processor {
-            Processor::Static(processor) => processor.handle_request(gruxi_request, site, binding_runtime).await,
-            Processor::Php(processor) => processor.handle_request(gruxi_request, site, binding_runtime).await,
-            Processor::Proxy(processor) => processor.handle_request(gruxi_request, site, binding_runtime).await,
+                Processor::Static(processor) => processor.handle_request(gruxi_request, site, binding_runtime, processors).await,
+                Processor::Php(processor) => processor.handle_request(gruxi_request, site, binding_runtime, processors).await,
+                Processor::Proxy(processor) => processor.handle_request(gruxi_request, site, binding_runtime, processors).await,
         };
 
         match &response_result {
