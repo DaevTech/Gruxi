@@ -220,17 +220,6 @@ impl FastCgi {
     }
 
     pub async fn process_fastcgi_request(gruxi_request: &mut GruxiRequest) -> Result<GruxiResponse, FastCgiError> {
-        // Generate FastCGI parameters
-        let params_result = Self::generate_fast_cgi_params(gruxi_request);
-        let params = match params_result {
-            Ok(p) => p,
-            Err(_) => {
-                error!("Failed to generate FastCGI parameters from request {:?}", gruxi_request);
-                return Err(FastCgiError::Initialization);
-            }
-        };
-        trace!("Generated FastCGI parameters: {:?}", params);
-
         let connect_ip_and_port = match gruxi_request.get_processor_data().expect("Processor data should be available for FastCgi processing") {
             PhpProcessorFastCgi(data) => data.connect_ip_and_port.clone(),
         };
@@ -255,13 +244,25 @@ impl FastCgi {
                         return Err(FastCgiError::ConnectionPermitAcquisition);
                     }
                 };
-                Self::do_fastcgi_request_and_response(gruxi_request, &connect_ip_and_port, &params).await
+                Self::do_fastcgi_request_and_response(gruxi_request, &connect_ip_and_port).await
             }
-            None => Self::do_fastcgi_request_and_response(gruxi_request, &connect_ip_and_port, &params).await,
+            None => Self::do_fastcgi_request_and_response(gruxi_request, &connect_ip_and_port).await,
         }
     }
 
-    pub async fn do_fastcgi_request_and_response(gruxi_request: &mut GruxiRequest, ip_and_port: &str, params: &HashMap<String, String>) -> Result<GruxiResponse, FastCgiError> {
+    pub async fn do_fastcgi_request_and_response(gruxi_request: &mut GruxiRequest, ip_and_port: &str) -> Result<GruxiResponse, FastCgiError> {
+        // Collect once so CONTENT_LENGTH matches the bytes sent to FastCGI, including chunked and HTTP/2 requests.
+        let body_bytes = gruxi_request.get_body_bytes().await;
+        let params_result = Self::generate_fast_cgi_params(gruxi_request, body_bytes.len());
+        let params = match params_result {
+            Ok(params) => params,
+            Err(_) => {
+                error!("Failed to generate FastCGI parameters from request {:?}", gruxi_request);
+                return Err(FastCgiError::Initialization);
+            }
+        };
+        trace!("Generated FastCGI parameters: {:?}", params);
+
         trace!("Connecting to FastCGI server at {}", ip_and_port);
 
         // Connect to the FastCGI server
@@ -285,7 +286,7 @@ impl FastCgi {
         }
 
         // Send parameters
-        let params_data = Self::create_fastcgi_params(params);
+        let params_data = Self::create_fastcgi_params(&params);
         if let Err(e) = stream.write_all(&params_data).await {
             error!("FastCGI Error: Failed to send PARAMS: {}", e);
             return Err(FastCgiError::Communication(e));
@@ -299,7 +300,6 @@ impl FastCgi {
         }
 
         // Send body if present
-        let body_bytes = gruxi_request.get_body_bytes().await;
         if !body_bytes.is_empty() {
             let stdin_data = Self::create_fastcgi_stdin(&body_bytes);
             if let Err(e) = stream.write_all(&stdin_data).await {
@@ -431,7 +431,7 @@ impl FastCgi {
         }
     }
 
-    pub fn generate_fast_cgi_params(gruxi_request: &mut GruxiRequest) -> Result<HashMap<String, String>, GruxiError> {
+    pub fn generate_fast_cgi_params(gruxi_request: &mut GruxiRequest, body_length: usize) -> Result<HashMap<String, String>, GruxiError> {
         let mut params: HashMap<String, String> = HashMap::new();
 
         let path = gruxi_request.get_path().to_string();
@@ -516,7 +516,7 @@ impl FastCgi {
         params.insert("SCRIPT_FILENAME".to_string(), full_script_path.get_full_path().to_string());
         params.insert("DOCUMENT_ROOT".to_string(), full_script_path.get_web_root().to_string());
         params.insert("QUERY_STRING".to_string(), gruxi_request.get_query().to_string());
-        params.insert("CONTENT_LENGTH".to_string(), gruxi_request.get_body_size().to_string());
+        params.insert("CONTENT_LENGTH".to_string(), body_length.to_string());
         params.insert("SERVER_SOFTWARE".to_string(), server_software);
         params.insert("SERVER_NAME".to_string(), gruxi_request.get_hostname().to_string());
         params.insert("SERVER_PORT".to_string(), gruxi_request.get_server_port().to_string());
@@ -581,7 +581,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_generate_fastcgi_params() {
         // Try with scenario where user requests the root
-        let request = hyper::Request::builder().method("GET").uri("/").header("Host", "localhost").body(Bytes::new()).unwrap();
+        let request = hyper::Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("Host", "localhost")
+            .body(Bytes::from_static(b"payload"))
+            .unwrap();
         let mut gruxi_request = GruxiRequest::new(request);
 
         let processor_data = PhpProcessorFastCgiData {
@@ -595,12 +600,14 @@ mod tests {
 
         gruxi_request.set_processor_data(GruxiRequestProcessorData::PhpProcessorFastCgi(processor_data));
 
-        let params_result = FastCgi::generate_fast_cgi_params(&mut gruxi_request);
+        let body_bytes = gruxi_request.get_body_bytes().await;
+        let params_result = FastCgi::generate_fast_cgi_params(&mut gruxi_request, body_bytes.len());
 
         assert!(params_result.is_ok());
         let params = params_result.unwrap();
 
-        assert_eq!(params.get("REQUEST_METHOD").unwrap(), "GET");
+        assert_eq!(params.get("REQUEST_METHOD").unwrap(), "POST");
+        assert_eq!(params.get("CONTENT_LENGTH").unwrap(), "7");
         assert_eq!(params.get("REQUEST_URI").unwrap(), "/");
         assert_eq!(params.get("DOCUMENT_URI").unwrap(), "/");
         assert_eq!(params.get("SCRIPT_NAME").unwrap(), "/index.php");
@@ -632,7 +639,7 @@ mod tests {
 
         gruxi_request.set_processor_data(GruxiRequestProcessorData::PhpProcessorFastCgi(processor_data));
 
-        let params_result = FastCgi::generate_fast_cgi_params(&mut gruxi_request);
+        let params_result = FastCgi::generate_fast_cgi_params(&mut gruxi_request, 0);
 
         assert!(params_result.is_ok());
         let params = params_result.unwrap();

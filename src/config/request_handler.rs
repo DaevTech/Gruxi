@@ -178,7 +178,7 @@ impl RequestHandler {
         match &response_result {
             Ok(_) => response_result,
             Err(err) => {
-                match err.kind {
+                match &err.kind {
                     // Static file errors that we want to convey directly
                     GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::PathError(_)) => Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::INTERNAL_SERVER_ERROR.as_u16())),
 
@@ -192,6 +192,9 @@ impl RequestHandler {
                     GruxiErrorKind::PHPProcessor(PHPProcessorError::Timeout) => Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::GATEWAY_TIMEOUT.as_u16())),
                     GruxiErrorKind::PHPProcessor(PHPProcessorError::Connection) => Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::BAD_GATEWAY.as_u16())),
 
+                    // FastCGI connection/response failures are upstream errors; timeouts map to 504.
+                    GruxiErrorKind::FastCgi(error) => Ok(fastcgi_error_response(error)),
+
                     // Other errors we have logged, but will continue to the next handler
                     _ => response_result,
                 }
@@ -200,9 +203,35 @@ impl RequestHandler {
     }
 }
 
+fn fastcgi_error_response(error: &FastCgiError) -> GruxiResponse {
+    let status = match error {
+        FastCgiError::Timeout => hyper::StatusCode::GATEWAY_TIMEOUT,
+        FastCgiError::Connection(_) | FastCgiError::Communication(_) | FastCgiError::ConnectionPermitAcquisition | FastCgiError::InvalidResponse => hyper::StatusCode::BAD_GATEWAY,
+        FastCgiError::Initialization | FastCgiError::Internal => hyper::StatusCode::INTERNAL_SERVER_ERROR,
+    };
+
+    GruxiResponse::new_empty_with_status(status.as_u16())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fastcgi_errors_map_to_gateway_statuses() {
+        assert_eq!(fastcgi_error_response(&FastCgiError::Timeout).get_status(), 504);
+        assert_eq!(
+            fastcgi_error_response(&FastCgiError::Connection(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))).get_status(),
+            502
+        );
+        assert_eq!(fastcgi_error_response(&FastCgiError::InvalidResponse).get_status(), 502);
+    }
+
+    #[test]
+    fn fastcgi_internal_errors_map_to_server_error() {
+        assert_eq!(fastcgi_error_response(&FastCgiError::Initialization).get_status(), 500);
+        assert_eq!(fastcgi_error_response(&FastCgiError::Internal).get_status(), 500);
+    }
 
     #[test]
     fn test_request_handler_matches_url_all() {
