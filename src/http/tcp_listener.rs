@@ -2,8 +2,12 @@ use crate::{core::monitoring::get_monitoring_state, info, runtime::binding_manag
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
-use tokio::{net::TcpListener, select};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    select,
+};
 
 use crate::error::{
     gruxi_error::GruxiError,
@@ -22,6 +26,8 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::time::timeout;
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn create_tcp_listener_with_retry(ip: IpAddr, port: u16) -> Result<TcpListener, GruxiError> {
     let addr = SocketAddr::new(ip, port);
@@ -55,6 +61,14 @@ pub fn create_tcp_listener_with_retry(ip: IpAddr, port: u16) -> Result<TcpListen
             }
         }
     }
+}
+
+async fn accept_tcp_stream(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let (stream, remote_addr) = listener.accept().await?;
+    if let Err(err) = stream.set_nodelay(true) {
+        debug!("Failed to set TCP_NODELAY for {}: {}", remote_addr, err);
+    }
+    Ok((stream, remote_addr))
 }
 
 pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listener: Arc<TcpListener>) {
@@ -94,35 +108,41 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                         }
                     }
                 },
-                result = listener.accept() => {
+                result = accept_tcp_stream(&listener) => {
                     match result {
-                        Ok((tcp_stream, _)) => {
-                            let remote_socket = tcp_stream.peer_addr();
-
+                        Ok((tcp_stream, remote_socket)) => {
                             let acceptor = tls_acceptor.clone();
                             let local_binding_runtime = local_binding_runtime.clone();
 
                             tokio::spawn(async move {
-                                match acceptor.accept(tcp_stream).await {
-                                    Ok(tls_stream) => {
-                                        let io = TokioIo::new(tls_stream);
-                                        // Increment connections in queue when connection is ready to be served
-                                        if should_increment_connections_in_queue {
-                                            get_monitoring_state().increment_connections_in_queue();
-                                        }
-
-                                        if let Err(panic) = std::panic::AssertUnwindSafe(serve_connection(io, local_binding_runtime.clone(), remote_socket)).catch_unwind().await {
-                                            handle_connection_panic(panic);
-                                        }
-
-                                        // Decrement when connection is fully handled
-                                        if should_increment_connections_in_queue {
-                                            get_monitoring_state().decrement_connections_in_queue();
-                                        }
-                                    }
-                                    Err(err) => {
+                                let handshake = select! {
+                                    _ = local_binding_runtime.stop_binding_token.cancelled() => return,
+                                    result = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)) => result,
+                                };
+                                let tls_stream = match handshake {
+                                    Ok(Ok(tls_stream)) => tls_stream,
+                                    Ok(Err(err)) => {
                                         debug!("TLS handshake error: {:?}", err);
+                                        return;
                                     }
+                                    Err(_) => {
+                                        debug!("TLS handshake timed out for {}", remote_socket);
+                                        return;
+                                    }
+                                };
+                                let io = TokioIo::new(tls_stream);
+                                // Increment connections in queue when connection is ready to be served
+                                if should_increment_connections_in_queue {
+                                    get_monitoring_state().increment_connections_in_queue();
+                                }
+
+                                if let Err(panic) = std::panic::AssertUnwindSafe(serve_connection(io, local_binding_runtime, remote_socket)).catch_unwind().await {
+                                    handle_connection_panic(panic);
+                                }
+
+                                // Decrement when connection is fully handled
+                                if should_increment_connections_in_queue {
+                                    get_monitoring_state().decrement_connections_in_queue();
                                 }
                             });
                         }
@@ -144,11 +164,9 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                     info!("Server stopped on {}:{}", binding_runtime.binding.ip, binding_runtime.binding.port);
                     break;
                 },
-                result = listener.accept() => {
+                result = accept_tcp_stream(&listener) => {
                     match result {
-                        Ok((tcp_stream, _)) => {
-                            let remote_socket = tcp_stream.peer_addr();
-
+                        Ok((tcp_stream, remote_socket)) => {
                             let io = TokioIo::new(tcp_stream);
                             let local_binding_runtime = local_binding_runtime.clone();
 
@@ -193,16 +211,12 @@ fn handle_connection_panic(panic: Box<dyn std::any::Any + Send>) {
 }
 
 // Helper function to serve a connection (works for both TLS and non-TLS)
-async fn serve_connection<S>(io: TokioIo<S>, binding_runtime: Arc<BindingRuntime>, remote_addr: Result<SocketAddr, std::io::Error>)
+async fn serve_connection<S>(io: TokioIo<S>, binding_runtime: Arc<BindingRuntime>, remote_addr: SocketAddr)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let local_binding_runtime = binding_runtime.clone();
-    let remote_addr_arc = Arc::new(remote_addr);
-
     let svc = service_fn(move |req: Request<Incoming>| {
-        let remote_addr_local = remote_addr_arc.clone();
-
         let binding_runtime = local_binding_runtime.clone();
         async move {
             // Count the request in monitoring, except for admin bindings
@@ -212,13 +226,11 @@ where
 
             let mut gruxi_request = GruxiRequest::from_hyper(req);
             gruxi_request.set_tls_connection(binding_runtime.binding.is_tls);
-            if let Ok(remote_ip) = &*remote_addr_local {
-                gruxi_request.set_remote_ip(*remote_ip);
-            }
+            gruxi_request.set_remote_ip(remote_addr);
             let gruxi_response_result = handle_request(gruxi_request, binding_runtime).await;
             let mut response = match gruxi_response_result {
                 Err(err) => {
-                    error!("Error handling request from {:?}: {:?}", &remote_addr_local, err);
+                    error!("Error handling request from {:?}: {:?}", remote_addr, err);
 
                     GruxiResponse::new_empty_with_status(hyper::StatusCode::INTERNAL_SERVER_ERROR.as_u16())
                 }
@@ -253,16 +265,12 @@ mod tests {
     use super::*;
     use crate::config::binding::Binding;
     use crate::runtime::binding_manager::BindingRuntimeConfiguration;
-    use arc_swap::ArcSwap;
-    use hyper_util::{rt::TokioExecutor, server::conn::auto::Builder};
     use std::{
         pin::Pin,
         task::{Context, Poll},
-        time::Duration,
     };
-    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
     use tokio::sync::oneshot;
-    use tokio_util::sync::CancellationToken;
 
     struct NotifyingIo {
         stream: DuplexStream,
@@ -296,20 +304,72 @@ mod tests {
         let (client, server) = tokio::io::duplex(1024);
         let (started, ready) = oneshot::channel();
         let io = TokioIo::new(NotifyingIo { stream: server, started: Some(started) });
-        let task = tokio::spawn(serve_connection(io, runtime, Ok("127.0.0.1:12345".parse().unwrap())));
+        let task = tokio::spawn(serve_connection(io, runtime, "127.0.0.1:12345".parse().unwrap()));
         (client, ready, task)
     }
 
     #[tokio::test]
-    async fn binding_config_updated_timeout_applies_to_new_connections_only() {
-        let runtime = Arc::new(BindingRuntime {
-            binding: Binding::new(),
-            config: ArcSwap::from_pointee(BindingRuntimeConfiguration {
+    async fn http1_builder_times_out_incomplete_headers() {
+        let mut runtime = BindingRuntime::new(
+            Binding::new(),
+            BindingRuntimeConfiguration {
                 hard_connection_timeout: Duration::from_secs(10),
-            }),
-            stop_binding_token: CancellationToken::new(),
-            http_builder: Builder::new(TokioExecutor::new()),
-        });
+            },
+        );
+        runtime.http_builder.http1().header_read_timeout(Duration::from_millis(50));
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n").await.unwrap();
+        let service = service_fn(|_: Request<Incoming>| async { Ok::<_, std::convert::Infallible>(GruxiResponse::new_empty_with_status(200).into_hyper()) });
+        let connection = runtime.http_builder.serve_connection_with_upgrades(TokioIo::new(server), service);
+        let error = timeout(Duration::from_secs(2), connection).await.unwrap().unwrap_err();
+        assert!(error.downcast_ref::<hyper::Error>().unwrap().is_timeout());
+    }
+
+    #[tokio::test]
+    async fn accepted_stream_has_nodelay_enabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = accept_tcp_stream(&listener).await.unwrap();
+        assert!(stream.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn tls_listener_closes_stalled_handshake() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let binding = Binding {
+            ip: addr.ip().to_string(),
+            port: addr.port(),
+            is_tls: true,
+            ..Binding::new()
+        };
+        let runtime = Arc::new(BindingRuntime::new(
+            binding,
+            BindingRuntimeConfiguration {
+                hard_connection_timeout: Duration::from_secs(30),
+            },
+        ));
+        let listener_task = tokio::spawn(tcp_connection_handler(Arc::clone(&runtime), listener));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut buffer = [0];
+
+        assert!(timeout(Duration::from_millis(100), client.read(&mut buffer)).await.is_err());
+        let bytes_read = timeout(TLS_HANDSHAKE_TIMEOUT + Duration::from_secs(5), client.read(&mut buffer)).await.unwrap().unwrap();
+        assert_eq!(bytes_read, 0);
+
+        runtime.stop_binding_token.cancel();
+        timeout(Duration::from_secs(1), listener_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn binding_config_updated_timeout_applies_to_new_connections_only() {
+        let runtime = Arc::new(BindingRuntime::new(
+            Binding::new(),
+            BindingRuntimeConfiguration {
+                hard_connection_timeout: Duration::from_secs(10),
+            },
+        ));
 
         let (_old_client, old_ready, mut old_connection) = start_connection(Arc::clone(&runtime));
         timeout(Duration::from_secs(1), old_ready).await.unwrap().unwrap();

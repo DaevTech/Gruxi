@@ -9,7 +9,7 @@ use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::telemetry::init::get_telemetry_binding;
 use crate::{config::binding::Binding, error::gruxi_error::GruxiError, info};
 use arc_swap::ArcSwap;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -59,6 +59,27 @@ pub struct BindingRuntime {
     pub http_builder: Builder<TokioExecutor>,
 }
 
+impl BindingRuntime {
+    pub(crate) fn new(binding: Binding, config: BindingRuntimeConfiguration) -> Self {
+        let mut http_builder = Builder::new(TokioExecutor::new());
+        http_builder.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(30));
+        http_builder
+            .http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(100)
+            .max_header_list_size(16 * 1024)
+            .keep_alive_interval(Duration::from_secs(20))
+            .keep_alive_timeout(Duration::from_secs(10));
+
+        Self {
+            binding,
+            config: ArcSwap::from_pointee(config),
+            stop_binding_token: CancellationToken::new(),
+            http_builder,
+        }
+    }
+}
+
 impl BindingManager {
     pub fn new() -> Self {
         Self {
@@ -88,13 +109,7 @@ impl BindingManager {
         };
 
         self.remove_binding(&binding.id);
-        let binding_runtime = BindingRuntime {
-            binding: binding,
-            config: ArcSwap::from_pointee(config),
-            stop_binding_token: CancellationToken::new(),
-            http_builder: Builder::new(TokioExecutor::new()),
-        };
-        let arc_binding_runtime = Arc::new(binding_runtime);
+        let arc_binding_runtime = Arc::new(BindingRuntime::new(binding, config));
         tokio::spawn(tcp_connection_handler(arc_binding_runtime.clone(), listener.clone()));
         self.tcp_listeners.insert(arc_binding_runtime.binding.id.clone(), listener);
         self.binding_runtimes.push(arc_binding_runtime);
