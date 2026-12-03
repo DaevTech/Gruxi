@@ -11,6 +11,7 @@ rust-version = "1.99"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "http2", "client", "client-legacy"] }
 http-body-util = "0.1"
+bytes = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "io-util", "time", "sync", "macros", "process", "signal"] }
 tokio-util = "0.7"
 

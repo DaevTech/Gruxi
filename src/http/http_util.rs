@@ -73,25 +73,36 @@ pub fn add_standard_headers_to_response(resp: &mut GruxiResponse) {
     }
 }
 
-pub fn get_list_of_hop_by_hop_headers(is_websocket_upgrade: bool) -> Vec<String> {
-    // Remove hop-by-hop headers as per RFC 2616 Section 13.5.1
-    let mut hop_by_hop_headers = vec![
-        "Keep-Alive".to_string(),
-        "Proxy-Authenticate".to_string(),
-        "Proxy-Authorization".to_string(),
-        "TE".to_string(),
-        "Trailers".to_string(),
-        "Transfer-Encoding".to_string(),
-        "Content-Length".to_string(),
+pub fn remove_hop_by_hop_headers(headers: &mut http::HeaderMap, is_websocket_upgrade: bool, preserve_content_length: bool) {
+    use http::header::{CONNECTION, CONTENT_LENGTH, HeaderName, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRANSFER_ENCODING, UPGRADE};
+
+    const HOP_BY_HOP: [HeaderName; 6] = [
+        HeaderName::from_static("keep-alive"),
+        PROXY_AUTHENTICATE,
+        PROXY_AUTHORIZATION,
+        TE,
+        HeaderName::from_static("trailers"),
+        TRANSFER_ENCODING,
     ];
 
     if !is_websocket_upgrade {
-        // Also remove Connection and Upgrade headers if not a websocket upgrade
-        hop_by_hop_headers.push("Connection".to_string());
-        hop_by_hop_headers.push("Upgrade".to_string());
+        // Remove the Connection field first so we can borrow its tokens while mutating the map.
+        if let Some(connection) = headers.remove(CONNECTION)
+            && let Ok(connection) = connection.to_str()
+        {
+            for token in connection.split(',').map(str::trim).filter(|token| !token.is_empty()) {
+                headers.remove(token);
+            }
+        }
+        headers.remove(UPGRADE);
     }
 
-    hop_by_hop_headers
+    for name in &HOP_BY_HOP {
+        headers.remove(name);
+    }
+    if !preserve_content_length {
+        headers.remove(CONTENT_LENGTH);
+    }
 }
 
 // If it exists, we check for that trailing slash logic where if the path ends with a slash, it should be a directory, and if it does not end with a slash, it should not be a directory.
@@ -135,7 +146,7 @@ mod tests {
                 is_directory: true,
                 exists: true,
                 length: 0,
-                mime_type: String::new(),
+                mime_type: http::HeaderValue::from_static(""),
                 last_modified: SystemTime::UNIX_EPOCH,
                 etag_header: None,
                 last_modified_header: None,

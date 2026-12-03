@@ -13,24 +13,23 @@ pub fn find_best_match_site(sites: &[Arc<ArcSwap<SiteRuntime>>], hostname: &str)
     let mut default = None;
 
     for slot in sites {
-        let runtime = slot.load_full();
+        let runtime = slot.load();
         let site = &runtime.site;
 
         if !site.is_enabled {
             continue;
         }
         if site.hostnames.iter().any(|h| h == hostname) {
-            return Some(runtime);
+            return Some(Arc::clone(&runtime));
         }
         if wildcard.is_none() && site.hostnames.iter().any(|h| h == "*") {
-            wildcard = Some(Arc::clone(&runtime));
-        }
-        if default.is_none() && site.is_default {
+            wildcard = Some(runtime);
+        } else if default.is_none() && site.is_default {
             default = Some(runtime);
         }
     }
 
-    wildcard.or(default)
+    wildcard.or(default).map(|runtime| Arc::clone(&runtime))
 }
 
 #[cfg(test)]

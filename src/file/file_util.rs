@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{file::normalized_path::NormalizedPath, trace};
 
 /// Check that the path is secure, by these tests:
@@ -8,23 +10,32 @@ use crate::{file::normalized_path::NormalizedPath, trace};
 /// Used primarily by static file processors, to ensure that files being served are safe
 /// Expected that both base_path and test_path are normalized paths without junk!
 pub async fn check_path_secure(base_path: &str, test_path: &NormalizedPath, blocked_file_patterns: &[String]) -> bool {
-    // Make sure the base_path ends with a slash for accurate checking, unless it's just "/"
-    let base_path = if base_path != "/" && !base_path.ends_with('/') {
-        format!("{}/", base_path)
-    } else {
-        base_path.to_string()
-    };
-
-    // Check that the test_path starts with the base_path
-    if !test_path.get_full_path().starts_with(&base_path) {
-        trace!("Path is blocked in static file processor, as it does not start with the web root: '{}' file: '{}'", base_path, test_path.get_full_path());
+    let full_path = test_path.get_full_path();
+    let inside_root = full_path.strip_prefix(base_path).is_some_and(|suffix| base_path.ends_with('/') || suffix.starts_with('/'));
+    if !inside_root {
+        trace!(
+            "Path is blocked in static file processor, as it does not start with the web root: '{}' file: '{}'",
+            base_path, full_path
+        );
         return false;
     }
 
-    // Run through blocked patterns and see if any match
-    let file_lowercase = test_path.get_path().to_lowercase();
+    let path = test_path.get_path();
+    let ascii = path.is_ascii();
+    let path = if ascii { Cow::Borrowed(path) } else { Cow::Owned(path.to_lowercase()) };
+    let has_ascii_uppercase = ascii && path.bytes().any(|byte| byte.is_ascii_uppercase());
     for pattern in blocked_file_patterns {
-        if file_lowercase.contains(&pattern.to_lowercase()) {
+        let pattern = if pattern.is_ascii() && !pattern.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Borrowed(pattern.as_str())
+        } else {
+            Cow::Owned(pattern.to_lowercase())
+        };
+        let matches = if has_ascii_uppercase && !pattern.is_empty() {
+            path.as_bytes().windows(pattern.len()).any(|part| part.eq_ignore_ascii_case(pattern.as_bytes()))
+        } else {
+            path.contains(pattern.as_ref())
+        };
+        if matches {
             trace!("Path is blocked in static file processor due to blocked file pattern: {} file: {}", pattern, test_path.get_full_path());
             return false;
         }

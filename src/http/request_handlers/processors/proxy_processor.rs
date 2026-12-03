@@ -102,54 +102,37 @@ impl ProxyProcessor {
             return s.to_string();
         }
 
-        let from_chars: Vec<char> = from.chars().flat_map(|c| c.to_lowercase()).collect();
-        let s_chars: Vec<char> = s.chars().collect();
-        let from_len = from_chars.len();
-
+        let from_len = from.chars().flat_map(char::to_lowercase).count();
         let mut result = String::with_capacity(s.len());
-        let mut i = 0;
+        let mut remaining = s;
 
-        while i < s_chars.len() {
-            if i + from_len <= s_chars.len() {
-                let matches = s_chars[i..i + from_len].iter().flat_map(|c| c.to_lowercase()).eq(from_chars.iter().copied());
+        let is_ascii = s.is_ascii() && from.is_ascii();
+        while let Some(first) = remaining.chars().next() {
+            let end = if is_ascii {
+                remaining.get(..from_len).filter(|part| part.eq_ignore_ascii_case(from)).map(str::len)
+            } else {
+                // Match the same number of input characters as there are lowercased pattern characters.
+                let end = remaining.char_indices().nth(from_len).map(|(index, _)| index).unwrap_or(remaining.len());
+                let candidate = &remaining[..end];
+                (candidate.chars().count() == from_len && candidate.chars().flat_map(char::to_lowercase).eq(from.chars().flat_map(char::to_lowercase))).then_some(end)
+            };
 
-                if matches {
-                    result.push_str(to);
-                    i += from_len;
-                    continue;
-                }
+            if let Some(end) = end {
+                result.push_str(to);
+                remaining = &remaining[end..];
+            } else {
+                result.push(first);
+                remaining = &remaining[first.len_utf8()..];
             }
-
-            result.push(s_chars[i]);
-            i += 1;
         }
 
         result
     }
 
     fn clean_hop_by_hop_headers_in_response<B>(response: &mut Response<B>, is_websocket_upgrade: bool, is_head: bool) {
-        let mut hop_by_hop_headers = crate::http::http_util::get_list_of_hop_by_hop_headers(is_websocket_upgrade);
         let status = response.status();
-        if (is_head && !status.is_informational() && status != hyper::StatusCode::NO_CONTENT) || status == hyper::StatusCode::NOT_MODIFIED {
-            hop_by_hop_headers.retain(|header| !header.eq_ignore_ascii_case("content-length"));
-        }
-
-        // Parse the Connection header for additional hop-by-hop header names (RFC 2616 §14.10)
-        if !is_websocket_upgrade
-            && let Some(connection_header) = response.headers().get("Connection")
-            && let Ok(connection_header_str) = connection_header.to_str()
-        {
-            for token in connection_header_str.split(',') {
-                let token_trimmed = token.trim();
-                if !token_trimmed.is_empty() {
-                    hop_by_hop_headers.push(token_trimmed.to_string());
-                }
-            }
-        }
-
-        for header in &hop_by_hop_headers {
-            response.headers_mut().remove(header);
-        }
+        let preserve_content_length = (is_head && !status.is_informational() && status != hyper::StatusCode::NO_CONTENT) || status == hyper::StatusCode::NOT_MODIFIED;
+        crate::http::http_util::remove_hop_by_hop_headers(response.headers_mut(), is_websocket_upgrade, preserve_content_length);
     }
 
     pub fn get_load_balancer_service(&self) -> impl LoadBalancerImpl {
@@ -286,7 +269,7 @@ impl ProcessorTrait for ProxyProcessor {
         let original_uri = gruxi_request.get_path_and_query();
 
         // Apply any URL rewrites to the path and query only, so the upstream scheme/host cannot be altered
-        let rewritten_path = self.apply_url_rewrites(&original_uri);
+        let rewritten_path = self.apply_url_rewrites(original_uri);
         let rewritten_url = format!("{}{}", server_to_handle_request, rewritten_path);
 
         // Parse the full upstream URL

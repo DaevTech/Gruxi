@@ -317,7 +317,13 @@ impl GruxiRequest {
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::GruxiRequest(GruxiRequestError::GetStreamingBodyError)));
             }
         };
-        Ok(Request::from_parts(self.parts.clone(), body))
+        let mut request = Request::new(body);
+        *request.method_mut() = self.parts.method.clone();
+        *request.uri_mut() = self.parts.uri.clone();
+        *request.version_mut() = self.parts.version;
+        *request.headers_mut() = mem::take(&mut self.parts.headers);
+        *request.extensions_mut() = mem::take(&mut self.parts.extensions);
+        Ok(request)
     }
 
     pub fn take_upgrade(&mut self) -> Option<hyper::upgrade::OnUpgrade> {
@@ -342,27 +348,8 @@ impl GruxiRequest {
     }
 
     pub fn clean_hop_by_hop_headers(&mut self) {
-        let is_upgrade = self.parts.headers.get("Upgrade").is_some();
-        let connection_header_option = self.parts.headers.get("Connection");
-
-        let mut hop_by_hop_headers = crate::http::http_util::get_list_of_hop_by_hop_headers(is_upgrade);
-
-        // Check the connection header for any additional hop-by-hop headers, before we remove the connection header itself
-        if !is_upgrade
-            && let Some(connection_header) = connection_header_option
-            && let Ok(connection_header_str) = connection_header.to_str()
-        {
-            for token in connection_header_str.split(',') {
-                let token_trimmed = token.trim();
-                if !token_trimmed.is_empty() {
-                    hop_by_hop_headers.push(token_trimmed.to_string());
-                }
-            }
-        }
-
-        for header in &hop_by_hop_headers {
-            self.remove_header(header);
-        }
+        let is_upgrade = self.parts.headers.contains_key(hyper::header::UPGRADE);
+        crate::http::http_util::remove_hop_by_hop_headers(&mut self.parts.headers, is_upgrade, false);
     }
 
     // HTTP/2 clients may send each cookie as a separate "cookie" header. When forwarding as HTTP/1.1 or CGI, they must be

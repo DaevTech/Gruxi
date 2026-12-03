@@ -1,3 +1,4 @@
+use http::HeaderValue;
 use std::{
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
@@ -43,7 +44,7 @@ pub struct FileReaderCache {
     last_modified_header_enabled: bool,
     expires_header_enabled: bool,
     cache_control_header_enabled: bool,
-    cache_control_header_cache: DashMap<String, String>,
+    cache_control_header_cache: DashMap<String, HeaderValue>,
 }
 
 impl FileReaderCache {
@@ -143,7 +144,7 @@ impl FileReaderCache {
                 is_directory: false,
                 exists: false,
                 length: 0,
-                mime_type: String::new(),
+                mime_type: HeaderValue::from_static(""),
                 last_modified: SystemTime::now(),
                 etag_header: None,
                 last_modified_header: None,
@@ -229,7 +230,7 @@ impl FileReaderCache {
         // Calculate ETag if enabled
         let etag_header = if self.etag_enabled && !is_directory {
             let etag_value = etag_strong_from_metadata(length, last_modified);
-            Some(etag_value)
+            HeaderValue::try_from(etag_value).ok()
         } else {
             None
         };
@@ -237,7 +238,7 @@ impl FileReaderCache {
         // Prepare last modified header if enabled
         let last_modified_header_value = if self.last_modified_header_enabled {
             // String based on syntax from last modified: Last-Modified: <day-name>, <day> <month> <year> <hour>:<minute>:<second> GMT
-            Some(httpdate::fmt_http_date(last_modified))
+            HeaderValue::try_from(httpdate::fmt_http_date(last_modified)).ok()
         } else {
             None
         };
@@ -245,7 +246,7 @@ impl FileReaderCache {
         // Prepare expires header if enabled
         let expires_header_value = if self.expires_header_enabled {
             // Expires one year from now
-            Some(httpdate::fmt_http_date(SystemTime::now() + std::time::Duration::from_secs(31557600)))
+            HeaderValue::try_from(httpdate::fmt_http_date(SystemTime::now() + std::time::Duration::from_secs(31557600))).ok()
         } else {
             None
         };
@@ -259,7 +260,7 @@ impl FileReaderCache {
                 is_directory,
                 exists: true,
                 length,
-                mime_type,
+                mime_type: HeaderValue::try_from(mime_type).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
                 last_modified,
                 etag_header,
                 last_modified_header: last_modified_header_value,
@@ -278,7 +279,7 @@ impl FileReaderCache {
                 Ok(file_bytes) => {
                     file_entry.content.raw = Some(Bytes::from(file_bytes));
 
-                    if self.should_compress(&file_entry.meta.mime_type, file_entry.meta.length) {
+                    if self.should_compress(file_entry.meta.mime_type.to_str().unwrap_or_default(), file_entry.meta.length) {
                         let raw_content = file_entry.content.raw.as_ref().unwrap();
                         match compress_content(raw_content) {
                             Ok(compressed_bytes) => {
@@ -306,7 +307,7 @@ impl FileReaderCache {
         false
     }
 
-    fn get_cache_control_header(&self, mime_type: &str) -> Option<String> {
+    fn get_cache_control_header(&self, mime_type: &str) -> Option<HeaderValue> {
         if !self.cache_control_header_enabled {
             return None;
         }
@@ -332,8 +333,9 @@ impl FileReaderCache {
         };
 
         // Cache the computed value for future use
-        self.cache_control_header_cache.insert(mime_type.to_string(), control_value.to_string());
-        Some(control_value.to_string())
+        let control_value = HeaderValue::from_static(control_value);
+        self.cache_control_header_cache.insert(mime_type.to_string(), control_value.clone());
+        Some(control_value)
     }
 }
 

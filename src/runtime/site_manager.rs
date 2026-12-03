@@ -25,6 +25,7 @@ use crate::{
 pub struct SiteRuntime {
     pub site: Site,
     pub processors: Arc<ProcessorManager>,
+    pub extra_headers: Vec<(http::HeaderName, http::HeaderValue)>,
 }
 
 impl SiteRuntime {
@@ -33,7 +34,20 @@ impl SiteRuntime {
             handler.processor.initialize();
         }
         let processors = Arc::new(ProcessorManager::from_site(&site));
-        Self { site, processors }
+        Self::with_processors(site, processors)
+    }
+
+    fn with_processors(site: Site, processors: Arc<ProcessorManager>) -> Self {
+        let extra_headers = site
+            .extra_headers
+            .iter()
+            .filter_map(|header| {
+                let name = http::HeaderName::from_bytes(header.key.as_bytes()).ok()?;
+                let value = http::HeaderValue::from_str(&header.value).ok()?;
+                Some((name, value))
+            })
+            .collect();
+        Self { site, processors, extra_headers }
     }
 }
 
@@ -109,7 +123,7 @@ impl SiteManager {
         };
 
         // Create a new SiteRuntime instance with the site and its processors
-        let runtime = SiteRuntime { site, processors };
+        let runtime = SiteRuntime::with_processors(site, processors);
         runtime.site.save_in_connection(connection, create)?;
         if let Some(slot) = sites.get(&runtime.site.id) {
             slot.store(Arc::new(runtime));
@@ -146,15 +160,10 @@ impl SiteManager {
 
     pub fn get_site_for_request(&self, binding_id: &str, hostname: &str) -> Result<Arc<SiteRuntime>, GruxiError> {
         let lookup = self.binding_to_sites_lookup.load();
-        if let Some(sites) = lookup.get(binding_id) {
-            if let Some(site_runtime) = find_best_match_site(sites, hostname) {
-                return Ok(Arc::clone(&site_runtime));
-            }
-        }
-        Err(GruxiError::new(
-            GruxiErrorKind::Runtime(RequestHandling),
-            format!("No site found for binding ID {} for hostname {}", binding_id, hostname),
-        ))
+        lookup
+            .get(binding_id)
+            .and_then(|sites| find_best_match_site(sites, hostname))
+            .ok_or_else(|| GruxiError::new_with_kind_only(GruxiErrorKind::Runtime(RequestHandling)))
     }
 
     pub fn get_site_by_id(&self, site_id: &str) -> Result<Arc<SiteRuntime>, GruxiError> {
@@ -241,10 +250,7 @@ impl SiteManager {
             let previous = slot.load_full();
             let mut site = previous.site.clone();
             admin.apply_site_tls(&mut site);
-            slot.store(Arc::new(SiteRuntime {
-                site,
-                processors: Arc::clone(&previous.processors),
-            }));
+            slot.store(Arc::new(SiteRuntime::with_processors(site, Arc::clone(&previous.processors))));
         }
         Ok(())
     }
@@ -379,10 +385,7 @@ impl SiteManager {
             let mut site = original.site.clone();
             site.tls_cert_path = cert_path.to_string();
             site.tls_key_path = key_path.to_string();
-            slot.store(Arc::new(SiteRuntime {
-                site,
-                processors: Arc::clone(&original.processors),
-            }));
+            slot.store(Arc::new(SiteRuntime::with_processors(site, Arc::clone(&original.processors))));
         }
         Ok(())
     }

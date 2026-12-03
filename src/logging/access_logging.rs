@@ -30,6 +30,8 @@ pub struct AccessLogBuffer {
     site_log_full_paths: DashMap<String, String>,
 }
 
+const LOG_BATCH_SIZE: usize = 1024;
+
 impl AccessLogBuffer {
     pub fn new() -> Self {
         let (sender, receiver) = bounded(100000);
@@ -147,20 +149,20 @@ impl AccessLogBuffer {
         AccessLogBody { body, entry: Some(entry), logging: Arc::clone(self) }.boxed()
     }
 
-    fn add_logs_to_buffer(&self) {
-        let mut logs_received = 0;
-        while let Ok(log_entry) = self.receiver.try_recv() {
-            // Add to the buffered logs for the corresponding site ID
-            let formatted_log = log_entry.format_for_log();
+    fn add_logs_to_buffer(&self, limit: usize) {
+        for log_entry in self.receiver.try_iter().take(limit) {
             if let Some(buffered_log) = self.buffered_logs.get(&log_entry.site_id) {
-                buffered_log.add_log(formatted_log);
-                logs_received += 1;
+                buffered_log.add_log(log_entry.format_for_log());
             } else {
                 error!("Received log entry for unknown site ID '{}'", log_entry.site_id);
             }
         }
-        if logs_received > 0 {
-            trace!("Received {} access log entries in this cycle", logs_received);
+    }
+
+    async fn flush_batch(&self, limit: usize, force_flush: bool) {
+        self.add_logs_to_buffer(limit);
+        for log in self.buffered_logs.iter() {
+            log.value().flush(force_flush).await;
         }
     }
 
@@ -179,29 +181,34 @@ impl AccessLogBuffer {
         };
 
         loop {
+            let next_flush = async {
+                if access_log_buffer.receiver.len() >= LOG_BATCH_SIZE {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            };
             select! {
-                // Ideally, this would be adjustable according to the work load (such as elapsed time to do a flush in average)
-                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
-                        let start_time = Instant::now();
-                        access_log_buffer.add_logs_to_buffer();
-                        for log in access_log_buffer.buffered_logs.iter() {
-                            log.value().flush(false).await;
-                        }
-                        let elapsed = start_time.elapsed().as_millis();
-                        if elapsed > 0 {
-                            trace!("Access log flush cycle completed in {} ms", elapsed);
-                        }
-                },
-                _ = shutdown_token.cancelled() => {
-                    trace!("Access log write thread received shutdown signal, so flushing remaining logs and exiting");
-                    access_log_buffer.add_logs_to_buffer();
-                    for log in access_log_buffer.buffered_logs.iter() {
-                        log.value().flush(true).await;
+                _ = next_flush => {
+                    let start_time = Instant::now();
+                    access_log_buffer.flush_batch(LOG_BATCH_SIZE, false).await;
+                    let elapsed = start_time.elapsed().as_millis();
+                    if elapsed > 0 {
+                        trace!("Access log flush cycle completed in {} ms", elapsed);
                     }
-                    break;
                 },
+                _ = shutdown_token.cancelled() => break,
             }
         }
+
+        trace!("Access log write thread received shutdown signal, so flushing remaining logs and exiting");
+        let mut remaining = access_log_buffer.receiver.len();
+        while remaining > LOG_BATCH_SIZE {
+            access_log_buffer.flush_batch(LOG_BATCH_SIZE, true).await;
+            remaining -= LOG_BATCH_SIZE;
+            tokio::task::yield_now().await;
+        }
+        access_log_buffer.flush_batch(remaining, true).await;
     }
 }
 

@@ -125,7 +125,8 @@ async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: 
     } else if let Some(admin_response) = admin_response {
         admin_response
     } else {
-        let routing_path = normalize_routing_path(gruxi_request.get_path()).into_owned();
+        let uri = gruxi_request.get_uri_struct().clone();
+        let routing_path = normalize_routing_path(uri.path());
         let mut response_result = None;
         for handler in &site.request_handlers {
             // Check if enabled
@@ -162,32 +163,14 @@ async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: 
         maybe_compress_response(gruxi_request, &mut response, core_config.caching.is_short_lived_caches_allowed).await;
     }
 
-    // Vector for additional headers to set
-    let mut additional_headers: Vec<(&str, &str)> = vec![];
-
-    // If method is OPTIONS, we add the Allow header if not already present
-    if gruxi_request.get_http_method() == "OPTIONS" && !response.headers().iter().any(|(k, _)| k.as_str().to_lowercase() == "allow") {
-        additional_headers.push(("Allow", "GET, HEAD, POST, PUT, DELETE, OPTIONS, TRACE, CONNECT, PATCH"));
+    if gruxi_request.get_http_method() == "OPTIONS" && !response.headers().contains_key(hyper::header::ALLOW) {
+        response
+            .headers_mut()
+            .insert(hyper::header::ALLOW, HeaderValue::from_static("GET, HEAD, POST, PUT, DELETE, OPTIONS, TRACE, CONNECT, PATCH"));
     }
 
-    // Set any additional headers
-    for (key, value) in additional_headers {
-        let header_value_result = HeaderValue::from_str(value);
-        match header_value_result {
-            Ok(header_value) => {
-                response.headers_mut().insert(key, header_value);
-            }
-            Err(e) => debug!("Failed to create header value for key '{}', value '{}': {}", key, value, e),
-        }
-    }
-
-    // Apply site-specific extra headers
-    for kv in &site.extra_headers {
-        if let Ok(key_name) = hyper::http::HeaderName::from_bytes(kv.key.as_bytes())
-            && let Ok(val) = HeaderValue::from_str(kv.value.as_str())
-        {
-            response.headers_mut().insert(key_name, val);
-        }
+    for (name, value) in &site_runtime.extra_headers {
+        response.headers_mut().insert(name.clone(), value.clone());
     }
 
     response

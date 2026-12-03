@@ -1,20 +1,21 @@
+use std::borrow::Cow;
+
 use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 use urlencoding::decode;
 
 use crate::{
-    debug,
     error::{gruxi_error::GruxiError, gruxi_error_enums::GruxiErrorKind},
     file::app_paths::get_app_paths,
 };
 
 #[derive(Clone, Debug)]
 pub struct NormalizedPath {
-    web_root: String,
-    path: String,
     full_path: String,
-    original_web_root: String,
-    original_path: String,
+    web_root_len: usize,
+    // Safe callers can supply backslashes. Keep them in get_path(), as before.
+    safe_path: Option<String>,
+    originally_empty: bool,
 }
 
 const RESERVED_FILENAMES: [&str; 22] = [
@@ -25,76 +26,69 @@ impl NormalizedPath {
     /// Get a new NormalizedPath instance, based on a trusted web_root and a user-supplied path.
     /// We expect web_root to be already sanitized and validated
     pub fn new(web_root: &str, path: &str, is_path_safe: bool) -> Result<Self, GruxiError> {
-        let mut normalized_path = NormalizedPath {
-            web_root: web_root.trim().to_string(),
-            path: path.trim().to_string(),
-            full_path: "".to_string(),
-            original_web_root: web_root.trim().to_string(),
-            original_path: path.trim().to_string(),
+        let web_root = web_root.trim();
+        let path = path.trim();
+        let originally_empty = web_root.is_empty() && path.is_empty();
+        let web_root = Self::normalize_web_root(web_root);
+        let mut normalized = Self {
+            full_path: String::new(),
+            web_root_len: 0,
+            safe_path: None,
+            originally_empty,
         };
-
-        normalized_path.process(is_path_safe)?;
-
-        Ok(normalized_path)
+        let path_capacity = if is_path_safe { path.len() } else { path.len().min(4096) };
+        normalized.full_path.reserve(web_root.len() + path_capacity + usize::from(!path.is_empty() && !path.starts_with('/')));
+        normalized.full_path.push_str(&web_root);
+        normalized.web_root_len = web_root.len();
+        normalized.append_path(path, is_path_safe)?;
+        Ok(normalized)
     }
 
-    fn process_path(&mut self, is_path_safe: bool) -> Result<(), GruxiError> {
-        // Make sure the path starts with a slash, as we expect it to be a URL path
-        if !self.path.is_empty() && !self.path.starts_with('/') {
-            self.path = format!("/{}", self.path);
-        }
-
-        // Normalize the path part, which is also decoded
-        if !self.path.is_empty() && !is_path_safe {
-            let normalized_path_cleaned_result = Self::clean_url_path(&self.path);
-            self.path = match normalized_path_cleaned_result {
-                Ok(p) => p,
-                Err(_) => {
-                    debug!("Failed to clean URL path in NormalizePath: {:?}", self);
-                    return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Internal("Failed to clean URL path")));
-                }
-            };
-        }
-        Ok(())
-    }
-
-    fn process_web_root(&mut self) -> Result<(), GruxiError> {
-        if !Self::is_path_absolute(&self.web_root) {
-            let full_path_result = Self::make_path_absolute(&self.web_root);
-            self.web_root = match full_path_result {
-                Ok(p) => p,
-                Err(_) => {
-                    return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Internal("Failed to resolve relative path")));
-                }
-            };
-        }
-        self.web_root = self.web_root.replace('\\', "/");
-        self.web_root = self.web_root.trim_end_matches('/').to_string();
-
-        Ok(())
-    }
-
-    fn process_finalize(&mut self) -> Result<(), GruxiError> {
-        self.full_path = format!("{}{}", self.web_root, self.path);
-
-        if self.web_root.is_empty() && self.path.is_empty() {
-            self.full_path = "".to_string();
+    fn normalize_web_root(web_root: &str) -> Cow<'_, str> {
+        let root = if Self::is_path_absolute(web_root) {
+            Cow::Borrowed(web_root)
         } else {
-            self.full_path = self.full_path.replace('\\', "/");
+            let relative = web_root.strip_prefix("./").unwrap_or(web_root);
+            Cow::Owned(get_app_paths().working_dir.join(relative).to_string_lossy().into_owned())
+        };
+        if root.contains('\\') {
+            let mut root = root.replace('\\', "/");
+            root.truncate(root.trim_end_matches('/').len());
+            Cow::Owned(root)
+        } else {
+            match root {
+                Cow::Borrowed(root) => Cow::Borrowed(root.trim_end_matches('/')),
+                Cow::Owned(mut root) => {
+                    root.truncate(root.trim_end_matches('/').len());
+                    Cow::Owned(root)
+                }
+            }
         }
-        Ok(())
     }
 
-    fn process(&mut self, is_path_safe: bool) -> Result<(), GruxiError> {
-        self.process_path(is_path_safe)?;
-        self.process_web_root()?;
-        self.process_finalize()?;
-
+    fn append_path(&mut self, path: &str, is_path_safe: bool) -> Result<(), GruxiError> {
+        if path.is_empty() {
+            return Ok(());
+        }
+        if !is_path_safe {
+            return Self::append_clean_url_path(&mut self.full_path, path).map_err(|message| GruxiError::new_with_kind_only(GruxiErrorKind::Internal(message)));
+        }
+        if !path.starts_with('/') {
+            self.full_path.push('/');
+        }
+        self.full_path.push_str(path);
+        if path.contains('\\') {
+            let path = &self.full_path[self.web_root_len..];
+            self.safe_path = Some(path.to_owned());
+            let normalized = path.replace('\\', "/");
+            self.full_path.truncate(self.web_root_len);
+            self.full_path.push_str(&normalized);
+        }
         Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.original_web_root.is_empty() && self.original_path.is_empty()
+        self.originally_empty
     }
 
     pub fn get_full_path(&self) -> &str {
@@ -102,59 +96,52 @@ impl NormalizedPath {
     }
 
     pub fn get_web_root(&self) -> &str {
-        &self.web_root
+        &self.full_path[..self.web_root_len]
     }
 
     pub fn set_web_root(&mut self, new_web_root: &str) -> Result<(), GruxiError> {
-        self.web_root = new_web_root.trim().to_string();
-        self.process_web_root()?;
-        self.process_finalize()?;
+        let root = Self::normalize_web_root(new_web_root.trim());
+        self.full_path.replace_range(..self.web_root_len, &root);
+        self.web_root_len = root.len();
         Ok(())
     }
 
     pub fn get_path(&self) -> &str {
-        &self.path
+        self.safe_path.as_deref().unwrap_or(&self.full_path[self.web_root_len..])
     }
 
     pub fn set_path(&mut self, new_path: &str, is_path_safe: bool) -> Result<(), GruxiError> {
-        self.path = new_path.trim().to_string();
-        self.process_path(is_path_safe)?;
-        self.process_finalize()?;
-        Ok(())
-    }
-
-    fn decode_string_until_no_percentage(path: &str) -> Result<String, ()> {
-        // Fast path: no percent-encoding present, return without allocating
-        if !path.contains('%') {
-            return Ok(path.to_string());
-        }
-
-        // Decode once, using Cow to avoid allocation if nothing changed
-        let decoded = decode(path).map_err(|_| ())?;
-
-        // If still contains percent-encoded sequences after decoding, reject it
-        // (indicates double/triple encoding which is a potential attack vector)
-        if decoded.contains('%') {
-            return Err(());
-        }
-
-        Ok(decoded.into_owned())
-    }
-
-    fn clean_url_path(path: &str) -> Result<String, String> {
-        // Reject excessively long paths to prevent DoS via repeated allocations
-        if path.len() > 4096 {
-            return Err("Path exceeds maximum allowed length".to_string());
-        }
-
-        // First, decode percent-encoded characters
-        let decoded_path_result = Self::decode_string_until_no_percentage(path);
-        let path = match decoded_path_result {
-            Ok(p) => p,
-            Err(_) => return Err("Failed to decode percent-encoded characters".to_string()),
+        let normalized = if is_path_safe {
+            None
+        } else {
+            let mut path = String::new();
+            if !new_path.trim().is_empty() {
+                Self::append_clean_url_path(&mut path, new_path.trim()).map_err(|message| GruxiError::new_with_kind_only(GruxiErrorKind::Internal(message)))?;
+            }
+            Some(path)
         };
+        self.full_path.truncate(self.web_root_len);
+        self.safe_path = None;
+        match normalized {
+            Some(path) => {
+                self.full_path.push_str(&path);
+                Ok(())
+            }
+            None => self.append_path(new_path.trim(), true),
+        }
+    }
 
-        let (mut buf, is_unicode) = if path.is_ascii() { (path, false) } else { (path.nfc().collect(), true) };
+    fn append_clean_url_path(output: &mut String, path: &str) -> Result<(), &'static str> {
+        if path.len() + usize::from(!path.starts_with('/')) > 4096 {
+            return Err("Path exceeds maximum allowed length");
+        }
+
+        let decoded = decode(path).map_err(|_| "Failed to decode percent-encoded characters")?;
+        if decoded.contains('%') {
+            return Err("Failed to decode percent-encoded characters");
+        }
+        let is_unicode = !decoded.is_ascii();
+        let buf = if is_unicode { Cow::Owned(decoded.nfc().collect()) } else { decoded };
 
         // Handle unicode normalization
         if is_unicode {
@@ -162,10 +149,10 @@ impl NormalizedPath {
                 // Reject Unicode format characters (Cf)
                 let gc = get_general_category(ch);
                 if gc == GeneralCategory::Format {
-                    return Err("Path contains forbidden Unicode format characters".to_string());
+                    return Err("Path contains forbidden Unicode format characters");
                 }
                 if gc == GeneralCategory::Control {
-                    return Err("Path contains forbidden Unicode control characters".to_string());
+                    return Err("Path contains forbidden Unicode control characters");
                 }
 
                 // Reject confusable slashes or dots
@@ -185,69 +172,56 @@ impl NormalizedPath {
                 '\u{2219}' | // ∙ bullet operator
                 '\u{22C5}' // ⋅ dot operator
                 ) {
-                    return Err("Path contains confusable slash or dot characters".to_string());
+                    return Err("Path contains confusable slash or dot characters");
                 }
             }
         } else {
             // For ASCII paths, we can just check for control characters directly
             if buf.chars().any(|ch| ch.is_control()) {
-                return Err("Path contains ASCII control characters".to_string());
+                return Err("Path contains ASCII control characters");
             }
         }
 
         // If we have colon somewhere in the path, we call error
         if buf.contains(':') {
-            return Err("Path cannot contain colon characters".to_string());
+            return Err("Path cannot contain colon characters");
         }
 
-        // Convert backward slashes to forward slashes (must happen before slash dedup)
-        buf = buf.replace('\\', "/");
-
-        // Remove duplicate slashes (// → /)
-        while buf.contains("//") {
-            buf = buf.replace("//", "/");
-        }
-
-        // Split by slash and collect non-empty segments
-        let parts: Vec<&str> = buf.split('/').filter(|part| !part.is_empty()).collect();
-
-        // Any dot segments should return error (to avoid path traversal), except for .well-known which is allowed to start with dot
-        for &part in &parts {
+        let start = output.len();
+        for part in buf.split(['/', '\\']).filter(|part| !part.is_empty()) {
             if part.starts_with('.') && part != ".well-known" {
-                return Err("Path traversal segments are not allowed".to_string());
+                return Err("Path traversal segments are not allowed");
             }
 
-            // Check for reserved filenames (Windows)
-            // Also check stem before first dot, since e.g. CON.txt is still reserved
-            let part_upper = part.to_uppercase();
-            let stem = part_upper.split('.').next().unwrap_or(&part_upper);
-            if RESERVED_FILENAMES.contains(&part_upper.as_str()) || RESERVED_FILENAMES.contains(&stem) {
-                return Err("Path contains reserved filename".to_string());
+            // Windows also reserves names with an extension, such as CON.txt.
+            let stem = part.split_once('.').map_or(part, |(stem, _)| stem);
+            let reserved = if stem.is_ascii() {
+                RESERVED_FILENAMES.iter().any(|name| stem.eq_ignore_ascii_case(name))
+            } else {
+                RESERVED_FILENAMES.iter().any(|name| stem.chars().flat_map(char::to_uppercase).eq(name.chars()))
+            };
+            if reserved {
+                return Err("Path contains reserved filename");
             }
 
             // No tilde at start or end of segment
             if part.starts_with('~') || part.ends_with('~') {
-                return Err("Path segments cannot start or end with tilde (~)".to_string());
+                return Err("Path segments cannot start or end with tilde (~)");
             }
 
             // Reject trailing dots or spaces per segment (Windows silently strips these)
             if part.ends_with('.') || part.ends_with(' ') {
-                return Err("Path segments cannot end with a dot or space".to_string());
+                return Err("Path segments cannot end with a dot or space");
             }
+
+            output.push('/');
+            output.push_str(part);
         }
 
-        // Join parts and ensure no trailing slash
-        let result = parts.join("/");
-
-        // If nothing left, return "/"
-        if result.is_empty() {
-            return Ok("/".to_string());
+        if output.len() == start {
+            output.push('/');
         }
-
-        // If path does not start with slash, we add it
-        let result = if !result.starts_with('/') { format!("/{}", result) } else { result };
-
-        Ok(result)
+        Ok(())
     }
 
     fn is_path_absolute(input_path: &str) -> bool {
@@ -262,20 +236,6 @@ impl NormalizedPath {
         }
 
         false
-    }
-
-    // Sanitizes and resolves a relative file path into an absolute path.
-    // Works on both Windows and Unix.
-    fn make_path_absolute(input_path: &str) -> Result<String, std::io::Error> {
-        let app_paths = get_app_paths();
-
-        // If it starts with ./, we replace with current dir
-        if let Some(stripped) = input_path.strip_prefix("./") {
-            return Ok(app_paths.working_dir.join(stripped).to_string_lossy().to_string());
-        }
-
-        // If it did not start with ./ but is still not absolute, we also prepend current dir
-        Ok(app_paths.working_dir.join(input_path).to_string_lossy().to_string())
     }
 }
 

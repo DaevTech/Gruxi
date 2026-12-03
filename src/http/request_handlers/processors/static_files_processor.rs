@@ -20,9 +20,8 @@ use crate::{
         request_handlers::processor_trait::ProcessorTrait,
         request_response::{gruxi_request::GruxiRequest, gruxi_response::GruxiResponse},
     },
-    trace, warn,
+    trace,
 };
-use http::HeaderName;
 use hyper::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -173,7 +172,7 @@ impl ProcessorTrait for StaticFileProcessor {
         // Evaluate preconditions before loading content or selecting a range.
         if let Some(etag) = file_data.meta.etag_header.as_ref() {
             let mut response = GruxiResponse::new_empty_with_status(200);
-            if handle_conditional_headers(gruxi_request, &mut response, etag, &file_data.meta.last_modified) {
+            if handle_conditional_headers(gruxi_request, &mut response, etag, &file_data.meta.last_modified, file_data.meta.last_modified_header.as_ref()) {
                 return Ok(response);
             }
         }
@@ -230,62 +229,30 @@ impl ProcessorTrait for StaticFileProcessor {
             response.headers_mut().insert(hyper::header::CONTENT_RANGE, header_value);
         }
 
-        // Set content type (override for multipart ranges)
-        let content_type = content_type_override.as_deref().unwrap_or(&file_data.meta.mime_type);
-        let header_value = HeaderValue::from_str(content_type);
-        match header_value {
-            Err(e) => {
-                warn!(
-                    "Failed to set content type header for file: {} with mime type: {}. Error: {}",
-                    normalized_path.get_full_path(),
-                    content_type,
-                    e
-                );
-            }
-            Ok(value) => {
-                response.headers_mut().insert(hyper::header::CONTENT_TYPE, value);
-            }
+        let content_type = match content_type_override {
+            Some(value) => HeaderValue::try_from(value).ok(),
+            None => Some(file_data.meta.mime_type.clone()),
+        };
+        if let Some(value) = content_type {
+            response.headers_mut().insert(hyper::header::CONTENT_TYPE, value);
         }
 
-        // Set content encoding if gzipped (only for non-range requests)
-        if let Some(encoding) = encoding
-            && encoding == "gzip"
-        {
-            let header_value = HeaderValue::from_str("gzip");
-            match header_value {
-                Err(e) => {
-                    warn!("Failed to set content encoding header for file: {} with gzip. Error: {}", normalized_path.get_full_path(), e);
-                }
-                Ok(value) => {
-                    response.headers_mut().insert(hyper::header::CONTENT_ENCODING, value);
-                }
-            }
+        if encoding.as_deref() == Some("gzip") {
+            response.headers_mut().insert(hyper::header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         }
 
-        // Always add Accept-Ranges header to indicate range request support
         response.headers_mut().insert(hyper::header::ACCEPT_RANGES, accept_ranges_bytes());
 
-        // Set ETag header, if available
-        StaticFileProcessor::add_caching_headers(file_data.meta.etag_header.as_ref(), hyper::header::ETAG, &mut response, normalized_path.get_full_path());
-
-        // Set Last-Modified header, if available
-        StaticFileProcessor::add_caching_headers(
-            file_data.meta.last_modified_header.as_ref(),
-            hyper::header::LAST_MODIFIED,
-            &mut response,
-            normalized_path.get_full_path(),
-        );
-
-        // Set Expires header, if available
-        StaticFileProcessor::add_caching_headers(file_data.meta.expires_header.as_ref(), hyper::header::EXPIRES, &mut response, normalized_path.get_full_path());
-
-        // Set cache-control header, if available
-        StaticFileProcessor::add_caching_headers(
-            file_data.meta.cache_control_header.as_ref(),
-            hyper::header::CACHE_CONTROL,
-            &mut response,
-            normalized_path.get_full_path(),
-        );
+        for (name, value) in [
+            (hyper::header::ETAG, &file_data.meta.etag_header),
+            (hyper::header::LAST_MODIFIED, &file_data.meta.last_modified_header),
+            (hyper::header::EXPIRES, &file_data.meta.expires_header),
+            (hyper::header::CACHE_CONTROL, &file_data.meta.cache_control_header),
+        ] {
+            if let Some(value) = value {
+                response.headers_mut().insert(name, value.clone());
+            }
+        }
 
         Ok(response)
     }
@@ -301,22 +268,6 @@ impl ProcessorTrait for StaticFileProcessor {
 
 fn static_file_not_found() -> GruxiError {
     GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound))
-}
-
-impl StaticFileProcessor {
-    fn add_caching_headers(header_value_option: Option<&String>, header_name: HeaderName, response: &mut GruxiResponse, file_path: &str) {
-        if let Some(header_value_string) = header_value_option {
-            let header_value = HeaderValue::from_str(header_value_string);
-            match header_value {
-                Err(e) => {
-                    warn!("Failed to set header: {} for file: {} with value: {}. Error: {}", header_name, file_path, header_value_string, e);
-                }
-                Ok(value) => {
-                    response.headers_mut().insert(header_name, value);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -368,7 +319,7 @@ mod tests {
         let etag = cache.get_file_metadata(file_path).await.meta.etag_header.clone().unwrap();
         let request = hyper::Request::builder()
             .uri("/sample.txt")
-            .header(hyper::header::IF_NONE_MATCH, &etag)
+            .header(hyper::header::IF_NONE_MATCH, etag.clone())
             .header(hyper::header::RANGE, "bytes=0-1")
             .body(Bytes::new())
             .unwrap();

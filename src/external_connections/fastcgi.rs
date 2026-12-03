@@ -1,16 +1,181 @@
 use crate::error;
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::FastCgiError;
-use crate::http::http_util::full;
+use crate::http::request_response::body_error::box_err;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_request_processor_data::GruxiRequestProcessorData::PhpProcessorFastCgi;
 use crate::http::request_response::gruxi_response::GruxiResponse;
 use crate::logging::logging_util::log_upstream_failure;
 use crate::{trace, warn};
-use std::time::Instant;
-use std::{collections::HashMap, time::Duration};
-use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
+use bytes::{Buf, BytesMut};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http_body_util::{BodyExt, StreamBody};
+use hyper::body::Frame;
+use std::collections::HashMap;
+use std::io;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio_stream::wrappers::ReceiverStream;
+
+const MAX_IDLE_CONNECTIONS: usize = 32;
+// An idle FastCGI connection can reserve a backend worker.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+struct IdleConnection {
+    stream: TcpStream,
+    expires_at: Instant,
+}
+
+struct FastCgiPool {
+    idle: HashMap<String, IdleConnection>,
+    cleanup: Option<JoinHandle<()>>,
+}
+
+static POOL: LazyLock<Mutex<FastCgiPool>> = LazyLock::new(|| Mutex::new(FastCgiPool { idle: HashMap::new(), cleanup: None }));
+
+impl FastCgiPool {
+    fn checkout(endpoint: &str) -> Option<TcpStream> {
+        let connection = POOL.lock().unwrap().idle.remove(endpoint)?;
+        if connection.expires_at <= Instant::now() {
+            return None;
+        }
+        // A readable idle socket has either closed or sent unexpected data.
+        match connection.stream.try_read(&mut [0]) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Some(connection.stream),
+            _ => None,
+        }
+    }
+
+    fn put_back(endpoint: String, stream: TcpStream) {
+        let mut pool = POOL.lock().unwrap();
+        if pool.idle.len() >= MAX_IDLE_CONNECTIONS || pool.idle.contains_key(&endpoint) {
+            return;
+        }
+        pool.idle.insert(
+            endpoint,
+            IdleConnection {
+                stream,
+                expires_at: Instant::now() + IDLE_TIMEOUT,
+            },
+        );
+        if pool.cleanup.as_ref().is_none_or(JoinHandle::is_finished) {
+            pool.cleanup = Some(tokio::spawn(Self::expire_idle_connections()));
+        }
+    }
+
+    async fn expire_idle_connections() {
+        loop {
+            let next_expiry = {
+                let mut pool = POOL.lock().unwrap();
+                let now = Instant::now();
+                pool.idle.retain(|_, connection| connection.expires_at > now);
+                match pool.idle.values().map(|connection| connection.expires_at).min() {
+                    Some(expiry) => expiry,
+                    None => {
+                        pool.cleanup = None;
+                        return;
+                    }
+                }
+            };
+            sleep_until(next_expiry).await;
+        }
+    }
+}
+
+struct FastCgiReader {
+    stream: TcpStream,
+    buffer: BytesMut,
+    stdout_ended: bool,
+}
+
+impl FastCgiReader {
+    async fn fill(&mut self, length: usize) -> io::Result<()> {
+        while self.buffer.len() < length {
+            if self.buffer.len() == self.buffer.capacity() {
+                self.buffer.reserve(length.saturating_sub(self.buffer.len()).max(8192));
+            }
+            if self.stream.read_buf(&mut self.buffer).await? == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "FastCGI connection closed before END_REQUEST"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_stdout(&mut self) -> io::Result<Option<BytesMut>> {
+        loop {
+            self.fill(8).await?;
+            let [version, kind, id_hi, id_lo, len_hi, len_lo, padding, ..] = self.buffer[..8] else {
+                unreachable!()
+            };
+            if version != 1 || [id_hi, id_lo] != [0, 1] {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid FastCGI record header"));
+            }
+            let length = usize::from(u16::from_be_bytes([len_hi, len_lo]));
+            self.fill(8 + length + usize::from(padding)).await?;
+            self.buffer.advance(8);
+            let record = self.buffer.split_to(length);
+            self.buffer.advance(usize::from(padding));
+
+            match kind {
+                6 if length == 0 => self.stdout_ended = true,
+                6 if !self.stdout_ended => return Ok(Some(record)),
+                7 if length != 0 => error!("FastCGI STDERR: {}", String::from_utf8_lossy(&record)),
+                7 => {}
+                3 if length == 8 && record[4] == 0 && self.stdout_ended => return Ok(None),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected FastCGI response record")),
+            }
+        }
+    }
+
+    async fn read_headers(&mut self) -> io::Result<(BytesMut, BytesMut, bool)> {
+        let mut data = BytesMut::new();
+        let mut scanned = 0;
+        while let Some(record) = self.next_stdout().await? {
+            if data.is_empty() {
+                data = record;
+            } else {
+                data.extend_from_slice(&record);
+            }
+
+            // Only check newly arrived bytes, plus the overlap for a split delimiter.
+            let end = data.len().min(MAX_HEADER_BYTES);
+            let search = &data[scanned..end];
+            let delimiter = search.windows(2).enumerate().find_map(|(index, window)| {
+                if window == b"\n\n" {
+                    Some((index, 2))
+                } else if search.get(index..index + 4) == Some(b"\r\n\r\n") {
+                    Some((index, 4))
+                } else {
+                    None
+                }
+            });
+            if let Some((index, length)) = delimiter {
+                let index = scanned + index;
+                let body = data.split_off(index + length);
+                data.truncate(index);
+                return Ok((data, body, false));
+            }
+            if end == MAX_HEADER_BYTES {
+                // Preserve support for CGI output without a header block.
+                return Ok((BytesMut::new(), data, false));
+            }
+            scanned = end.saturating_sub(3);
+        }
+        Ok((BytesMut::new(), data, true))
+    }
+
+    fn recycle(self, endpoint: String) {
+        if self.buffer.is_empty() {
+            FastCgiPool::put_back(endpoint, self.stream);
+        }
+    }
+}
 
 pub struct FastCgi;
 
@@ -51,20 +216,12 @@ impl FastCgi {
 
     // Helper functions for FastCGI protocol (moved from main impl)
     pub fn create_fastcgi_begin_request() -> Vec<u8> {
-        let mut packet = Vec::new();
-        packet.push(1); // version
-        packet.push(1); // type: FCGI_BEGIN_REQUEST
-        packet.extend(&1u16.to_be_bytes()); // request_id
-        packet.extend(&8u16.to_be_bytes()); // content_length
-        packet.push(0); // padding_length
-        packet.push(0); // reserved
+        Self::begin_request(false).to_vec()
+    }
 
-        // FCGI_BEGIN_REQUEST body
-        packet.extend(&1u16.to_be_bytes()); // role: FCGI_RESPONDER
-        packet.push(0); // flags
-        packet.extend(&[0; 5]); // reserved
-
-        packet
+    fn begin_request(keep_connection: bool) -> [u8; 16] {
+        // FastCGI v1, BEGIN_REQUEST, request ID 1, eight-byte responder body.
+        [1, 1, 0, 1, 0, 8, 0, 0, 0, 1, u8::from(keep_connection), 0, 0, 0, 0, 0]
     }
 
     /// Maximum content length per FastCGI record (FCGI_MAX_LENGTH)
@@ -133,307 +290,150 @@ impl FastCgi {
         packet
     }
 
-    pub fn parse_fastcgi_response(buffer: &[u8]) -> Vec<u8> {
-        let mut response = Vec::new();
-        let mut i = 0;
-        let mut stdout_records = 0;
-
-        while i + 8 <= buffer.len() {
-            let version = buffer[i];
-            let record_type = buffer[i + 1];
-            let content_length = u16::from_be_bytes([buffer[i + 4], buffer[i + 5]]) as usize;
-            let padding_length = buffer[i + 6] as usize;
-
-            if version != 1 {
-                trace!("Unexpected FastCGI version {} at offset {}, stopping parse", version, i);
-                break;
-            }
-
-            let content_start = i + 8;
-            let content_end = content_start + content_length;
-
-            if content_end > buffer.len() {
-                trace!("Incomplete FastCGI record at offset {}, expected {} bytes but only {} available", i, content_end - i, buffer.len() - i);
-                break;
-            }
-
-            if record_type == 6 {
-                // FCGI_STDOUT
-                if content_length > 0 {
-                    let content = &buffer[content_start..content_end];
-                    response.extend_from_slice(content);
-                    stdout_records += 1;
-                    trace!("Parsed FCGI_STDOUT record #{} with {} bytes (total response: {} bytes)", stdout_records, content_length, response.len());
-                } else {
-                    trace!("Received empty FCGI_STDOUT record (stream terminator)");
-                }
-            } else if record_type == 7 {
-                // FCGI_STDERR - log errors
-                if content_length > 0 {
-                    let stderr_content = String::from_utf8_lossy(&buffer[content_start..content_end]);
-                    error!("FastCGI STDERR: {}", stderr_content);
-                }
-            } else if record_type == 3 {
-                // FCGI_END_REQUEST
-                trace!("Received FCGI_END_REQUEST, parsed {} STDOUT records with total {} bytes", stdout_records, response.len());
-                break;
-            }
-
-            // Move to next record (header + content + padding)
-            i = content_end + padding_length;
-        }
-
-        response
+    pub async fn process_fastcgi_request(gruxi_request: &mut GruxiRequest, timeout: Duration) -> Result<GruxiResponse, FastCgiError> {
+        let deadline = Instant::now() + timeout;
+        timeout_at(deadline, Self::exchange(gruxi_request, deadline)).await.map_err(|_| FastCgiError::Timeout)?
     }
 
-    fn is_fastcgi_response_complete(buffer: &[u8]) -> bool {
-        // Check if we have received a complete FastCGI response stream:
-        // 1. Find an FCGI_STDOUT record with contentLength = 0 (stream terminator)
-        // 2. Followed by an FCGI_END_REQUEST record (type 3)
-        let mut i = 0;
-        let mut found_empty_stdout = false;
-
-        while i + 8 <= buffer.len() {
-            let version = buffer[i];
-            let record_type = buffer[i + 1];
-            let content_length = u16::from_be_bytes([buffer[i + 4], buffer[i + 5]]) as usize;
-            let padding_length = buffer[i + 6] as usize;
-
-            if version != 1 {
-                break;
-            }
-
-            // Check for empty FCGI_STDOUT (type 6, length 0)
-            if record_type == 6 && content_length == 0 {
-                found_empty_stdout = true;
-            }
-
-            // Check for FCGI_END_REQUEST (type 3)
-            if record_type == 3 && found_empty_stdout {
-                return true;
-            }
-
-            // Move to next record
-            i += 8 + content_length + padding_length;
-        }
-
-        false
-    }
-
-    pub async fn process_fastcgi_request(gruxi_request: &mut GruxiRequest) -> Result<GruxiResponse, FastCgiError> {
-        let connect_ip_and_port = match gruxi_request.get_processor_data().expect("Processor data should be available for FastCgi processing") {
-            PhpProcessorFastCgi(data) => data.connect_ip_and_port.clone(),
+    async fn exchange(gruxi_request: &mut GruxiRequest, deadline: Instant) -> Result<GruxiResponse, FastCgiError> {
+        let PhpProcessorFastCgi(data) = gruxi_request.get_processor_data().ok_or(FastCgiError::Initialization)?;
+        let endpoint = data.connect_ip_and_port.clone();
+        let permit = match gruxi_request.get_connection_semaphore() {
+            Some(semaphore) => Some(semaphore.acquire_owned().await.map_err(|_| FastCgiError::ConnectionPermitAcquisition)?),
+            None => None,
         };
 
-        // Now we work on getting a semaphore permit for the connection, if relevant
-        let connection_semaphore_option = gruxi_request.get_connection_semaphore();
-
-        match connection_semaphore_option {
-            Some(connection_semaphore) => {
-                // We only need a permit, if a connection semaphore is set
-                let available_permits = connection_semaphore.available_permits();
-                trace!("Acquiring connection permit for FastCGI server at {} (available permits: {})", &connect_ip_and_port, available_permits);
-
-                // Acquire a connection permit to limit concurrent connections to php-fpm
-                let _permit = match connection_semaphore.acquire().await {
-                    Ok(permit) => {
-                        trace!("Connection permit acquired for FastCGI server (remaining permits: {})", connection_semaphore.available_permits());
-                        permit
-                    }
-                    Err(e) => {
-                        error!("Failed to acquire connection permit for FastCGI server: {}", e);
-                        return Err(FastCgiError::ConnectionPermitAcquisition);
-                    }
-                };
-                Self::do_fastcgi_request_and_response(gruxi_request, &connect_ip_and_port).await
-            }
-            None => Self::do_fastcgi_request_and_response(gruxi_request, &connect_ip_and_port).await,
-        }
-    }
-
-    pub async fn do_fastcgi_request_and_response(gruxi_request: &mut GruxiRequest, ip_and_port: &str) -> Result<GruxiResponse, FastCgiError> {
-        // Collect once so CONTENT_LENGTH matches the bytes sent to FastCGI, including chunked and HTTP/2 requests.
-        let body_bytes = gruxi_request.get_body_bytes().await;
-        let params_result = Self::generate_fast_cgi_params(gruxi_request, body_bytes.len());
-        let params = match params_result {
-            Ok(params) => params,
-            Err(_) => {
-                error!("Failed to generate FastCGI parameters from request {:?}", gruxi_request);
-                return Err(FastCgiError::Initialization);
-            }
-        };
-        trace!("Generated FastCGI parameters: {:?}", params);
-
-        trace!("Connecting to FastCGI server at {}", ip_and_port);
-
-        // Connect to the FastCGI server
-        let mut stream = match tokio::net::TcpStream::connect(&ip_and_port).await {
-            Ok(stream) => stream,
-            Err(e) => {
-                log_upstream_failure("fastcgi", ip_and_port, || {
-                    warn!("Failed to connect to FastCGI server {}: {}", ip_and_port, e);
-                }).await;
-                return Err(FastCgiError::Connection(e));
-            }
-        };
-
-        // Send FastCGI request
-        trace!("Sending FastCGI request... with parameters: {:?}", params);
-        let start_time = Instant::now();
-
-        // Send BEGIN_REQUEST
-        let begin_request = Self::create_fastcgi_begin_request();
-        if let Err(e) = stream.write_all(&begin_request).await {
-            error!("FastCGI Error: Failed to send BEGIN_REQUEST: {}", e);
-            return Err(FastCgiError::Communication(e));
-        }
-
-        // Send parameters
-        let params_data = Self::create_fastcgi_params(&params);
-        if let Err(e) = stream.write_all(&params_data).await {
-            error!("FastCGI Error: Failed to send PARAMS: {}", e);
-            return Err(FastCgiError::Communication(e));
-        }
-
-        // Send empty params to signal end
-        let empty_params = Self::create_fastcgi_params(&HashMap::new());
-        if let Err(e) = stream.write_all(&empty_params).await {
-            error!("FastCGI Error: Failed to send empty params: {}", e);
-            return Err(FastCgiError::Communication(e));
-        }
-
-        // Send body if present
-        if !body_bytes.is_empty() {
-            let stdin_data = Self::create_fastcgi_stdin(&body_bytes);
-            if let Err(e) = stream.write_all(&stdin_data).await {
-                error!("FastCGI Error: Failed to send STDIN: {}", e);
-                return Err(FastCgiError::Communication(e));
-            }
-        }
-
-        // Send empty stdin to signal end
-        let empty_stdin = Self::create_fastcgi_stdin(&[]);
-        if let Err(e) = stream.write_all(&empty_stdin).await {
-            error!("FastCGI Error: Failed to send empty stdin: {}", e);
-            return Err(FastCgiError::Communication(e));
-        }
-
-        // Read response
-        trace!("Reading FastCGI response...");
-        let mut response_buffer = Vec::new();
-        // Use 65535 byte buffer to match FastCGI max record size (FCGI_MAX_LENGTH)
-        let mut buffer = vec![0u8; 65535];
-
-        // Read with timeout
-        let timeout_duration = Duration::from_secs(30);
-        match tokio::time::timeout(timeout_duration, async {
-            loop {
-                match stream.read(&mut buffer).await {
-                    Ok(0) => {
-                        trace!("FastCGI connection closed by server");
-                        break; // Connection closed
-                    }
-                    Ok(n) => {
-                        trace!("Read {} bytes from FastCGI stream (total: {} bytes)", n, response_buffer.len() + n);
-                        response_buffer.extend_from_slice(&buffer[..n]);
-
-                        // Check for complete response (empty STDOUT + END_REQUEST)
-                        if Self::is_fastcgi_response_complete(&response_buffer) {
-                            trace!("FastCGI response complete, total size: {} bytes", response_buffer.len());
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        return Err(FastCgiError::Communication(e));
-                    }
+        // Collect once so CONTENT_LENGTH matches the bytes sent for chunked and HTTP/2 requests.
+        let body = gruxi_request.get_body_bytes().await;
+        let params = Self::generate_fast_cgi_params(gruxi_request, body.len()).map_err(|_| FastCgiError::Initialization)?;
+        let mut stream = match FastCgiPool::checkout(&endpoint) {
+            Some(stream) => stream,
+            None => match TcpStream::connect(&endpoint).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    log_upstream_failure("fastcgi", &endpoint, || warn!("Failed to connect to FastCGI server {}: {}", endpoint, error)).await;
+                    return Err(FastCgiError::Connection(error));
                 }
+            },
+        };
+
+        // Once a request has been written, never retry it on another socket.
+        async {
+            stream.write_all(&Self::begin_request(true)).await?;
+            let params = Self::create_fastcgi_params(&params);
+            stream.write_all(&params).await?;
+            if params.len() > 8 {
+                stream.write_all(&[1, 4, 0, 1, 0, 0, 0, 0]).await?;
             }
-            Ok::<(), FastCgiError>(())
-        })
+            for chunk in body.chunks(Self::FCGI_MAX_CONTENT_LEN) {
+                let [hi, lo] = (chunk.len() as u16).to_be_bytes();
+                stream.write_all(&[1, 5, 0, 1, hi, lo, 0, 0]).await?;
+                stream.write_all(chunk).await?;
+            }
+            stream.write_all(&[1, 5, 0, 1, 0, 0, 0, 0]).await
+        }
         .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                return Err(e);
-            }
-            Err(_) => {
-                log_upstream_failure("fastcgi", ip_and_port, || {
-                    warn!("FastCGI server {} timed out after sending {} bytes", ip_and_port, response_buffer.len());
-                }).await;
-                return Err(FastCgiError::Timeout);
-            }
-        }
+        .map_err(FastCgiError::Communication)?;
 
-        // Parse FastCGI response and extract HTTP response
-        let http_response_bytes = Self::parse_fastcgi_response(&response_buffer);
-        if http_response_bytes.is_empty() {
-            error!("FastCGI - Empty response from PHP-CGI process");
+        let mut reader = FastCgiReader {
+            stream,
+            buffer: BytesMut::new(),
+            stdout_ended: false,
+        };
+        let (header_bytes, first_body, ended) = reader.read_headers().await.map_err(FastCgiError::Communication)?;
+        if ended && first_body.is_empty() {
             return Err(FastCgiError::InvalidResponse);
         }
-
-        // Find the end of headers to separate headers from body
-        let (headers_bytes, body_bytes) = if let Some(pos) = http_response_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            let split_pos = pos + 4;
-            (&http_response_bytes[..pos], &http_response_bytes[split_pos..])
-        } else if let Some(pos) = http_response_bytes.windows(2).position(|w| w == b"\n\n") {
-            let split_pos = pos + 2;
-            (&http_response_bytes[..pos], &http_response_bytes[split_pos..])
+        let (status, mut headers) = Self::parse_headers(&header_bytes);
+        let is_head = gruxi_request.get_http_method() == "HEAD";
+        let omit_body = is_head || matches!(status.as_u16(), 100..=199 | 204 | 205 | 304);
+        let mut response = if ended {
+            reader.recycle(endpoint);
+            GruxiResponse::new_with_bytes(status.as_u16(), first_body.freeze())
+        } else if omit_body {
+            // HTTP may never poll these bodies. Finish the exchange here so the socket can be reused.
+            let mut length = first_body.len() as u64;
+            while let Some(chunk) = reader.next_stdout().await.map_err(FastCgiError::Communication)? {
+                length += chunk.len() as u64;
+            }
+            reader.recycle(endpoint);
+            if is_head && !matches!(status.as_u16(), 100..=199 | 204 | 205 | 304) && length != 0 {
+                headers.entry(http::header::CONTENT_LENGTH).or_insert_with(|| length.into());
+            }
+            GruxiResponse::new_empty_with_status(status.as_u16())
         } else {
-            // No headers separator found, treat entire response as body
-            (&[][..], &http_response_bytes[..])
+            // A bounded queue lets the reader consume END_REQUEST even when HTTP stops polling
+            // after receiving the advertised Content-Length.
+            let (sender, receiver) = mpsc::channel(2);
+            // Reserve room to report errors even if a body frame is waiting for the client.
+            let error_slot = sender.clone().try_reserve_owned().map_err(|_| FastCgiError::Internal)?;
+            let mut sent = first_body.len() as u64;
+            let content_length = headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            if !first_body.is_empty() {
+                let _ = sender.try_send(Ok(Frame::data(first_body.freeze())));
+            }
+            tokio::spawn(async move {
+                let result = timeout_at(deadline, async {
+                    loop {
+                        let chunk = if content_length == Some(sent) {
+                            // Hyper can drop the receiver as soon as the last byte is sent.
+                            reader.next_stdout().await?
+                        } else {
+                            tokio::select! {
+                                chunk = reader.next_stdout() => chunk?,
+                                _ = sender.closed() => return Ok(false),
+                            }
+                        };
+                        let Some(chunk) = chunk else { return Ok::<_, io::Error>(true) };
+                        sent += chunk.len() as u64;
+                        if sender.send(Ok(Frame::data(chunk.freeze()))).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                })
+                .await;
+                let error = match result {
+                    Ok(Ok(true)) => {
+                        reader.recycle(endpoint);
+                        return;
+                    }
+                    Ok(Ok(false)) => return,
+                    Ok(Err(error)) => error,
+                    Err(_) => io::Error::new(io::ErrorKind::TimedOut, "FastCGI request timed out"),
+                };
+                drop(reader);
+                drop(permit);
+                error_slot.send(Err(box_err(error)));
+            });
+            GruxiResponse::new_with_body(status.as_u16(), StreamBody::new(ReceiverStream::new(receiver)).boxed())
         };
+        *response.headers_mut() = headers;
+        Ok(response)
+    }
 
-        // Convert headers to string for parsing (headers should always be valid UTF-8)
-        let headers_part = String::from_utf8_lossy(headers_bytes).to_string();
-
-        // Build HTTP response
-        let mut response_builder = hyper::Response::builder();
-        let mut status_code = hyper::StatusCode::OK;
-
-        // Parse headers
-        for line in headers_part.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(colon_pos) = line.find(':') {
-                let (key, value) = line.split_at(colon_pos);
-                let value = value[1..].trim(); // Remove colon and trim
-
-                if key.eq_ignore_ascii_case("status") {
-                    // Parse status code (handles both "404 Not Found" and "404")
-                    let code_str = match value.find(' ') {
-                        Some(space_pos) => &value[..space_pos],
-                        None => value,
-                    };
-                    if let Ok(code) = code_str.parse::<u16>()
-                        && let Ok(status) = hyper::StatusCode::from_u16(code)
-                    {
-                        status_code = status;
-                    }
-                } else {
-                    // Add other headers
-                    if let Ok(header_name) = hyper::header::HeaderName::from_bytes(key.as_bytes())
-                        && let Ok(header_value) = hyper::header::HeaderValue::from_str(value)
-                    {
-                        response_builder = response_builder.header(header_name, header_value);
-                    }
+    fn parse_headers(bytes: &[u8]) -> (StatusCode, HeaderMap) {
+        let mut status = StatusCode::OK;
+        let mut headers = HeaderMap::new();
+        let text = String::from_utf8_lossy(bytes);
+        for (key, value) in text.lines().filter_map(|line| line.split_once(':')) {
+            let value = value.trim();
+            if key.eq_ignore_ascii_case("status") {
+                if let Some(code) = value.split(' ').next()
+                    && let Ok(code) = code.parse::<u16>()
+                    && let Ok(parsed) = StatusCode::from_u16(code)
+                {
+                    status = parsed;
                 }
+            } else if let Ok(name) = HeaderName::from_bytes(key.as_bytes())
+                && let Ok(value) = HeaderValue::from_str(value)
+            {
+                headers.append(name, value);
             }
         }
-
-        // Build the final response with binary body
-        match response_builder.status(status_code).body(full(body_bytes.to_vec())) {
-            Ok(response) => {
-                let end_time = Instant::now();
-                let duration = end_time - start_time;
-                trace!("FastCGI response parsed successfully in {:?}", duration);
-                Ok(GruxiResponse::from_hyper_bytes(response).await)
-            }
-            Err(e) => {
-                error!("FastCGI - Failed to build HTTP response: {}", e);
-                Err(FastCgiError::InvalidResponse)
-            }
-        }
+        (status, headers)
     }
 
     pub fn generate_fast_cgi_params(gruxi_request: &mut GruxiRequest, body_length: usize) -> Result<HashMap<String, String>, GruxiError> {
@@ -569,7 +569,8 @@ mod tests {
 
     use crate::{file::normalized_path::NormalizedPath, http::request_response::{gruxi_request::GruxiRequest, gruxi_request_processor_data::{GruxiRequestProcessorData, PhpProcessorFastCgiData}}};
 
-    use super::FastCgi;
+    use super::{AsyncReadExt, AsyncWriteExt, BodyExt, Duration, FastCgi, TcpStream};
+    use tokio::{net::TcpListener, sync::oneshot};
 
     #[test]
     fn test_path_info() {
@@ -667,41 +668,103 @@ mod tests {
         assert!(!remote_addr.contains(':') || remote_addr.contains("::")); // IPv4 has no colon, IPv6 is fine
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn test_fastcgi_binary_response_parsing() {
-        // Test that the parse_fastcgi_response function correctly handles binary data
-        // This simulates a FastCGI response with binary content in the body
+    fn request_for_backend(listener: &TcpListener) -> GruxiRequest {
+        let root = NormalizedPath::new("/public", "", true).unwrap();
+        let mut request = GruxiRequest::new(hyper::Request::new(Bytes::new()));
+        request.set_processor_data(GruxiRequestProcessorData::PhpProcessorFastCgi(PhpProcessorFastCgiData {
+            connect_ip_and_port: listener.local_addr().unwrap().to_string(),
+            script_file: NormalizedPath::new("/public", "/index.php", true).unwrap(),
+            uri_is_a_dir_with_index_file_inside: false,
+            local_web_root: root.clone(),
+            fastcgi_web_root: root,
+            server_software_spoof: String::new(),
+        }));
+        request
+    }
 
-        // Create a mock FastCGI STDOUT record with binary data
-        let mut fastcgi_response = Vec::new();
+    async fn read_request(stream: &mut TcpStream) {
+        let mut begin = [0; 16];
+        stream.read_exact(&mut begin).await.unwrap();
+        assert_eq!(begin, FastCgi::begin_request(true));
+        loop {
+            let mut header = [0; 8];
+            stream.read_exact(&mut header).await.unwrap();
+            let length = usize::from(u16::from_be_bytes([header[4], header[5]]));
+            let mut data = vec![0; length + usize::from(header[6])];
+            stream.read_exact(&mut data).await.unwrap();
+            if header[1] == 5 && length == 0 {
+                break;
+            }
+        }
+    }
 
-        // FastCGI header: version=1, type=6 (STDOUT), request_id=1, content_length, padding=0, reserved=0
-        let binary_content = vec![0x00, 0x01, 0x02, 0x03, 0xFF, 0xFE, 0xFD]; // Some binary data
-        let headers = b"Content-Type: application/octet-stream\r\n\r\n";
-        let full_content = [headers.as_slice(), &binary_content].concat();
+    async fn write_stdout(stream: &mut TcpStream, data: &[u8]) {
+        let record = FastCgi::create_fastcgi_records(6, data);
+        stream.write_all(&record).await.unwrap();
+    }
 
-        fastcgi_response.push(1); // version
-        fastcgi_response.push(6); // type: FCGI_STDOUT
-        fastcgi_response.extend(&1u16.to_be_bytes()); // request_id
-        fastcgi_response.extend(&(full_content.len() as u16).to_be_bytes()); // content_length
-        fastcgi_response.push(0); // padding_length
-        fastcgi_response.push(0); // reserved
-        fastcgi_response.extend(&full_content);
+    async fn finish_response(stream: &mut TcpStream) {
+        write_stdout(stream, &[]).await;
+        // Include padding on END_REQUEST to catch premature connection reuse.
+        stream.write_all(&[1, 3, 0, 1, 0, 8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).await.unwrap();
+    }
 
-        // Add FCGI_END_REQUEST record
-        fastcgi_response.push(1); // version
-        fastcgi_response.push(3); // type: FCGI_END_REQUEST
-        fastcgi_response.extend(&1u16.to_be_bytes()); // request_id
-        fastcgi_response.extend(&8u16.to_be_bytes()); // content_length (8 bytes for end request)
-        fastcgi_response.push(0); // padding_length
-        fastcgi_response.push(0); // reserved
-        fastcgi_response.extend(&[0u8; 8]); // end request body
+    #[tokio::test]
+    async fn streams_split_records_and_reuses_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut first_request = request_for_backend(&listener);
+        let mut second_request = request_for_backend(&listener);
+        let (continue_response, wait_for_first_frame) = oneshot::channel();
+        let backend = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request(&mut stream).await;
+            write_stdout(&mut stream, b"Status: 201 Created\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 5\r\n\r").await;
+            let record = FastCgi::create_fastcgi_records(6, b"\nab");
+            stream.write_all(&record[..4]).await.unwrap();
+            tokio::task::yield_now().await;
+            stream.write_all(&record[4..]).await.unwrap();
+            wait_for_first_frame.await.unwrap();
+            write_stdout(&mut stream, b"\x00\xffz").await;
+            finish_response(&mut stream).await;
 
-        // Parse the response using our updated function
-        let parsed_response = FastCgi::parse_fastcgi_response(&fastcgi_response);
+            read_request(&mut stream).await;
+            write_stdout(&mut stream, b"Content-Type: text/plain\n\nagain").await;
+            finish_response(&mut stream).await;
+        });
 
-        // Verify the binary data is preserved
-        assert!(parsed_response.len() > 0);
-        assert!(parsed_response.windows(binary_content.len()).any(|w| w == binary_content.as_slice()));
+        let timeout = Duration::from_secs(3);
+        let first = FastCgi::process_fastcgi_request(&mut first_request, timeout).await.unwrap();
+        assert_eq!(first.get_status(), 201);
+        assert_eq!(first.headers().get_all(http::header::SET_COOKIE).iter().count(), 2);
+        let mut body = first.into_hyper().into_body();
+        assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), b"ab"[..]);
+        continue_response.send(()).unwrap();
+        assert_eq!(body.collect().await.unwrap().to_bytes(), b"\x00\xffz"[..]);
+
+        let second = FastCgi::process_fastcgi_request(&mut second_request, timeout).await.unwrap();
+        assert_eq!(second.into_hyper().into_body().collect().await.unwrap().to_bytes(), b"again"[..]);
+        backend.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn times_out_while_streaming_and_releases_the_connection_permit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut request = request_for_backend(&listener);
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        request.set_connection_semaphore(permits.clone());
+        let backend = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request(&mut stream).await;
+            write_stdout(&mut stream, b"Content-Type: text/plain\r\n\r\npartial").await;
+            // Keep the response incomplete until the client closes it.
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        });
+
+        let response = FastCgi::process_fastcgi_request(&mut request, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(permits.available_permits(), 0);
+        let error = response.into_hyper().into_body().collect().await.unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(permits.available_permits(), 1);
+        backend.await.unwrap();
     }
 }

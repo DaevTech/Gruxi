@@ -15,7 +15,7 @@ use crate::{
     config::site::Site,
     http::{request_handlers::processor_trait::ProcessorTrait, request_response::gruxi_request::GruxiRequest},
 };
-use crate::{debug, error, trace};
+use crate::{error, trace};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -301,23 +301,9 @@ impl ProcessorTrait for PHPProcessor {
 
         gruxi_request.set_processor_data(GruxiRequestProcessorData::PhpProcessorFastCgi(processor_data));
 
-        // Process the FastCGI request with timeout
-        match tokio::time::timeout(Duration::from_secs(self.request_timeout as u64), FastCgi::process_fastcgi_request(gruxi_request)).await {
-            Ok(response) => match response {
-                Ok(resp) => {
-                    trace!("PHP Request completed successfully");
-                    Ok(resp)
-                }
-                Err(err) => {
-                    error!("PHP Request processing via FastCGI failed");
-                    Err(GruxiError::new_with_kind_only(GruxiErrorKind::FastCgi(err)))
-                }
-            },
-            Err(_) => {
-                debug!("PHP Request timed out - Timeout: {} seconds - Request: {:?}", self.request_timeout, gruxi_request);
-                Err(GruxiError::new_with_kind_only(GruxiErrorKind::PHPProcessor(PHPProcessorError::Timeout)))
-            }
-        }
+        FastCgi::process_fastcgi_request(gruxi_request, Duration::from_secs(self.request_timeout.into()))
+            .await
+            .map_err(|error| GruxiError::new_with_kind_only(GruxiErrorKind::FastCgi(error)))
     }
 
     fn get_type(&self) -> String {

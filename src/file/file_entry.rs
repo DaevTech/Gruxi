@@ -1,3 +1,4 @@
+use http::HeaderValue;
 use std::{
     io::{self, SeekFrom},
     pin::Pin,
@@ -48,13 +49,13 @@ pub struct FileMeta {
     pub is_directory: bool,
     pub exists: bool,
     pub length: u64,
-    pub mime_type: String,
+    pub mime_type: HeaderValue,
     pub last_modified: SystemTime,
     // Response caching headers
-    pub etag_header: Option<String>,
-    pub last_modified_header: Option<String>,
-    pub expires_header: Option<String>,
-    pub cache_control_header: Option<String>,
+    pub etag_header: Option<HeaderValue>,
+    pub last_modified_header: Option<HeaderValue>,
+    pub expires_header: Option<HeaderValue>,
+    pub cache_control_header: Option<HeaderValue>,
 }
 
 pub enum ContentResult {
@@ -74,7 +75,7 @@ impl FileEntry {
 
         if let Some(range_str) = range_header_value {
             // Check If-Range precondition before processing range
-            if should_process_range(gruxi_request, self.meta.etag_header.as_deref(), &self.meta.last_modified) {
+            if should_process_range(gruxi_request, self.meta.etag_header.as_ref().and_then(|value| value.to_str().ok()), &self.meta.last_modified) {
                 let range_result = self.handle_range_request(&range_str).await;
                 if let Some(result) = range_result {
                     return result;
@@ -126,7 +127,7 @@ impl FileEntry {
         let boundary = generate_multipart_boundary();
         let mut segments = Vec::with_capacity(resolved_ranges.len() * 3 + 1);
         for &(start, end) in resolved_ranges {
-            let header = multipart_part_header(&boundary, &self.meta.mime_type, start, end, self.meta.length);
+            let header = multipart_part_header(&boundary, self.meta.mime_type.to_str().unwrap_or_default(), start, end, self.meta.length);
             segments.push(RangeSegment::Framing(Bytes::from(header)));
             segments.push(RangeSegment::Range { start, length: end - start + 1 });
             segments.push(RangeSegment::Framing(Bytes::from_static(b"\r\n")));
@@ -352,7 +353,7 @@ mod tests {
                 is_directory: false,
                 exists: true,
                 length,
-                mime_type: "text/plain".to_string(),
+                mime_type: HeaderValue::from_static("text/plain"),
                 last_modified: SystemTime::UNIX_EPOCH,
                 etag_header: None,
                 last_modified_header: None,
