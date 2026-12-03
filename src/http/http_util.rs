@@ -1,10 +1,31 @@
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use http::HeaderValue;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Bytes;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{file::file_entry::FileEntry, http::request_response::gruxi_response::GruxiResponse, trace};
+
+pub fn normalize_routing_path(path: &str) -> Cow<'_, str> {
+    if path.is_ascii() && !path.contains(['%', '\\']) && !path.contains("//") {
+        return if path.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(path.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(path)
+        };
+    }
+
+    let decoded = urlencoding::decode(path).unwrap_or(Cow::Borrowed(path));
+    let mut normalized = String::with_capacity(decoded.len());
+    for ch in decoded.nfc() {
+        let ch = if ch == '\\' { '/' } else { ch };
+        if ch != '/' || !normalized.ends_with('/') {
+            normalized.push(ch);
+        }
+    }
+    Cow::Owned(normalized.to_lowercase())
+}
 
 pub fn full<T: Into<Bytes>>(chunk: T) -> BoxBody<Bytes, hyper::Error> {
     Full::new(chunk.into()).map_err(|never| match never {}).boxed()

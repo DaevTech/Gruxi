@@ -19,10 +19,10 @@ use crate::{
     trace,
 };
 
-use futures::{Stream, TryStreamExt, stream};
+use futures::{Stream, stream};
 use http_body_util::BodyExt;
 use http_body_util::Full;
-use http_body_util::{StreamBody, combinators::BoxBody};
+use http_body_util::combinators::BoxBody;
 use hyper::body::{Body, Bytes, Frame, SizeHint};
 use tokio::{
     fs::File,
@@ -42,7 +42,7 @@ pub struct ContentCache {
     pub gzip: Option<Bytes>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FileMeta {
     pub file_path: String,
     pub is_directory: bool,
@@ -154,7 +154,7 @@ impl FileEntry {
                 };
                 Ok(bytes)
             }));
-            return (RangeBody::boxed(chunks, length), result);
+            return (SizedFileBody::boxed(chunks, length), result);
         }
 
         let file = match File::open(&self.meta.file_path).await {
@@ -183,7 +183,7 @@ impl FileEntry {
             file.read_exact(&mut chunk).await?;
             Ok(Some((Bytes::from(chunk), (file, segments, remaining - chunk_size as u64))))
         });
-        (RangeBody::boxed(chunks, length), result)
+        (SizedFileBody::boxed(chunks, length), result)
     }
 
     /// Get the full content stream
@@ -194,7 +194,7 @@ impl FileEntry {
             // For smaller files (<= 128 KB), return full content, otherwise stream
             if self.meta.length <= 128 * 1024 {
                 // Small file, return full
-                let file_bytes = match std::fs::read(&self.meta.file_path) {
+                let file_bytes = match tokio::fs::read(&self.meta.file_path).await {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         trace!("Failed to read file {} for full content: {}", self.meta.file_path, e);
@@ -221,10 +221,16 @@ impl FileEntry {
                 }
             };
 
-            let stream = ReaderStream::with_capacity(file, FILE_STREAM_CHUNK_SIZE).map_ok(Frame::data);
-            let streambody = http_body_util::BodyExt::map_err(StreamBody::new(stream), box_err);
+            let length = match file.metadata().await {
+                Ok(metadata) => metadata.len(),
+                Err(error) => {
+                    trace!("Failed to get length of open file {}: {}", self.meta.file_path, error);
+                    return (empty_body(), ContentResult::Error);
+                }
+            };
+            let chunks = ReaderStream::with_capacity(file.take(length), FILE_STREAM_CHUNK_SIZE);
             return (
-                BoxBody::new(streambody),
+                SizedFileBody::boxed(chunks, length),
                 ContentResult::Full {
                     encoding: None,
                     buffered_content: None,
@@ -281,30 +287,39 @@ impl RangeSegment {
     }
 }
 
-// The known remaining length lets Hyper frame streamed ranges with Content-Length.
-struct RangeBody<S> {
+// Report the remaining length so Hyper can send Content-Length for file streams.
+struct SizedFileBody<S> {
     chunks: Pin<Box<S>>,
     remaining: u64,
 }
 
-impl<S: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static> RangeBody<S> {
+impl<S: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static> SizedFileBody<S> {
     fn boxed(chunks: S, remaining: u64) -> BoxBody<Bytes, BodyError> {
         BoxBody::new(Self { chunks: Box::pin(chunks), remaining })
     }
 }
 
-impl<S: Stream<Item = io::Result<Bytes>>> Body for RangeBody<S> {
+impl<S: Stream<Item = io::Result<Bytes>>> Body for SizedFileBody<S> {
     type Data = Bytes;
     type Error = BodyError;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
-        let frame = ready!(self.chunks.as_mut().poll_next(cx)).map(|chunk| {
-            chunk.map_err(box_err).map(|bytes| {
+        if self.remaining == 0 {
+            return Poll::Ready(None);
+        }
+
+        let frame = match ready!(self.chunks.as_mut().poll_next(cx)) {
+            Some(Ok(bytes)) => {
                 self.remaining -= bytes.len() as u64;
-                Frame::data(bytes)
-            })
-        });
-        Poll::Ready(frame)
+                Ok(Frame::data(bytes))
+            }
+            Some(Err(error)) => Err(box_err(error)),
+            None => Err(box_err(io::Error::new(io::ErrorKind::UnexpectedEof, "file stream ended before its declared length"))),
+        };
+        if frame.is_err() {
+            self.remaining = 0;
+        }
+        Poll::Ready(Some(frame))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -346,6 +361,47 @@ mod tests {
             },
             content: ContentCache { raw, gzip: None },
         }
+    }
+
+    #[tokio::test]
+    async fn full_disk_stream_has_exact_length_and_preserves_it_for_head() {
+        let bytes = Bytes::from(vec![b'a'; 128 * 1024 + 7]);
+        let entry = file_entry(bytes.len() as u64, None);
+        tokio::fs::write(&entry.meta.file_path, &bytes).await.unwrap();
+
+        let entry = Arc::new(entry);
+        for (method, version) in [("GET", "HTTP/1.0"), ("GET", "HTTP/1.1"), ("HEAD", "HTTP/1.1")] {
+            use tokio::io::AsyncWriteExt;
+
+            let (mut client, server) = tokio::io::duplex(FILE_STREAM_CHUNK_SIZE);
+            let service_entry = Arc::clone(&entry);
+            let service = hyper::service::service_fn(move |request| {
+                let entry = Arc::clone(&service_entry);
+                async move {
+                    let mut request = GruxiRequest::from_hyper(request);
+                    let (body, result) = entry.get_content_stream(&mut request).await;
+                    assert!(matches!(result, ContentResult::Full { buffered_content: None, .. }));
+                    assert_eq!(body.size_hint().exact(), Some(entry.meta.length));
+                    let mut response = GruxiResponse::new_with_body(200, body);
+                    if request.get_http_method() == "HEAD" {
+                        response.omit_head_body();
+                    }
+                    Ok::<_, Infallible>(response.into_hyper())
+                }
+            });
+            let server = tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server), service));
+            client.write_all(format!("{method} / {version}\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut response)).await.unwrap().unwrap();
+            let delimiter = response.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
+            let headers = String::from_utf8_lossy(&response[..delimiter]).to_ascii_lowercase();
+            assert!(headers.lines().any(|header| header == format!("content-length: {}", bytes.len())), "{headers}");
+            assert!(!headers.contains("transfer-encoding"));
+            assert_eq!(&response[delimiter + 4..], if method == "HEAD" { &[][..] } else { bytes.as_ref() });
+            server.await.unwrap().unwrap();
+        }
+
+        tokio::fs::remove_file(&entry.meta.file_path).await.unwrap();
     }
 
     #[tokio::test]

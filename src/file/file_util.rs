@@ -24,7 +24,7 @@ pub async fn check_path_secure(base_path: &str, test_path: &NormalizedPath, bloc
     // Run through blocked patterns and see if any match
     let file_lowercase = test_path.get_path().to_lowercase();
     for pattern in blocked_file_patterns {
-        if file_lowercase.contains(pattern) {
+        if file_lowercase.contains(&pattern.to_lowercase()) {
             trace!("Path is blocked in static file processor due to blocked file pattern: {} file: {}", pattern, test_path.get_full_path());
             return false;
         }
@@ -47,6 +47,9 @@ use super::*;
         assert!(check_path_secure("/var/www", &NormalizedPath::new("/var/www", "index.html", true).unwrap(), blocked_file_patterns).await);
         assert!(check_path_secure("/var/www", &NormalizedPath::new("/var/www", "styles.css", true).unwrap(), blocked_file_patterns).await);
         assert!(check_path_secure("/var/www", &NormalizedPath::new("/var/www/mysubdir", "styles.css", true).unwrap(), blocked_file_patterns).await);
+
+        let mixed_case = NormalizedPath::new("/var/www", "Example.CoNf", true).unwrap();
+        assert!(!check_path_secure("/var/www", &mixed_case, &[".CONF".to_string()]).await);
 
         assert!(!check_path_secure("/var/www", &NormalizedPath::new("/var/www", "index.php", true).unwrap(), blocked_file_patterns).await);
         assert!(!check_path_secure("/var/www", &NormalizedPath::new("/var", "index.html", true).unwrap(), blocked_file_patterns).await);

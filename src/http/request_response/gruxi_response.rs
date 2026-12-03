@@ -1,12 +1,14 @@
 use crate::error;
 use crate::http::request_response::body_error::{BodyError, box_err};
 use crate::http::request_response::gruxi_body::GruxiBody;
+use crate::logging::{access_log_entry::AccessLogEntry, access_logging::get_access_logging};
 use http::response::Parts;
 use http_body_util::BodyExt;
 use http_body_util::Full;
 use http_body_util::combinators::BoxBody;
 use hyper::Response;
 use hyper::body::{Body, Bytes};
+use std::mem;
 
 // Wrapper around hyper responses
 #[derive(Debug)]
@@ -20,7 +22,6 @@ pub struct GruxiResponse {
 
 #[derive(Debug)]
 struct GruxiResponseData {
-    body_size_hint: u64,
     resource_id: Option<String>,
 }
 
@@ -39,11 +40,10 @@ impl GruxiResponse {
         };
 
         // Convert to Response<Incoming> compatible format
-        let body_size_hint = 0;
         let (parts, _body) = response.into_parts();
         let body = GruxiBody::Buffered(Bytes::new());
 
-        let data = GruxiResponseData { body_size_hint, resource_id: None };
+        let data = GruxiResponseData { resource_id: None };
 
         Self { parts, body, data }
     }
@@ -52,37 +52,30 @@ impl GruxiResponse {
         let mut response = GruxiResponse::new_empty_with_status(status_code);
 
         let body = body_bytes.into();
-        let content_length = body.len() as u64;
 
         response.body = GruxiBody::Buffered(body);
-        response.data.body_size_hint = content_length;
         response
     }
 
     pub fn new_with_body(status_code: u16, body: BoxBody<hyper::body::Bytes, BodyError>) -> Self {
         let mut response = GruxiResponse::new_empty_with_status(status_code);
-        response.data.body_size_hint = body.size_hint().upper().unwrap_or(0);
         response.body = GruxiBody::StreamingBoxed(body);
         response
     }
 
     // Created new streaming response from hyper Response<Incoming>
     pub fn from_hyper(hyper_response: Response<hyper::body::Incoming>) -> Self {
-        let body_size_hint = hyper_response.body().size_hint().upper().unwrap_or(0);
-
         let (parts, body) = hyper_response.into_parts();
         let body = GruxiBody::Streaming(body);
 
         // Request data
-        let data = GruxiResponseData { body_size_hint, resource_id: None };
+        let data = GruxiResponseData { resource_id: None };
 
         Self { parts, body, data }
     }
 
     // Created new streaming response from hyper Response<Incoming>
     pub async fn from_hyper_bytes(hyper_response: Response<BoxBody<hyper::body::Bytes, hyper::Error>>) -> Self {
-        let body_size_hint = hyper_response.body().size_hint().upper().unwrap_or(0);
-
         let (parts, body) = hyper_response.into_parts();
 
         let collected_result = body.collect().await;
@@ -93,7 +86,7 @@ impl GruxiResponse {
         let body = GruxiBody::Buffered(bytes);
 
         // Request data
-        let data = GruxiResponseData { body_size_hint, resource_id: None };
+        let data = GruxiResponseData { resource_id: None };
 
         Self { parts, body, data }
     }
@@ -111,7 +104,47 @@ impl GruxiResponse {
     }
 
     pub fn get_body_size(&self) -> u64 {
-        self.data.body_size_hint
+        match &self.body {
+            GruxiBody::Buffered(bytes) => bytes.len() as u64,
+            GruxiBody::Streaming(incoming) => incoming.size_hint().lower(),
+            GruxiBody::StreamingBoxed(boxed) => boxed.size_hint().lower(),
+        }
+    }
+
+    pub fn omit_head_body(&mut self) {
+        use http::header::CONTENT_LENGTH;
+
+        if !matches!(self.get_status(), 100..=199 | 204 | 205 | 304) && !self.headers().contains_key(CONTENT_LENGTH) {
+            let length = match &self.body {
+                GruxiBody::Buffered(bytes) => Some(bytes.len() as u64),
+                GruxiBody::Streaming(incoming) => incoming.size_hint().exact(),
+                GruxiBody::StreamingBoxed(boxed) => boxed.size_hint().exact(),
+            };
+            if let Some(length) = length.filter(|&length| length != 0) {
+                self.headers_mut().insert(CONTENT_LENGTH, length.into());
+            }
+        }
+        self.body = GruxiBody::Buffered(Bytes::new());
+    }
+
+    pub fn log_access(&mut self, mut entry: AccessLogEntry) {
+        if entry.http_method == "HEAD" || matches!(self.get_status(), 100..=199 | 204 | 205 | 304) {
+            get_access_logging().add_log(entry);
+            return;
+        }
+
+        let body = mem::replace(&mut self.body, GruxiBody::Buffered(Bytes::new()));
+        let body = match body {
+            GruxiBody::Buffered(bytes) => {
+                entry.response_size = bytes.len() as u64;
+                get_access_logging().add_log(entry);
+                self.body = GruxiBody::Buffered(bytes);
+                return;
+            }
+            GruxiBody::Streaming(incoming) => incoming.map_err(box_err).boxed(),
+            GruxiBody::StreamingBoxed(boxed) => boxed,
+        };
+        self.body = GruxiBody::StreamingBoxed(get_access_logging().track_body(body, entry));
     }
 
     pub fn get_buffered_body(&self) -> Option<Bytes> {
@@ -167,11 +200,5 @@ impl GruxiResponse {
 
     pub fn set_body(&mut self, body: GruxiBody) {
         self.body = body;
-        let length = match &self.body {
-            GruxiBody::Buffered(bytes) => bytes.len() as u64,
-            GruxiBody::Streaming(_) => 0,
-            GruxiBody::StreamingBoxed(_) => 0,
-        };
-        self.data.body_size_hint = length;
     }
 }

@@ -104,135 +104,64 @@ impl ProcessorTrait for StaticFileProcessor {
     }
 
     async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site, _binding_runtime: &BindingRuntime, _processors: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
-        // Check and normalize web root if not already done
-        if self.normalized_web_root.is_none() {
+        let Some(web_root) = self.normalized_web_root.as_ref() else {
             error!("StaticFileProcessor web root is not initialized as expected for id: '{}'", self.id);
-            return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound)));
-        }
-
-        // Get our web root and requested path
-        let web_root_option = self.normalized_web_root.as_ref();
-        let web_root = match web_root_option {
-            None => {
-                error!("StaticFileProcessor web root is not initialized as expected for id: '{}'", self.id);
-                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound)));
-            }
-            Some(web_root) => web_root.get_full_path(),
+            return Err(static_file_not_found());
         };
-
-        let mut path = gruxi_request.get_path().to_string();
-
-        // Get the file, if it exists
-        let normalized_path_result = NormalizedPath::new(web_root, &path, false);
-        if normalized_path_result.is_err() {
+        let web_root = web_root.get_full_path();
+        let path = gruxi_request.get_path();
+        let mut normalized_path = NormalizedPath::new(web_root, path, false).map_err(|_| {
             trace!("Failed or rejected to normalize request path: {}", path);
-            return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound)));
-        }
-        let mut normalized_path = match normalized_path_result {
-            Ok(path) => path,
-            Err(_) => {
-                trace!("Failed or rejected to normalize request path: {}", path);
-                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound)));
-            }
-        };
+            static_file_not_found()
+        })?;
 
-        let file_reader_cache = get_file_reader_cache();
-
-        let file_data_result = file_reader_cache.get_file(normalized_path.get_full_path()).await;
-        let mut file_data = file_data_result;
-
-        // Make sure the trailing slash logic is correct
-        let trailing_slash_result = trailing_slash_check(file_data.clone(), &path);
-        match trailing_slash_result {
-            Ok(_) => {}
-            Err(response) => {
-                // If there is some problem that could be handled, we get a response back, that we just return to the user
-                return Ok(response);
-            }
-        }
-
-        // If the file/dir does not exist, we check if we have a rewrite function that allows us to rewrite to the index file
-        if !file_data.meta.exists {
-            trace!("File does not exist: {}", file_data.meta.file_path);
-            if site.has_rewrite_function("OnlyWebRootIndexForSubdirs") {
-                trace!("[OnlyWebRootIndexForSubdirs] Rewriting request path {} to root dir due to rewrite function", path);
-                // We rewrite the path to just "/" which will make it serve the index file
-                path = "/".to_string();
-
-                // Get the cached file, if it exists
-                let normalized_path_result = normalized_path.set_path(&path, true);
-                match normalized_path_result {
-                    Ok(_) => {}
-                    Err(_) => {
-                        trace!("Failed or rejected to normalize request path: {}", path);
-                        return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound)));
-                    }
-                };
-
-                let file_data_result = file_reader_cache.get_file(normalized_path.get_full_path()).await;
-                file_data = match file_data_result.meta.exists {
-                    true => file_data_result,
-                    false => {
-                        trace!("File does not exist: {}", normalized_path.get_full_path());
-                        return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound)));
-                    }
-                };
-            } else {
-                trace!(
-                    "File does not exist and no rewrite function is applied: {}, so we cannot handle with static file processor",
-                    normalized_path.get_full_path()
-                );
-                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound)));
-            }
-        }
-
-        if file_data.meta.is_directory {
-            // If it's a directory, we will try to return the index file
-            trace!("File is a directory: {}", normalized_path.get_full_path());
-
-            // Check if we can find a index file in the directory
-            let mut found_index = false;
-            let directory_path = normalized_path.get_path().trim_end_matches('/').to_string();
-            for file in &self.web_root_index_file_list {
-                // Get the file, if it exists
-                let file_index_to_check = format!("{}/{}", directory_path, file);
-                let normalized_path_result = normalized_path.set_path(&file_index_to_check, true);
-                match normalized_path_result {
-                    Ok(_) => {}
-                    Err(_) => {
-                        trace!("Failed to normalize path: {}", normalized_path.get_full_path());
-                        continue;
-                    }
-                };
-
-                let file_data_result = file_reader_cache.get_file(normalized_path.get_full_path()).await;
-                file_data = match file_data_result.meta.exists {
-                    true => file_data_result,
-                    false => {
-                        trace!("Index file does not exist: {}", normalized_path.get_full_path());
-                        continue;
-                    }
-                };
-
-                trace!("Found index file: {}", normalized_path.get_full_path());
-                found_index = true;
-                break;
-            }
-
-            if !found_index {
-                trace!("Did not find index file: {}", normalized_path.get_full_path());
-                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound)));
-            }
-        }
-
-        // Do a safety check of the path, make sure it's still under the web root and not blocked file extension
         let core_config = get_configuration_manager().get_core().load();
-        if !check_path_secure(web_root, &normalized_path, &core_config.server_settings.blocked_file_patterns).await {
-            trace!("File path is not secure: {}", normalized_path.get_full_path());
-            // We should probably not reveal that the file is blocked, so we return a 404
+        let blocked_patterns = &core_config.server_settings.blocked_file_patterns;
+        if !check_path_secure(web_root, &normalized_path, blocked_patterns).await {
             return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileBlockedDueToSecurity(
                 normalized_path.get_full_path().to_string(),
             ))));
+        }
+
+        let file_reader_cache = get_file_reader_cache();
+        let mut file_data = file_reader_cache.get_file_metadata(normalized_path.get_full_path()).await;
+
+        if let Err(response) = trailing_slash_check(file_data.clone(), path) {
+            return Ok(response);
+        }
+
+        if !file_data.meta.exists && site.has_rewrite_function("OnlyWebRootIndexForSubdirs") {
+            trace!("[OnlyWebRootIndexForSubdirs] Rewriting request path {} to root dir due to rewrite function", path);
+            normalized_path.set_path("/", true).map_err(|_| static_file_not_found())?;
+            file_data = file_reader_cache.get_file_metadata(normalized_path.get_full_path()).await;
+        }
+
+        if !file_data.meta.exists {
+            trace!("File does not exist: {}", normalized_path.get_full_path());
+            return Err(static_file_not_found());
+        }
+
+        if file_data.meta.is_directory {
+            let directory_path = normalized_path.get_path().trim_end_matches('/').to_string();
+            for file in &self.web_root_index_file_list {
+                let index_path = format!("{}/{}", directory_path, file);
+                if normalized_path.set_path(&index_path, false).is_err()
+                    || !check_path_secure(web_root, &normalized_path, blocked_patterns).await
+                {
+                    continue;
+                }
+
+                let candidate = file_reader_cache.get_file_metadata(normalized_path.get_full_path()).await;
+                if candidate.meta.exists && !candidate.meta.is_directory {
+                    file_data = candidate;
+                    break;
+                }
+            }
+
+            if file_data.meta.is_directory {
+                trace!("Did not find index file in: {}", directory_path);
+                return Err(static_file_not_found());
+            }
         }
 
         if !matches!(gruxi_request.get_http_method(), "GET" | "HEAD") {
@@ -241,6 +170,15 @@ impl ProcessorTrait for StaticFileProcessor {
             return Ok(response);
         }
 
+        // Evaluate preconditions before loading content or selecting a range.
+        if let Some(etag) = file_data.meta.etag_header.as_ref() {
+            let mut response = GruxiResponse::new_empty_with_status(200);
+            if handle_conditional_headers(gruxi_request, &mut response, etag, &file_data.meta.last_modified) {
+                return Ok(response);
+            }
+        }
+
+        let file_data = file_reader_cache.load_file_content(file_data).await;
         // Get a stream of the file content, based on the accept-encoding header and range requests
         let (stream, content_result) = file_data.get_content_stream(gruxi_request).await;
 
@@ -273,7 +211,7 @@ impl ProcessorTrait for StaticFileProcessor {
             ContentResult::Error => {
                 // If there was an error getting the content, we return a 404 Not Found to avoid revealing information
                 trace!("Error getting content stream for file: {}", normalized_path.get_full_path());
-                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound)));
+                return Err(static_file_not_found());
             }
         };
 
@@ -284,16 +222,6 @@ impl ProcessorTrait for StaticFileProcessor {
 
         // Set a resource id on the response, for caching
         response.set_resource_id(normalized_path.get_full_path().to_string());
-
-        // Handle conditional headers like If-*-Match and If-*Modified-Since if we have an ETag
-        // Only for full content requests (status 200)
-        if status_code == 200
-            && let Some(etag) = file_data.meta.etag_header.as_ref()
-            && handle_conditional_headers(gruxi_request, &mut response, etag, &file_data.meta.last_modified)
-        {
-            // If we handled a conditional request, return the response as is (304 Not Modified)
-            return Ok(response);
-        }
 
         // Set Content-Range header for single range responses
         if let Some(content_range) = content_range_header
@@ -371,6 +299,10 @@ impl ProcessorTrait for StaticFileProcessor {
     }
 }
 
+fn static_file_not_found() -> GruxiError {
+    GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound))
+}
+
 impl StaticFileProcessor {
     fn add_caching_headers(header_value_option: Option<&String>, header_name: HeaderName, response: &mut GruxiResponse, file_path: &str) {
         if let Some(header_value_string) = header_value_option {
@@ -395,6 +327,58 @@ mod tests {
 
     fn test_binding_runtime() -> BindingRuntime {
         BindingRuntime::new(Binding::new())
+    }
+
+    #[tokio::test]
+    async fn blocked_directories_do_not_redirect() {
+        let dir = std::env::temp_dir().join(format!("gruxi-static-blocked-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut processor = StaticFileProcessor::new(dir.to_string_lossy().to_string(), vec![]);
+        processor.initialize();
+        let site = Site::new();
+        let binding = test_binding_runtime();
+        let processors = ProcessorManager::from_site(&site);
+
+        for name in [".git", "private.CoNf"] {
+            for exists in [false, true] {
+                if exists {
+                    std::fs::create_dir(dir.join(name)).unwrap();
+                }
+                let request = hyper::Request::builder().uri(format!("/{name}")).body(Bytes::new()).unwrap();
+                let mut request = GruxiRequest::new(request);
+                assert!(processor.handle_request(&mut request, &site, &binding, &processors).await.is_err());
+            }
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditional_range_request_does_not_load_file_content() {
+        let dir = std::env::temp_dir().join(format!("gruxi-static-conditional-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("sample.txt"), "file content").unwrap();
+
+        let mut processor = StaticFileProcessor::new(dir.to_string_lossy().to_string(), vec![]);
+        processor.initialize();
+        let site = Site::new();
+        let file_path = NormalizedPath::new(dir.to_str().unwrap(), "/sample.txt", false).unwrap();
+        let file_path = file_path.get_full_path();
+        let cache = get_file_reader_cache();
+        let etag = cache.get_file_metadata(file_path).await.meta.etag_header.clone().unwrap();
+        let request = hyper::Request::builder()
+            .uri("/sample.txt")
+            .header(hyper::header::IF_NONE_MATCH, &etag)
+            .header(hyper::header::RANGE, "bytes=0-1")
+            .body(Bytes::new())
+            .unwrap();
+        let mut request = GruxiRequest::new(request);
+        let response = processor.handle_request(&mut request, &site, &test_binding_runtime(), &ProcessorManager::from_site(&site)).await.unwrap();
+        assert_eq!(response.get_status(), 304);
+        assert_eq!(response.headers()[hyper::header::ETAG], etag);
+        assert!(cache.get_file_metadata(file_path).await.content.raw.is_none());
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

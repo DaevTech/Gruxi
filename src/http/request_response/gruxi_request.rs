@@ -121,29 +121,17 @@ impl GruxiRequest {
 
     // Extract hostname from request parts (Host header or URI authority)
     fn extract_hostname(parts: &Parts) -> String {
-        let mut hostname = String::new();
-
-        // Host / :authority header
-        if let Some(host) = parts.headers.get(HOST)
-            && let Ok(host) = host.to_str()
-        {
-            hostname = host.to_string();
-        }
-
-        // Absolute-form URI (proxy requests) takes precedence
         if let Some(authority) = parts.uri.authority() {
-            hostname = authority.as_str().to_string();
+            return authority.host().to_lowercase();
         }
 
-        // Remove any ports if present
-        if let Some(colon_index) = hostname.find(':') {
-            hostname = hostname[..colon_index].to_string();
-        }
-
-        // Make sure to lowercase the hostname for consistent matching
-        hostname = hostname.to_lowercase();
-
-        hostname
+        parts
+            .headers
+            .get(HOST)
+            .and_then(|host| host.to_str().ok())
+            .and_then(|host| host.parse::<http::uri::Authority>().ok())
+            .map(|authority| authority.host().to_lowercase())
+            .unwrap_or_default()
     }
 
     // The host (including port, if any) as the client sent it: Host header (HTTP/1.x) or URI authority (HTTP/2 :authority)
@@ -459,6 +447,22 @@ mod tests {
     use hyper_util::rt::TokioIo;
 
     use super::*;
+
+    #[test]
+    fn extracts_ipv6_hostname_from_host_and_uri_authority() {
+        for (uri, host) in [("/", "[2001:DB8::1]:8080"), ("http://[2001:DB8::1]:8080/", "example.com")] {
+            let request = Request::builder().uri(uri).header(HOST, host).body(Bytes::new()).unwrap();
+            assert_eq!(GruxiRequest::new(request).get_hostname(), "[2001:db8::1]");
+        }
+    }
+
+    #[test]
+    fn routing_path_decodes_path_segments_and_keeps_query_separate() {
+        let request = Request::builder().uri("/assets/%69mages/logo.png?size=large").body(Bytes::new()).unwrap();
+        let request = GruxiRequest::new(request);
+        assert_eq!(crate::http::http_util::normalize_routing_path(request.get_path()), "/assets/images/logo.png");
+        assert_eq!(request.get_path_and_query(), "/assets/%69mages/logo.png?size=large");
+    }
 
     #[tokio::test]
     async fn test_unknown_length_body_limit_and_replay() {

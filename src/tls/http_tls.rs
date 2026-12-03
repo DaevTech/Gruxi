@@ -184,7 +184,7 @@ async fn build_unified_cert_resolver_for_sites(binding: &Binding, sites: &[Arc<S
 
         // Try to load from disk first
         if certificates.is_none() {
-            let certificates_from_disk = get_certificates_from_disk(site);
+            let certificates_from_disk = get_certificates_from_disk(site).await;
             certificates = match certificates_from_disk {
                 Some(certificates) => Some(certificates),
                 None => {
@@ -414,17 +414,23 @@ fn get_certificates_from_config(site: &Site) -> Option<(Vec<CertificateDer<'stat
     Some((cert_chain, priv_key))
 }
 
-fn get_certificates_from_disk(site: &Site) -> Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+async fn get_certificates_from_disk(site: &Site) -> Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     if site.tls_cert_path.is_empty() || site.tls_key_path.is_empty() {
         return None;
     }
-    match read_certificates_from_disk(site) {
+    let site = site.clone();
+    tokio::task::spawn_blocking(move || match read_certificates_from_disk(&site) {
         Ok(certificates) => Some(certificates),
         Err(error) => {
             warn!("Site: '{}' Failed to load TLS certificates: {}", site.id, error);
             None
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        error!("TLS certificate loader failed: {}", error);
+        None
+    })
 }
 
 fn read_certificates_from_disk(site: &Site) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {

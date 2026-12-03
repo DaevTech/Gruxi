@@ -5,7 +5,8 @@ use crate::http::http_util::full;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_request_processor_data::GruxiRequestProcessorData::PhpProcessorFastCgi;
 use crate::http::request_response::gruxi_response::GruxiResponse;
-use crate::trace;
+use crate::logging::logging_util::log_upstream_failure;
+use crate::{trace, warn};
 use std::time::Instant;
 use std::{collections::HashMap, time::Duration};
 use tokio::io::AsyncReadExt;
@@ -269,7 +270,9 @@ impl FastCgi {
         let mut stream = match tokio::net::TcpStream::connect(&ip_and_port).await {
             Ok(stream) => stream,
             Err(e) => {
-                error!("FastCGI Error: Failed to connect to FastCGI server {}: {}", ip_and_port, e);
+                log_upstream_failure("fastcgi", ip_and_port, || {
+                    warn!("Failed to connect to FastCGI server {}: {}", ip_and_port, e);
+                }).await;
                 return Err(FastCgiError::Connection(e));
             }
         };
@@ -354,7 +357,9 @@ impl FastCgi {
                 return Err(e);
             }
             Err(_) => {
-                error!("FastCGI response timeout after reading {} bytes", response_buffer.len());
+                log_upstream_failure("fastcgi", ip_and_port, || {
+                    warn!("FastCGI server {} timed out after sending {} bytes", ip_and_port, response_buffer.len());
+                }).await;
                 return Err(FastCgiError::Timeout);
             }
         }

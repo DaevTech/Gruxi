@@ -10,3 +10,5 @@ www-admin-src/.yarnrc.yml
 development/php-fpm/data/
 development/wordpress/data/
 certs/cache/
+db/gruxi.db-shm
+db/gruxi.db-wal

@@ -12,6 +12,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     select,
+    sync::watch,
 };
 
 use crate::error::{
@@ -24,7 +25,7 @@ use crate::http::http_util::add_standard_headers_to_response;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
 use crate::runtime::site_manager::get_site_manager;
-use crate::{debug, error, trace};
+use crate::{debug, error, trace, warn};
 use futures::FutureExt;
 use hyper::Request;
 use hyper::body::Incoming;
@@ -34,6 +35,8 @@ use tokio::time::{Sleep, sleep, timeout};
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(90);
+const INITIAL_ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(5);
 
 // Wrap the TCP stream below TLS so partial writes of encrypted data count as progress.
 struct WriteTimeoutIo<S> {
@@ -141,16 +144,52 @@ async fn accept_tcp_stream(listener: &TcpListener) -> std::io::Result<(TcpStream
 pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listener: Arc<TcpListener>) {
     let should_increment_connections_in_queue = !binding_runtime.binding.is_admin && !binding_runtime.binding.is_telemetry;
 
+    let mut accept_backoff = INITIAL_ACCEPT_BACKOFF;
     if binding_runtime.binding.is_tls {
         let mut site_changes = get_site_manager().subscribe_changes();
         // Build unified TLS acceptor that handles both ACME and manual certificates
-        let mut tls_acceptor = match build_unified_tls_acceptor(&binding_runtime.binding).await {
-            Ok(result) => result,
-            Err(e) => {
-                error!("TLS setup failed for {}:{} => {}", binding_runtime.binding.ip, binding_runtime.binding.port, e);
-                return;
-            }
+        let tls_acceptor = select! {
+            _ = binding_runtime.stop_binding_token.cancelled() => return,
+            result = build_unified_tls_acceptor(&binding_runtime.binding) => match result {
+                Ok(acceptor) => acceptor,
+                Err(e) => {
+                    error!("TLS setup failed for {}:{} => {}", binding_runtime.binding.ip, binding_runtime.binding.port, e);
+                    return;
+                }
+            },
         };
+
+        let (acceptor_updates, tls_acceptor) = watch::channel(tls_acceptor);
+        let refresh_runtime = binding_runtime.clone();
+        tokio::spawn(async move {
+            loop {
+                select! {
+                    _ = refresh_runtime.stop_binding_token.cancelled() => break,
+                    _ = acceptor_updates.closed() => break,
+                    changed = site_changes.changed() => {
+                        if changed.is_err() {
+                            error!("Site change notifications stopped for binding {}", refresh_runtime.binding.id);
+                            break;
+                        }
+                    }
+                }
+                let result = select! {
+                    _ = refresh_runtime.stop_binding_token.cancelled() => break,
+                    _ = acceptor_updates.closed() => break,
+                    result = build_unified_tls_acceptor(&refresh_runtime.binding) => result,
+                };
+                match result {
+                    Ok(acceptor) => {
+                        if acceptor_updates.send(acceptor).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        error!("TLS refresh failed for {}:{}: {}", refresh_runtime.binding.ip, refresh_runtime.binding.port, e);
+                    }
+                }
+            }
+        });
 
         // Unified TLS accept loop
         loop {
@@ -163,22 +202,11 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                     info!("Server stopped on {}:{}", binding_runtime.binding.ip, binding_runtime.binding.port);
                     break;
                 },
-                changed = site_changes.changed() => {
-                    if changed.is_err() {
-                        error!("Site change notifications stopped for binding {}", binding_runtime.binding.id);
-                        break;
-                    }
-                    match build_unified_tls_acceptor(&binding_runtime.binding).await {
-                        Ok(acceptor) => tls_acceptor = acceptor,
-                        Err(e) => {
-                            error!("TLS refresh failed for {}:{}: {}", binding_runtime.binding.ip, binding_runtime.binding.port, e);
-                        }
-                    }
-                },
                 result = accept_tcp_stream(&listener) => {
                     match result {
                         Ok((tcp_stream, remote_socket)) => {
-                            let acceptor = tls_acceptor.clone();
+                            accept_backoff = INITIAL_ACCEPT_BACKOFF;
+                            let acceptor = tls_acceptor.borrow().clone();
                             let local_binding_runtime = local_binding_runtime.clone();
 
                             tokio::spawn(async move {
@@ -214,7 +242,9 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                             });
                         }
                         Err(err) => {
-                            debug!("Failed to accept connection: {:?}", err);
+                            if wait_after_accept_error(&binding_runtime, &mut accept_backoff, err).await {
+                                break;
+                            }
                         }
                     }
                 }
@@ -234,6 +264,7 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                 result = accept_tcp_stream(&listener) => {
                     match result {
                         Ok((tcp_stream, remote_socket)) => {
+                            accept_backoff = INITIAL_ACCEPT_BACKOFF;
                             let io = TokioIo::new(WriteTimeoutIo::new(tcp_stream));
                             let local_binding_runtime = local_binding_runtime.clone();
 
@@ -254,11 +285,24 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                             });
                         }
                         Err(err) => {
-                            debug!("Failed to accept connection: {:?}", err);
+                            if wait_after_accept_error(&binding_runtime, &mut accept_backoff, err).await {
+                                break;
+                            }
                         }
                     }
                 }
             };
+        }
+    }
+}
+
+async fn wait_after_accept_error(runtime: &BindingRuntime, backoff: &mut Duration, error: io::Error) -> bool {
+    warn!("Failed to accept connection on {}:{}. Retrying in {:?}: {}", runtime.binding.ip, runtime.binding.port, backoff, error);
+    select! {
+        _ = runtime.stop_binding_token.cancelled() => true,
+        _ = sleep(*backoff) => {
+            *backoff = (*backoff * 2).min(MAX_ACCEPT_BACKOFF);
+            false
         }
     }
 }
@@ -325,6 +369,24 @@ mod tests {
     use super::*;
     use crate::config::binding::Binding;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_error_retries_back_off_and_can_be_cancelled() {
+        let runtime = BindingRuntime::new(Binding::new());
+        let mut backoff = INITIAL_ACCEPT_BACKOFF;
+        for expected in [200, 400, 800, 1600, 3200, 5000, 5000] {
+            let start = tokio::time::Instant::now();
+            let delay = backoff;
+            assert!(!wait_after_accept_error(&runtime, &mut backoff, io::ErrorKind::Other.into()).await);
+            assert!(start.elapsed() >= delay);
+            assert_eq!(backoff, Duration::from_millis(expected));
+        }
+
+        runtime.stop_binding_token.cancel();
+        let start = tokio::time::Instant::now();
+        assert!(wait_after_accept_error(&runtime, &mut backoff, io::ErrorKind::Other.into()).await);
+        assert!(start.elapsed() < backoff);
+    }
 
     #[tokio::test]
     async fn http1_builder_times_out_incomplete_headers() {

@@ -2,14 +2,14 @@ use crate::admin_portal::http_admin_api::*;
 use crate::compression::response_compression::maybe_compress_response;
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{AdminApiError, GruxiErrorKind, TelemetryApiError};
+use crate::http::http_util::normalize_routing_path;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
 use crate::http::request_response::request_validation::validate_request;
 use crate::logging::access_log_entry::AccessLogEntry;
-use crate::logging::access_logging::get_access_logging;
 use crate::runtime::binding_manager::BindingRuntime;
 use crate::runtime::configuration_manager::get_configuration_manager;
-use crate::runtime::site_manager::get_site_manager;
+use crate::runtime::site_manager::{SiteRuntime, get_site_manager};
 use crate::telemetry::http_telemetry_api::handle_telemetry_routes;
 use crate::{debug, trace};
 use hyper::header::HeaderValue;
@@ -44,13 +44,35 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
             }
         }
     };
+    let mut response = handle_site_request(&mut gruxi_request, &binding_runtime, &site_runtime).await;
+    if gruxi_request.get_http_method() == "HEAD" {
+        response.omit_head_body();
+    }
+    if site_runtime.site.access_log_enabled {
+        let entry = AccessLogEntry {
+            site_id: site_runtime.site.id.clone(),
+            log_time: chrono::Utc::now(),
+            status_code: response.get_status(),
+            response_size: 0,
+            remote_ip: gruxi_request.get_remote_ip(),
+            http_method: gruxi_request.get_http_method().to_string(),
+            path_and_query: gruxi_request.get_path_and_query().to_string(),
+            http_version: gruxi_request.get_http_version(),
+        };
+        response.log_access(entry);
+    }
+
+    Ok(response)
+}
+
+async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: &Arc<BindingRuntime>, site_runtime: &SiteRuntime) -> GruxiResponse {
     let site = &site_runtime.site;
 
     trace!("Matched site with request: {:?}", &site);
 
     // Validate the request
-    if let Err(gruxi_response) = validate_request(&mut gruxi_request, &binding_runtime.binding, site).await {
-        return Ok(gruxi_response);
+    if let Err(gruxi_response) = validate_request(gruxi_request, &binding_runtime.binding, site).await {
+        return gruxi_response;
     }
 
     // Handle special case for OPTIONS * request, which is stupid but valid
@@ -59,12 +81,12 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
         let mut resp = GruxiResponse::new_empty_with_status(hyper::StatusCode::OK.as_u16());
         resp.headers_mut()
             .insert("Allow", HeaderValue::from_static("GET, HEAD, POST, PUT, DELETE, OPTIONS, TRACE, CONNECT, PATCH"));
-        return Ok(resp);
+        return resp;
     }
 
     // Check if the request is for the telemetry endpoint - handle these first
     let telemetry_response = if binding_runtime.binding.is_telemetry {
-        match handle_telemetry_routes(&mut gruxi_request, site, &binding_runtime).await {
+        match handle_telemetry_routes(gruxi_request, site, binding_runtime).await {
             Ok(response) => Some(response),
             Err(e) => {
                 if let GruxiErrorKind::TelemetryApi(TelemetryApiError::NoRouteMatched) = e.kind {
@@ -79,7 +101,7 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
 
     // Check if the request is for the admin portal - handle these first
     let admin_response = if binding_runtime.binding.is_admin {
-        match handle_api_routes(&mut gruxi_request, site, &binding_runtime).await {
+        match handle_api_routes(gruxi_request, site, binding_runtime).await {
             Ok(response) => Some(response),
             Err(e) => {
                 // If the error is NoRouteMatched, we continue to normal processing
@@ -103,12 +125,7 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
     } else if let Some(admin_response) = admin_response {
         admin_response
     } else {
-        // If no handler wants it, we return 404
-        if site.request_handlers.is_empty() {
-            return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
-        }
-
-        let lowercased_path = gruxi_request.get_path().to_lowercase();
+        let routing_path = normalize_routing_path(gruxi_request.get_path()).into_owned();
         let mut response_result = None;
         for handler in &site.request_handlers {
             // Check if enabled
@@ -117,9 +134,9 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
             }
 
             // Check that it matches
-            if handler.matches_url(&lowercased_path) {
+            if handler.matches_url(&routing_path) {
                 // We call the handle request. If we get an error, we continue to the next one
-                let handler_response_result = handler.handle_request(&mut gruxi_request, site, &binding_runtime, &site_runtime.processors).await;
+                let handler_response_result = handler.handle_request(gruxi_request, site, binding_runtime, &site_runtime.processors).await;
                 match handler_response_result {
                     Ok(response) => {
                         response_result = Some(response);
@@ -132,18 +149,17 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
                 }
             }
         }
-        if response_result.is_none() {
-            trace!("No request handler matched for URL path: {}", &gruxi_request.get_path_and_query());
-            return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
-        }
-
-        response_result.unwrap()
+        let Some(response) = response_result else {
+            trace!("No request handler matched for URL path: {}", gruxi_request.get_path_and_query());
+            return GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16());
+        };
+        response
     };
 
     // Consider gzipping content if not already gzipped
     let core_config = get_configuration_manager().get_core().load();
     if core_config.gzip.is_enabled {
-        maybe_compress_response(&gruxi_request, &mut response, core_config.caching.is_short_lived_caches_allowed).await;
+        maybe_compress_response(gruxi_request, &mut response, core_config.caching.is_short_lived_caches_allowed).await;
     }
 
     // Vector for additional headers to set
@@ -174,20 +190,5 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
         }
     }
 
-    // Handle access logging
-    if site.access_log_enabled {
-        let access_log_entry = AccessLogEntry {
-            site_id: site.id.clone(),
-            log_time: chrono::Utc::now(),
-            status_code: response.get_status(),
-            response_size: response.get_body_size(),
-            remote_ip: gruxi_request.get_remote_ip(),
-            http_method: gruxi_request.get_http_method().to_string(),
-            path_and_query: gruxi_request.get_path_and_query().to_string(),
-            http_version: gruxi_request.get_http_version(),
-        };
-        get_access_logging().add_log(access_log_entry);
-    }
-
-    Ok(response)
+    response
 }

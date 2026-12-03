@@ -155,47 +155,58 @@ impl FileReaderCache {
     }
 
     pub async fn get_file(&self, file_path: &str) -> Arc<FileEntry> {
-        if self.is_caching_enabled {
-            // Check the 404 cache to short circuit if we know the file doesn't exist, to avoid unnecessary disk reads
-            if self.cache_404.get(file_path).await.is_some() {
-                trace!("File found in 404 cache, so we short circuit and return empty result for file: '{}'", file_path);
-                return self.get_empty_file_with_path(file_path);
-            }
-
-            // Check our main cache and populate if possible, otherwise return a empty file entry
-            let file_cached_option = self.cache.optionally_get_with_by_ref(file_path, self.get_fresh_file(file_path)).await;
-            match file_cached_option {
-                Some(cached_entry) => {
-                    trace!("File found in cache: {}", file_path);
-                    return cached_entry;
-                }
-                None => {
-                    // File not found, so we return empty, this only happens first time a file is not found, after that it should be in 404 cache
-                    return self.get_empty_file_with_path(file_path);
-                }
-            }
-        } else {
-            // If cache is NOT enabled, we check if short lived cache exist
-            if let Some(cache) = &self.cache_short_lived
-                && let Some(cached_entry) = cache.get(file_path).await
-            {
-                trace!("File found in short-lived cache: {}", file_path);
-                return cached_entry;
-            }
-
-            // If no short lived cache, we get it fresh, but we dont add it to cache, since caching is disabled
-            if let Some(fresh_entry) = self.get_fresh_file(file_path).await {
-                return fresh_entry;
-            }
-        }
-
-        // If we reach here, it means the file was not found in any cache and didnt exist, so we return a "non found" file entry
-        self.get_empty_file_with_path(file_path)
+        let entry = self.get_file_metadata(file_path).await;
+        self.load_file_content(entry).await
     }
 
-    async fn get_fresh_file(&self, file_path: &str) -> Option<Arc<FileEntry>> {
-        // Not found in caches, so we populate it, maybe saving it to cache if enabled
-        trace!("File/dir not found in cache, reading from disk: {}", file_path);
+    pub async fn get_file_metadata(&self, file_path: &str) -> Arc<FileEntry> {
+        if self.is_caching_enabled {
+            if let Some(entry) = self.cache.get(file_path).await {
+                return entry;
+            }
+            if self.cache_404.get(file_path).await.is_some() {
+                return self.get_empty_file_with_path(file_path);
+            }
+        } else if let Some(cache) = &self.cache_short_lived
+            && let Some(entry) = cache.get(file_path).await
+        {
+            return entry;
+        }
+
+        self.get_fresh_metadata(file_path).await.unwrap_or_else(|| self.get_empty_file_with_path(file_path))
+    }
+
+    pub async fn load_file_content(&self, entry: Arc<FileEntry>) -> Arc<FileEntry> {
+        if !entry.meta.exists || entry.content.raw.is_some() {
+            return entry;
+        }
+
+        let file_path = &entry.meta.file_path;
+        let cache = if self.is_caching_enabled {
+            &self.cache
+        } else if let Some(cache) = &self.cache_short_lived
+            && !entry.meta.is_directory
+            && entry.meta.length <= self.max_file_size
+            && ACCESS_COUNTERS.file_access_counter.record_access(file_path)
+        {
+            cache
+        } else {
+            return entry;
+        };
+
+        cache
+            .get_with_by_ref(file_path, async {
+                let mut file_entry = FileEntry {
+                    meta: entry.meta.clone(),
+                    content: ContentCache { raw: None, gzip: None },
+                };
+                self.populate_file_entry_with_content(&mut file_entry).await;
+                Arc::new(file_entry)
+            })
+            .await
+    }
+
+    async fn get_fresh_metadata(&self, file_path: &str) -> Option<Arc<FileEntry>> {
         let metadata_result = tokio::fs::metadata(file_path).await;
         let (length, is_directory, last_modified) = match metadata_result {
             Ok(metadata) => (metadata.len(), metadata.is_dir(), metadata.modified().unwrap_or(SystemTime::now())),
@@ -242,11 +253,9 @@ impl FileReaderCache {
         // Cache control header if enabled
         let cache_control_header_value = self.get_cache_control_header(&mime_type);
 
-        let file_path_string = file_path.to_string();
-
-        let mut file_entry = FileEntry {
+        let file_entry = FileEntry {
             meta: FileMeta {
-                file_path: file_path_string.clone(),
+                file_path: file_path.to_string(),
                 is_directory,
                 exists: true,
                 length,
@@ -259,24 +268,6 @@ impl FileReaderCache {
             },
             content: ContentCache { raw: None, gzip: None },
         };
-
-        // Pre-fetch content of file if caching is enabled
-        if self.is_caching_enabled {
-            self.populate_file_entry_with_content(&mut file_entry).await;
-        } else if self.cache_short_lived.is_some() {
-            // If main cache is disabled, we trigger access counter for this file to determine if it should be added to short lived cache
-            let hits_ceiling = ACCESS_COUNTERS.file_access_counter.record_access(&file_path_string);
-            if hits_ceiling {
-                trace!("File access counter hit ceiling for file {}, so we will add it to short-lived cache", file_path_string);
-                self.populate_file_entry_with_content(&mut file_entry).await;
-
-                if let Some(cache) = &self.cache_short_lived {
-                    let file_entry_arc = Arc::new(file_entry);
-                    cache.insert(file_path_string.clone(), file_entry_arc.clone()).await;
-                    return Some(file_entry_arc);
-                }
-            }
-        }
 
         Some(Arc::new(file_entry))
     }

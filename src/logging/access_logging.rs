@@ -1,3 +1,6 @@
+use crate::http::request_response::body_error::BodyError;
+use http_body_util::{BodyExt, combinators::BoxBody};
+use hyper::body::{Body, Bytes, Frame, SizeHint};
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{AccessLoggingError, GruxiErrorKind};
 use crate::file::app_paths::get_app_paths;
@@ -5,7 +8,9 @@ use crate::file::normalized_path::NormalizedPath;
 use crate::{error, trace};
 use dashmap::DashMap;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio::select;
 
@@ -138,6 +143,10 @@ impl AccessLogBuffer {
         }
     }
 
+    pub fn track_body(self: &Arc<Self>, body: BoxBody<Bytes, BodyError>, entry: AccessLogEntry) -> BoxBody<Bytes, BodyError> {
+        AccessLogBody { body, entry: Some(entry), logging: Arc::clone(self) }.boxed()
+    }
+
     fn add_logs_to_buffer(&self) {
         let mut logs_received = 0;
         while let Ok(log_entry) = self.receiver.try_recv() {
@@ -196,6 +205,55 @@ impl AccessLogBuffer {
     }
 }
 
+struct AccessLogBody {
+    body: BoxBody<Bytes, BodyError>,
+    entry: Option<AccessLogEntry>,
+    logging: Arc<AccessLogBuffer>,
+}
+
+impl AccessLogBody {
+    fn finish(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            self.logging.add_log(entry);
+        }
+    }
+}
+
+impl Body for AccessLogBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+        let result = Pin::new(&mut self.body).poll_frame(cx);
+        if let Poll::Ready(frame) = &result {
+            if let Some(Ok(frame)) = frame
+                && let Some(data) = frame.data_ref()
+                && let Some(entry) = &mut self.entry
+            {
+                entry.response_size += data.len() as u64;
+            }
+            if !matches!(frame, Some(Ok(_))) || self.body.is_end_stream() {
+                self.finish();
+            }
+        }
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for AccessLogBody {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 static ACCESS_LOGGING_SINGLETON: OnceLock<Arc<AccessLogBuffer>> = OnceLock::new();
 
 pub fn get_access_logging() -> &'static Arc<AccessLogBuffer> {
@@ -210,6 +268,41 @@ pub fn get_access_logging() -> &'static Arc<AccessLogBuffer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn logs_count_data_frames_for_streams_without_a_length() {
+        use futures::stream;
+        use http_body_util::StreamBody;
+
+        for drop_early in [false, true] {
+            let buffer = Arc::new(AccessLogBuffer::new());
+            let frames = [
+                Ok::<_, BodyError>(Frame::data(Bytes::from_static(b"first"))),
+                Ok(Frame::data(Bytes::from_static(b"second"))),
+                Ok(Frame::trailers(http::HeaderMap::new())),
+            ];
+            let mut body = buffer.track_body(StreamBody::new(stream::iter(frames)).boxed(), AccessLogEntry {
+                site_id: "site".into(),
+                log_time: chrono::Utc::now(),
+                status_code: 200,
+                response_size: 0,
+                remote_ip: None,
+                http_method: "GET".into(),
+                path_and_query: "/".into(),
+                http_version: "HTTP/1.1",
+            });
+
+            assert!(body.size_hint().exact().is_none());
+            assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), "first");
+            assert!(buffer.receiver.try_recv().is_err());
+            if !drop_early {
+                while body.frame().await.is_some() {}
+            }
+            drop(body);
+            assert_eq!(buffer.receiver.try_recv().unwrap().response_size, if drop_early { 5 } else { 11 });
+            assert!(buffer.receiver.try_recv().is_err());
+        }
+    }
 
     #[tokio::test]
     async fn directory_log_path_writes_to_site_file_on_create_and_update() {

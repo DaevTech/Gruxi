@@ -1,3 +1,13 @@
+use std::{sync::LazyLock, time::Duration};
+
+static UPSTREAM_FAILURE_LOGS: LazyLock<moka::future::Cache<(&'static str, String), ()>> = LazyLock::new(|| {
+    moka::future::Cache::builder().max_capacity(4096).time_to_live(Duration::from_secs(30)).build()
+});
+
+pub async fn log_upstream_failure(protocol: &'static str, upstream_id: &str, log: impl FnOnce()) {
+    UPSTREAM_FAILURE_LOGS.get_with((protocol, upstream_id.to_string()), async move { log() }).await;
+}
+
 pub fn sanitize_log_entry(input: &str) -> String {
     let mut sanitized = String::with_capacity(input.len());
 
@@ -17,6 +27,23 @@ pub fn sanitize_log_entry(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_upstream_failures_share_a_log_entry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let count = AtomicUsize::new(0);
+        let log = || {
+            count.fetch_add(1, Ordering::Relaxed);
+        };
+        tokio::join!(
+            log_upstream_failure("proxy", &id, log),
+            log_upstream_failure("proxy", &id, log),
+            log_upstream_failure("fastcgi", &id, log),
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn preserves_normal_text() {

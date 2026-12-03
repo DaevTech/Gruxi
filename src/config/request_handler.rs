@@ -5,6 +5,7 @@ use crate::{
     config::site::Site,
     error::{gruxi_error::GruxiError, gruxi_error_enums::*},
     http::{
+        http_util::normalize_routing_path,
         request_handlers::{
             processor_trait::ProcessorTrait,
             processors::{processor_manager::ProcessorManager, php_processor::PHPProcessor, proxy_processor::ProxyProcessor, static_files_processor::StaticFileProcessor},
@@ -83,31 +84,19 @@ impl RequestHandler {
         }
     }
 
-    /// Check URL match, can be * or /path or /path* or .html or .php*
-    /// Input is expected to be already lowercased, since matching is case insensitive
+    /// Match a normalized routing path against exact, prefix, or suffix patterns.
     pub fn matches_url(&self, url_path: &str) -> bool {
-        // Patterns will be lowercase when loaded as configuration
-        for pattern in &self.url_match {
-            if pattern.eq_ignore_ascii_case("*") {
-                return true;
+        self.url_match.iter().any(|pattern| {
+            if pattern == "*" {
+                true
             } else if let Some(suffix) = pattern.strip_prefix('*') {
-                // Remove the '*' character
-                if url_path.ends_with(suffix) {
-                    return true;
-                }
-            } else if pattern.ends_with('*') {
-                let prefix = &pattern[..pattern.len() - 1]; // Remove the '*' character
-
-                if url_path.starts_with(prefix) {
-                    return true;
-                }
+                url_path.ends_with(normalize_routing_path(suffix).as_ref())
+            } else if let Some(prefix) = pattern.strip_suffix('*') {
+                url_path.starts_with(normalize_routing_path(prefix).as_ref())
             } else {
-                if url_path.eq_ignore_ascii_case(pattern) {
-                    return true;
-                }
+                url_path.eq_ignore_ascii_case(normalize_routing_path(pattern).as_ref())
             }
-        }
-        false
+        })
     }
 
     pub fn sanitize(&mut self) {

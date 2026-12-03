@@ -1,6 +1,7 @@
 use crate::error;
 use crate::http::client::http_client::get_http_client;
 use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
+use crate::logging::logging_util::log_upstream_failure;
 use crate::runtime::binding_manager::BindingRuntime;
 use crate::{
     config::site::Site,
@@ -16,7 +17,7 @@ use crate::{
         },
         request_response::{gruxi_request::GruxiRequest, gruxi_response::GruxiResponse},
     },
-    trace,
+    trace, warn,
 };
 use http::HeaderValue;
 use hyper::Response;
@@ -126,8 +127,12 @@ impl ProxyProcessor {
         result
     }
 
-    fn clean_hop_by_hop_headers_in_response(response: &mut Response<hyper::body::Incoming>, is_websocket_upgrade: bool) {
+    fn clean_hop_by_hop_headers_in_response<B>(response: &mut Response<B>, is_websocket_upgrade: bool, is_head: bool) {
         let mut hop_by_hop_headers = crate::http::http_util::get_list_of_hop_by_hop_headers(is_websocket_upgrade);
+        let status = response.status();
+        if (is_head && !status.is_informational() && status != hyper::StatusCode::NO_CONTENT) || status == hyper::StatusCode::NOT_MODIFIED {
+            hop_by_hop_headers.retain(|header| !header.eq_ignore_ascii_case("content-length"));
+        }
 
         // Parse the Connection header for additional hop-by-hop header names (RFC 2616 §14.10)
         if !is_websocket_upgrade
@@ -270,7 +275,9 @@ impl ProcessorTrait for ProxyProcessor {
         let server_to_handle_request = match server_to_handle_request_option {
             Some(s) => s,
             None => {
-                error!("No upstream servers are currently available for proxy processor with id: {}", self.id);
+                log_upstream_failure("proxy", &self.id, || {
+                    warn!("No upstream servers are currently available for proxy processor {}", self.id);
+                }).await;
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::UpstreamUnavailable)));
             }
         };
@@ -340,6 +347,7 @@ impl ProcessorTrait for ProxyProcessor {
 
         trace!("Forwarding request to upstream server: {:?}", proxy_request);
 
+        let is_head = proxy_request.method() == http::Method::HEAD;
         let timeout_duration = Duration::from_secs(self.timeout_seconds as u64);
         match timeout(timeout_duration, client.request(proxy_request)).await {
             Ok(Ok(mut resp)) => {
@@ -388,7 +396,7 @@ impl ProcessorTrait for ProxyProcessor {
                 }
 
                 // In the response, we make sure to update/clean the headers as needed
-                Self::clean_hop_by_hop_headers_in_response(&mut resp, is_websocket_upgrade);
+                Self::clean_hop_by_hop_headers_in_response(&mut resp, is_websocket_upgrade, is_head);
 
                 // Wrap response in GruxiResponse
                 let gruxi_response = GruxiResponse::from_hyper(resp);
@@ -396,11 +404,15 @@ impl ProcessorTrait for ProxyProcessor {
                 Ok(gruxi_response)
             }
             Ok(Err(e)) => {
-                error!("Failed to send request to upstream server: {:?}", e);
+                log_upstream_failure("proxy", &self.id, || {
+                    warn!("Proxy processor {} could not reach upstream '{}': {:?}", self.id, server_to_handle_request, e);
+                }).await;
                 Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::ConnectionFailed)))
             }
             Err(_) => {
-                error!("Request to upstream server '{}' timed out after {} seconds", server_to_handle_request, self.timeout_seconds);
+                log_upstream_failure("proxy", &self.id, || {
+                    warn!("Proxy processor {} timed out reaching upstream '{}' after {} seconds", self.id, server_to_handle_request, self.timeout_seconds);
+                }).await;
                 Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::UpstreamTimeout)))
             }
         }
@@ -423,6 +435,19 @@ mod tests {
     use crate::error::gruxi_error_enums::ProxyProcessorError;
     use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
     use hyper::body::Bytes;
+
+    #[test]
+    fn head_retains_upstream_content_length() {
+        let mut response = Response::builder()
+            .header(hyper::header::CONTENT_LENGTH, "1234")
+            .header(hyper::header::CONNECTION, "x-hop")
+            .header("x-hop", "local")
+            .body(())
+            .unwrap();
+        ProxyProcessor::clean_hop_by_hop_headers_in_response(&mut response, false, true);
+        assert_eq!(response.headers()[hyper::header::CONTENT_LENGTH], "1234");
+        assert!(!response.headers().contains_key("x-hop"));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn proxy_selects_upstream_from_the_site_load_balancer_registry() {
