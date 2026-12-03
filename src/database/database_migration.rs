@@ -15,6 +15,7 @@ const MIGRATIONS: &[Migration] = &[
     (9, 10, migrate_db_9_to_10),
     (10, 11, migrate_db_10_to_11),
     (11, 12, migrate_db_11_to_12),
+    (12, 13, migrate_db_12_to_13),
 ];
 
 pub fn migrate_database() -> i32 {
@@ -155,6 +156,10 @@ fn migrate_db_11_to_12(connection: &Connection) -> Result<(), sqlite::Error> {
     Ok(())
 }
 
+fn migrate_db_12_to_13(connection: &Connection) -> Result<(), sqlite::Error> {
+    connection.execute("DELETE FROM server_settings WHERE setting_key = 'max_connection_duration_seconds';")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,14 +177,24 @@ mod tests {
         connection
             .execute("CREATE TABLE sites (tls_cert_path TEXT, tls_key_path TEXT); CREATE TABLE bindings (id TEXT, is_admin BOOLEAN);")
             .unwrap();
-        connection.execute("CREATE TABLE server_settings (setting_key TEXT, setting_value TEXT);").unwrap();
+        connection
+            .execute(
+                "CREATE TABLE server_settings (setting_key TEXT, setting_value TEXT);
+                INSERT INTO server_settings VALUES ('max_connection_duration_seconds', '120'), ('max_body_size', '1024');",
+            )
+            .unwrap();
         connection.execute("INSERT INTO sites VALUES ('./certs/site.pem', 'certs/key.pem');").unwrap();
 
-        assert_eq!(apply_migrations(&connection, 2), 12);
+        assert_eq!(apply_migrations(&connection, 2), 13);
 
         let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
         assert_eq!(version.next().unwrap(), sqlite::State::Row);
-        assert_eq!(version.read::<String, _>(0).unwrap(), "12");
+        assert_eq!(version.read::<String, _>(0).unwrap(), "13");
+        let mut settings = connection.prepare("SELECT setting_key, setting_value FROM server_settings").unwrap();
+        assert_eq!(settings.next().unwrap(), sqlite::State::Row);
+        assert_eq!(settings.read::<String, _>(0).unwrap(), "max_body_size");
+        assert_eq!(settings.read::<String, _>(1).unwrap(), "1024");
+        assert_eq!(settings.next().unwrap(), sqlite::State::Done);
         let mut site = connection.prepare("SELECT tls_cert_path, tls_key_path, force_tls_port FROM sites").unwrap();
         assert_eq!(site.next().unwrap(), sqlite::State::Row);
         assert_eq!(site.read::<String, _>(0).unwrap(), "site.pem");
@@ -196,8 +211,8 @@ mod tests {
     fn migrations_leave_unmatched_versions_unchanged() {
         let connection = sqlite::open(":memory:").unwrap();
         assert_eq!(apply_migrations(&connection, 1), 1);
-        assert_eq!(apply_migrations(&connection, 12), 12);
         assert_eq!(apply_migrations(&connection, 13), 13);
+        assert_eq!(apply_migrations(&connection, 14), 14);
     }
 
     #[test]

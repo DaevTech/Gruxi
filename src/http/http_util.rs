@@ -84,7 +84,9 @@ pub fn trailing_slash_check(file_data: Arc<FileEntry>, path: &str) -> Result<(),
         } else if !path.ends_with("/") && file_data.meta.is_directory {
             trace!("Request path does not end with slash but is a directory: {}, so we return 301 redirect to path with slash", path);
             let mut response = GruxiResponse::new_empty_with_status(301);
-            let location = format!("{}/", path);
+            // Browsers also treat leading backslashes as URL separators.
+            let path = path.trim_start_matches(['/', '\\']);
+            let location = if path.is_empty() { "/".to_string() } else { format!("/{path}/") };
             if let Ok(header_value) = HeaderValue::from_str(&location) {
                 response.headers_mut().insert(hyper::header::LOCATION, header_value);
             }
@@ -92,4 +94,40 @@ pub fn trailing_slash_check(file_data: Arc<FileEntry>, path: &str) -> Result<(),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::SystemTime};
+
+    use hyper::{StatusCode, header::LOCATION};
+
+    use crate::file::file_entry::{ContentCache, FileEntry, FileMeta};
+
+    use super::trailing_slash_check;
+
+    #[test]
+    fn directory_redirect_uses_one_leading_slash() {
+        let directory = Arc::new(FileEntry {
+            meta: FileMeta {
+                file_path: "images".to_string(),
+                is_directory: true,
+                exists: true,
+                length: 0,
+                mime_type: String::new(),
+                last_modified: SystemTime::UNIX_EPOCH,
+                etag_header: None,
+                last_modified_header: None,
+                expires_header: None,
+                cache_control_header: None,
+            },
+            content: ContentCache { raw: None, gzip: None },
+        });
+
+        for (path, expected_location) in [("/images", "/images/"), ("//images", "/images/"), ("///images//icons", "/images//icons/"), (r"/\images", "/images/"), ("", "/")] {
+            let response = trailing_slash_check(directory.clone(), path).expect_err("directory should redirect");
+            assert_eq!(response.get_status(), StatusCode::MOVED_PERMANENTLY);
+            assert_eq!(response.headers().get(LOCATION).unwrap(), expected_location);
+        }
+    }
 }

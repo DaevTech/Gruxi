@@ -81,16 +81,6 @@ impl ConfigurationManager {
             reload_file_reader_cache();
         }
 
-        // Check for binding config changes
-        if old_core.server_settings.max_connection_duration_seconds != new_core.server_settings.max_connection_duration_seconds {
-            let binding_manager = bindings.lock().map_err(|_| {
-                GruxiError::new(
-                    GruxiErrorKind::Internal("Binding manager lock poisoned"),
-                    "Core settings saved and reloaded, but binding configuration could not be updated".to_string(),
-                )
-            })?;
-            binding_manager.update_config_on_bindings();
-        }
         let old_admin = &old_core.admin_portal;
         let new_admin = &new_core.admin_portal;
         let admin_result = if old_admin.domain_name != new_admin.domain_name
@@ -127,43 +117,4 @@ pub fn get_configuration_manager() -> &'static ConfigurationManager {
         }
         manager
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::binding::Binding;
-    use crate::runtime::binding_manager::BindingRuntimeConfiguration;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn binding_config_core_timeout_change_updates_live_bindings() {
-        let manager = get_configuration_manager();
-        let binding = Binding {
-            ip: "127.0.0.1".to_string(),
-            port: 0,
-            ..Binding::new()
-        };
-        let new_core = manager.get_core().load_full();
-        let mut old_core = new_core.as_ref().clone();
-        old_core.server_settings.max_connection_duration_seconds ^= 1;
-        let runtime = {
-            let mut bindings = get_binding_manager().lock().unwrap();
-            bindings.add_binding(binding.clone(), BindingRuntimeConfiguration::from(&old_core)).unwrap();
-            Arc::clone(bindings.get_binding_runtimes().iter().find(|runtime| runtime.binding.id == binding.id).unwrap())
-        };
-
-        manager.check_core_diff(&new_core, &new_core).unwrap();
-        assert_eq!(
-            runtime.config.load().hard_connection_timeout,
-            Duration::from_secs(old_core.server_settings.max_connection_duration_seconds)
-        );
-        manager.check_core_diff(&old_core, &new_core).unwrap();
-        assert_eq!(
-            runtime.config.load().hard_connection_timeout,
-            Duration::from_secs(new_core.server_settings.max_connection_duration_seconds)
-        );
-        assert!(!runtime.stop_binding_token.is_cancelled());
-        get_binding_manager().lock().unwrap().remove_binding(&binding.id);
-    }
 }

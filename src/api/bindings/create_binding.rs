@@ -3,7 +3,7 @@ use crate::config::binding::Binding;
 use crate::error::gruxi_error::GruxiError;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
-use crate::runtime::binding_manager::{BindingRuntimeConfiguration, get_binding_manager};
+use crate::runtime::binding_manager::get_binding_manager;
 use crate::runtime::site_manager::get_site_manager;
 use hyper::StatusCode;
 
@@ -56,9 +56,8 @@ pub async fn handle(gruxi_request: &mut GruxiRequest) -> Result<GruxiResponse, G
     binding.save()?;
 
     // Start the binding through the shared binding manager.
-    let runtime_config = BindingRuntimeConfiguration::default();
 
-    if let Err(error) = binding_manager.add_binding(binding.clone(), runtime_config) {
+    if let Err(error) = binding_manager.add_binding(binding.clone()) {
         return match get_site_manager().delete_binding(&binding) {
             Ok(()) => Ok(json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to start binding: {:?}", error))),
             Err(cleanup_error) => Ok(json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to start binding: {:?}; failed to remove saved binding: {:?}", error, cleanup_error))),

@@ -421,12 +421,8 @@ mod tests {
     use crate::config::request_handler::{Processor, RequestHandler};
     use crate::config::binding::Binding;
     use crate::error::gruxi_error_enums::ProxyProcessorError;
-    use crate::runtime::binding_manager::BindingRuntimeConfiguration;
     use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
-    use arc_swap::ArcSwap;
     use hyper::body::Bytes;
-    use hyper_util::{rt::TokioExecutor, server::conn::auto::Builder};
-    use tokio_util::sync::CancellationToken;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn proxy_selects_upstream_from_the_site_load_balancer_registry() {
@@ -440,14 +436,7 @@ mod tests {
         site.request_handlers = vec![handler];
         let processors = ProcessorManager::from_site(&site);
 
-        let binding_runtime = BindingRuntime {
-            binding: Binding::new(),
-            config: ArcSwap::from_pointee(BindingRuntimeConfiguration {
-                hard_connection_timeout: Duration::from_secs(10),
-            }),
-            stop_binding_token: CancellationToken::new(),
-            http_builder: Builder::new(TokioExecutor::new()),
-        };
+        let binding_runtime = BindingRuntime::new(Binding::new());
 
         // A buffered body cannot be streamed upstream, so reaching Internal proves an upstream was selected (otherwise UpstreamUnavailable)
         let request = hyper::Request::builder().uri("/").header("Host", "localhost").body(Bytes::new()).unwrap();

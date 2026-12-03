@@ -1,10 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use criterion::Criterion;
 use gruxi::{
     http::{handle_request::handle_request, request_response::gruxi_request::GruxiRequest},
-    runtime::binding_manager::{BindingRuntime, BindingRuntimeConfiguration, get_binding_manager},
+    runtime::binding_manager::{BindingRuntime, get_binding_manager},
 };
 use hyper::body::Bytes;
 use hyper_util::rt::TokioExecutor;
@@ -22,13 +21,8 @@ pub fn request_processing_benchmark(c: &mut Criterion) {
     let bindings = binding_manager.get_configuration_bindings().unwrap();
     let first_binding = bindings.first().unwrap();
 
-    let binding_runtime_configuration = BindingRuntimeConfiguration {
-        hard_connection_timeout: Duration::from_secs(30),
-    };
-
     let binding_runtime = BindingRuntime {
         binding: first_binding.clone(),
-        config: ArcSwap::from_pointee(binding_runtime_configuration),
         stop_binding_token: CancellationToken::new(),
         http_builder: HttpAutoBuilder::new(TokioExecutor::new()),
     };

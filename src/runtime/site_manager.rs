@@ -17,7 +17,7 @@ use crate::{
         gruxi_error_enums::{DatabaseError, GruxiErrorKind, GruxiRuntimeError::RequestHandling, SiteError},
     },
     http::{request_handlers::processors::processor_manager::ProcessorManager, site_match::site_matcher::find_best_match_site},
-    runtime::{binding_manager::{BindingManager, BindingRuntimeConfiguration}, configuration_manager::get_configuration_manager},
+    runtime::{binding_manager::BindingManager, configuration_manager::get_configuration_manager},
     telemetry::init::{get_telemetry_binding, get_telemetry_site},
     warn,
 };
@@ -204,7 +204,7 @@ impl SiteManager {
             self.sites.insert(site_id.clone(), Arc::clone(&slot));
             lookup.insert(binding.id.clone(), vec![slot]);
             self.binding_to_sites_lookup.store(Arc::new(lookup));
-            if let Err(error) = bindings.add_binding(binding.clone(), BindingRuntimeConfiguration::from(core)) {
+            if let Err(error) = bindings.add_binding(binding.clone()) {
                 let mut lookup = (**self.binding_to_sites_lookup.load()).clone();
                 lookup.remove(&binding.id);
                 self.binding_to_sites_lookup.store(Arc::new(lookup));

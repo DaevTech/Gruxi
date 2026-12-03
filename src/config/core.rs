@@ -93,11 +93,6 @@ impl Core {
                 }
 
                 // Server settings
-                "max_connection_duration_seconds" => {
-                    core.server_settings.max_connection_duration_seconds = value
-                        .parse::<u64>()
-                        .map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse max_connection_duration_seconds: {}", e)))?;
-                }
                 "max_body_size" => {
                     core.server_settings.max_body_size = value.parse::<u64>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse max_body_size: {}", e)))?;
                 }
@@ -206,7 +201,6 @@ impl Core {
             ("file_cache_max_item_lifetime", self.file_cache.max_item_lifetime.to_string()),
             ("gzip_is_enabled", self.gzip.is_enabled.to_string()),
             ("gzip_compressible_content_types", self.gzip.compressible_content_types.join(",")),
-            ("max_connection_duration_seconds", self.server_settings.max_connection_duration_seconds.to_string()),
             ("max_body_size", self.server_settings.max_body_size.to_string()),
             ("blocked_file_patterns", self.server_settings.blocked_file_patterns.join(",")),
             ("admin_portal_domain_name", self.admin_portal.domain_name.clone()),
@@ -379,7 +373,7 @@ mod tests {
         core.save_to_database(&connection).unwrap();
         let loaded = Core::parse_from_database(Core::load_from_database(&connection).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&loaded).unwrap(), serde_json::to_value(&core).unwrap());
-        assert_eq!(Core::load_from_database(&connection).unwrap().len(), 26);
+        assert_eq!(Core::load_from_database(&connection).unwrap().len(), 25);
     }
 
     #[test]

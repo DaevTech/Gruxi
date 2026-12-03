@@ -185,14 +185,14 @@ async fn test_404_not_found_response() {
 async fn test_405_method_not_allowed_includes_allow_header() {
     let server_addr = get_http_server_addr();
 
-    // Try to POST to a resource that doesn't accept POST
-    let request = "POST /index.html HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
-    let response = send_raw_http_request_bytes(server_addr, request).await.unwrap();
-    let (status_line, headers, _) = parse_http_response_bytes(&response);
+    for method in ["PUT", "DELETE", "PATCH", "POST"] {
+        let request = format!("{method} /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        let response = send_raw_http_request_bytes(server_addr, &request).await.unwrap();
+        let (status_line, headers, body) = parse_http_response_bytes(&response);
 
-    if status_line.contains("405") {
-        // 405 Method Not Allowed MUST include Allow header
-        assert!(headers.contains_key("allow"));
+        assert_eq!(common::get_status_code(&status_line), 405, "{method}");
+        assert_eq!(headers.get("allow").unwrap(), "GET, HEAD", "{method}");
+        assert!(body.is_empty(), "{method}");
     }
 }
 

@@ -1,10 +1,15 @@
 use crate::{core::monitoring::get_monitoring_state, info, runtime::binding_manager::BindingRuntime, tls::http_tls::build_unified_tls_acceptor};
 use std::{
+    future::Future,
+    io::{self, IoSlice},
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     select,
 };
@@ -15,19 +20,81 @@ use crate::error::{
 };
 
 use crate::http::handle_request::handle_request;
-use crate::runtime::site_manager::get_site_manager;
 use crate::http::http_util::add_standard_headers_to_response;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
+use crate::runtime::site_manager::get_site_manager;
 use crate::{debug, error, trace};
 use futures::FutureExt;
 use hyper::Request;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use tokio::time::timeout;
+use tokio::time::{Sleep, sleep, timeout};
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(90);
+
+// Wrap the TCP stream below TLS so partial writes of encrypted data count as progress.
+struct WriteTimeoutIo<S> {
+    stream: S,
+    stall_timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> WriteTimeoutIo<S> {
+    fn new(stream: S) -> Self {
+        Self { stream, stall_timer: None }
+    }
+
+    fn track_write(&mut self, cx: &mut Context<'_>, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        match result {
+            Poll::Ready(Ok(written)) if written > 0 => {
+                self.stall_timer = None;
+                result
+            }
+            Poll::Pending => {
+                let timer = self.stall_timer.get_or_insert_with(|| Box::pin(sleep(DOWNSTREAM_WRITE_TIMEOUT)));
+                if timer.as_mut().poll(cx).is_ready() {
+                    trace!("Downstream TCP write stalled");
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "downstream TCP write stalled")));
+                }
+                Poll::Pending
+            }
+            _ => result,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WriteTimeoutIo<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutIo<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.track_write(cx, result)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.track_write(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    // TCP has no userspace write buffer to flush.
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
 
 pub fn create_tcp_listener_with_retry(ip: IpAddr, port: u16) -> Result<TcpListener, GruxiError> {
     let addr = SocketAddr::new(ip, port);
@@ -117,7 +184,7 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                             tokio::spawn(async move {
                                 let handshake = select! {
                                     _ = local_binding_runtime.stop_binding_token.cancelled() => return,
-                                    result = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)) => result,
+                                    result = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(WriteTimeoutIo::new(tcp_stream))) => result,
                                 };
                                 let tls_stream = match handshake {
                                     Ok(Ok(tls_stream)) => tls_stream,
@@ -167,7 +234,7 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                 result = accept_tcp_stream(&listener) => {
                     match result {
                         Ok((tcp_stream, remote_socket)) => {
-                            let io = TokioIo::new(tcp_stream);
+                            let io = TokioIo::new(WriteTimeoutIo::new(tcp_stream));
                             let local_binding_runtime = local_binding_runtime.clone();
 
                             tokio::spawn(async move {
@@ -213,7 +280,7 @@ fn handle_connection_panic(panic: Box<dyn std::any::Any + Send>) {
 // Helper function to serve a connection (works for both TLS and non-TLS)
 async fn serve_connection<S>(io: TokioIo<S>, binding_runtime: Arc<BindingRuntime>, remote_addr: SocketAddr)
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let local_binding_runtime = binding_runtime.clone();
     let svc = service_fn(move |req: Request<Incoming>| {
@@ -247,16 +314,9 @@ where
         }
     });
 
-    // Serve the connection and listen for shutdown signals
-    let binding_runtime = binding_runtime.clone();
-    let hard_connection_timeout = binding_runtime.config.load().hard_connection_timeout;
-    let result = tokio::select! {
-        res = timeout(hard_connection_timeout, binding_runtime.http_builder.serve_connection_with_upgrades(io, svc)) => res,
-          _ = binding_runtime.stop_binding_token.cancelled() => return,
-    };
-
-    if result.is_err() {
-        trace!("Connection timed out due to hard timeout");
+    tokio::select! {
+        _ = binding_runtime.http_builder.serve_connection_with_upgrades(io, svc) => {},
+        _ = binding_runtime.stop_binding_token.cancelled() => {},
     }
 }
 
@@ -264,58 +324,11 @@ where
 mod tests {
     use super::*;
     use crate::config::binding::Binding;
-    use crate::runtime::binding_manager::BindingRuntimeConfiguration;
-    use std::{
-        pin::Pin,
-        task::{Context, Poll},
-    };
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
-    use tokio::sync::oneshot;
-
-    struct NotifyingIo {
-        stream: DuplexStream,
-        started: Option<oneshot::Sender<()>>,
-    }
-
-    impl AsyncRead for NotifyingIo {
-        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-            if let Some(started) = self.started.take() {
-                let _ = started.send(());
-            }
-            Pin::new(&mut self.stream).poll_read(cx, buf)
-        }
-    }
-
-    impl AsyncWrite for NotifyingIo {
-        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-            Pin::new(&mut self.stream).poll_write(cx, buf)
-        }
-
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.stream).poll_flush(cx)
-        }
-
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.stream).poll_shutdown(cx)
-        }
-    }
-
-    fn start_connection(runtime: Arc<BindingRuntime>) -> (DuplexStream, oneshot::Receiver<()>, tokio::task::JoinHandle<()>) {
-        let (client, server) = tokio::io::duplex(1024);
-        let (started, ready) = oneshot::channel();
-        let io = TokioIo::new(NotifyingIo { stream: server, started: Some(started) });
-        let task = tokio::spawn(serve_connection(io, runtime, "127.0.0.1:12345".parse().unwrap()));
-        (client, ready, task)
-    }
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn http1_builder_times_out_incomplete_headers() {
-        let mut runtime = BindingRuntime::new(
-            Binding::new(),
-            BindingRuntimeConfiguration {
-                hard_connection_timeout: Duration::from_secs(10),
-            },
-        );
+        let mut runtime = BindingRuntime::new(Binding::new());
         runtime.http_builder.http1().header_read_timeout(Duration::from_millis(50));
 
         let (mut client, server) = tokio::io::duplex(1024);
@@ -344,12 +357,7 @@ mod tests {
             is_tls: true,
             ..Binding::new()
         };
-        let runtime = Arc::new(BindingRuntime::new(
-            binding,
-            BindingRuntimeConfiguration {
-                hard_connection_timeout: Duration::from_secs(30),
-            },
-        ));
+        let runtime = Arc::new(BindingRuntime::new(binding));
         let listener_task = tokio::spawn(tcp_connection_handler(Arc::clone(&runtime), listener));
         let mut client = TcpStream::connect(addr).await.unwrap();
         let mut buffer = [0];
@@ -362,28 +370,58 @@ mod tests {
         timeout(Duration::from_secs(1), listener_task).await.unwrap().unwrap();
     }
 
-    #[tokio::test]
-    async fn binding_config_updated_timeout_applies_to_new_connections_only() {
-        let runtime = Arc::new(BindingRuntime::new(
-            Binding::new(),
-            BindingRuntimeConfiguration {
-                hard_connection_timeout: Duration::from_secs(10),
-            },
-        ));
+    #[tokio::test(start_paused = true)]
+    async fn slow_download_completes_past_the_old_connection_deadline() {
+        use http_body_util::Full;
+        use hyper::{Response, body::Bytes};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::time::Instant;
 
-        let (_old_client, old_ready, mut old_connection) = start_connection(Arc::clone(&runtime));
-        timeout(Duration::from_secs(1), old_ready).await.unwrap().unwrap();
-        runtime.config.store(Arc::new(BindingRuntimeConfiguration {
-            hard_connection_timeout: Duration::from_millis(300),
-        }));
+        let runtime = BindingRuntime::new(Binding::new());
+        let (client, server) = tokio::io::duplex(256);
+        let mut client = BufReader::new(client);
+        let task = tokio::spawn(async move {
+            let service = service_fn(|_: Request<Incoming>| async { Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(&[b'x'; 1024])))) });
+            runtime.http_builder.serve_connection_with_upgrades(TokioIo::new(WriteTimeoutIo::new(server)), service).await
+        });
 
-        let (_new_client, new_ready, mut new_connection) = start_connection(Arc::clone(&runtime));
-        timeout(Duration::from_secs(1), new_ready).await.unwrap().unwrap();
-        assert!(timeout(Duration::from_millis(50), &mut new_connection).await.is_err());
-        timeout(Duration::from_secs(2), new_connection).await.unwrap().unwrap();
-        assert!(timeout(Duration::from_millis(100), &mut old_connection).await.is_err());
+        let started = Instant::now();
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"));
+        loop {
+            line.clear();
+            assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
 
-        runtime.stop_binding_token.cancel();
-        timeout(Duration::from_secs(1), old_connection).await.unwrap().unwrap();
+        for _ in 0..8 {
+            sleep(Duration::from_secs(15)).await;
+            let mut chunk = [0; 128];
+            client.read_exact(&mut chunk).await.unwrap();
+            assert_eq!(chunk, [b'x'; 128]);
+        }
+        assert!(started.elapsed() > DOWNSTREAM_WRITE_TIMEOUT);
+
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut second_response = Vec::new();
+        client.read_to_end(&mut second_response).await.unwrap();
+        assert!(second_response.starts_with(b"HTTP/1.1 200"));
+        assert!(second_response.ends_with(&[b'x'; 1024]));
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_downstream_write_times_out() {
+        let (_client, server) = tokio::io::duplex(1);
+        let mut server = WriteTimeoutIo::new(server);
+        server.write_all(b"x").await.unwrap();
+
+        let mut write = std::pin::pin!(server.write_all(b"y"));
+        assert!(timeout(DOWNSTREAM_WRITE_TIMEOUT / 2, &mut write).await.is_err());
+        assert_eq!(timeout(DOWNSTREAM_WRITE_TIMEOUT, write).await.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

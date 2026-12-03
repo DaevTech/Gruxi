@@ -1,7 +1,7 @@
 use crate::{
     logging::{access_logging::get_access_logging, log_rotation::get_log_rotation},
     runtime::{
-        binding_manager::{BindingRuntimeConfiguration, get_binding_manager},
+        binding_manager::get_binding_manager,
         configuration_manager::get_configuration_manager,
         managed_systems_manager::get_managed_systems_manager,
         site_manager::get_site_manager,
@@ -38,16 +38,13 @@ impl RuntimeManager {
 
     fn init_bindings(&mut self) {
         let mut binding_manager = get_binding_manager().lock().expect("binding manager lock poisoned");
-        let core_config = get_configuration_manager().get_core().load();
-        let runtime_binding_configuration = BindingRuntimeConfiguration::from(core_config.as_ref());
-
         let bindings = match binding_manager.get_configuration_bindings() {
             Ok(bindings) => bindings,
             Err(_) => Vec::new(),
         };
 
         for binding in bindings {
-            let binding_result = binding_manager.add_binding(binding.clone(), runtime_binding_configuration.clone());
+            let binding_result = binding_manager.add_binding(binding);
             // We panic on binding problems during initialization
             if let Err(e) = binding_result {
                 panic!("Failed to add binding: {:?}", e);

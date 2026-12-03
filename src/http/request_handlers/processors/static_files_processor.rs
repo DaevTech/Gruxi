@@ -235,6 +235,12 @@ impl ProcessorTrait for StaticFileProcessor {
             ))));
         }
 
+        if !matches!(gruxi_request.get_http_method(), "GET" | "HEAD") {
+            let mut response = GruxiResponse::new_empty_with_status(hyper::StatusCode::METHOD_NOT_ALLOWED.as_u16());
+            response.headers_mut().insert(hyper::header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+            return Ok(response);
+        }
+
         // Get a stream of the file content, based on the accept-encoding header and range requests
         let (stream, content_result) = file_data.get_content_stream(gruxi_request).await;
 
@@ -385,21 +391,10 @@ impl StaticFileProcessor {
 mod tests {
     use super::*;
     use crate::config::binding::Binding;
-    use crate::runtime::binding_manager::BindingRuntimeConfiguration;
-    use arc_swap::ArcSwap;
     use hyper::body::Bytes;
-    use hyper_util::{rt::TokioExecutor, server::conn::auto::Builder};
-    use tokio_util::sync::CancellationToken;
 
     fn test_binding_runtime() -> BindingRuntime {
-        BindingRuntime {
-            binding: Binding::new(),
-            config: ArcSwap::from_pointee(BindingRuntimeConfiguration {
-                hard_connection_timeout: std::time::Duration::from_secs(10),
-            }),
-            stop_binding_token: CancellationToken::new(),
-            http_builder: Builder::new(TokioExecutor::new()),
-        }
+        BindingRuntime::new(Binding::new())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

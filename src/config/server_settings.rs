@@ -2,8 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ServerSettings {
-    pub max_connection_duration_seconds: u64, // in seconds
-    pub max_body_size: u64,                   // in bytes
+    pub max_body_size: u64, // in bytes
     pub blocked_file_patterns: Vec<String>,
 }
 
@@ -16,7 +15,6 @@ impl Default for ServerSettings {
 impl ServerSettings {
     pub fn new() -> Self {
         ServerSettings {
-            max_connection_duration_seconds: 90,
             max_body_size: 10 * 1024 * 1024, // 10 MB
             blocked_file_patterns: vec![
                 ".tmp".to_string(),
@@ -51,11 +49,6 @@ impl ServerSettings {
             if pattern.contains(',') {
                 errors.push("List entries cannot contain commas".to_string());
             }
-        }
-
-        // Check max connection duration, should be atleast 10 seconds
-        if self.max_connection_duration_seconds < 10 {
-            errors.push("Max connection duration must be at least 10 seconds".to_string());
         }
 
         // Validate max_body_size

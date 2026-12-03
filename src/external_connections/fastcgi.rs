@@ -442,9 +442,9 @@ impl FastCgi {
 
         // Add HTTP headers as CGI variables, prefixed with HTTP_ and uppercased
         for (key, value) in headers.iter() {
-            let key_str = key.to_string();
-            // Skip content-type and content-length as they have special handling in CGI
-            if key_str.eq_ignore_ascii_case("content-type") || key_str.eq_ignore_ascii_case("content-length") {
+            let key_str = key.as_str();
+            // Content headers have special CGI handling. Proxy must never become HTTP_PROXY.
+            if matches!(key_str, "content-type" | "content-length" | "proxy") {
                 continue;
             }
 
@@ -585,6 +585,7 @@ mod tests {
             .method("POST")
             .uri("/")
             .header("Host", "localhost")
+            .header("pRoXy", "proxy.example")
             .body(Bytes::from_static(b"payload"))
             .unwrap();
         let mut gruxi_request = GruxiRequest::new(request);
@@ -614,6 +615,8 @@ mod tests {
         assert_eq!(params.get("SCRIPT_FILENAME").unwrap(), "D:/websites/test1/public/index.php");
         assert_eq!(params.get("DOCUMENT_ROOT").unwrap(), "D:/websites/test1/public");
         assert_eq!(params.get("PATH_INFO").unwrap(), "");
+        assert_eq!(params.get("HTTP_HOST").unwrap(), "localhost");
+        assert!(!params.contains_key("HTTP_PROXY"));
         // Verify HTTP_CONTENT_TYPE and HTTP_CONTENT_LENGTH are NOT present
         assert!(params.get("HTTP_CONTENT_TYPE").is_none());
         assert!(params.get("HTTP_CONTENT_LENGTH").is_none());
