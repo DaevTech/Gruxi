@@ -1,8 +1,16 @@
-use std::time::SystemTime;
+use std::{
+    io::{self, SeekFrom},
+    pin::Pin,
+    task::{Context, Poll, ready},
+    time::SystemTime,
+};
 
 use crate::{
     http::{
-        caching::range::{RangeParseResult, build_multipart_body, build_multipart_body_from_parts, format_content_range, get_range_header, parse_range_header, should_process_range},
+        caching::range::{
+            RangeParseResult, coalesce_overlapping_ranges, format_content_range, generate_multipart_boundary, get_range_header, multipart_closing_boundary, multipart_part_header, parse_range_header,
+            should_process_range,
+        },
         request_response::{
             body_error::{BodyError, box_err},
             gruxi_request::GruxiRequest,
@@ -11,16 +19,18 @@ use crate::{
     trace,
 };
 
-use futures::TryStreamExt;
+use futures::{Stream, TryStreamExt, stream};
 use http_body_util::BodyExt;
 use http_body_util::Full;
 use http_body_util::{StreamBody, combinators::BoxBody};
-use hyper::body::{Bytes, Frame};
+use hyper::body::{Body, Bytes, Frame, SizeHint};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt},
 };
 use tokio_util::io::ReaderStream;
+
+const FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
 pub struct FileEntry {
     pub meta: FileMeta,
@@ -87,8 +97,7 @@ impl FileEntry {
                 None
             }
             RangeParseResult::Ranges(ranges) => {
-                // Resolve all ranges against content length
-                let resolved_ranges: Vec<(u64, u64)> = ranges.iter().filter_map(|r| r.resolve(content_length)).collect();
+                let resolved_ranges = coalesce_overlapping_ranges(ranges.iter().filter_map(|range| range.resolve(content_length)).enumerate().collect());
 
                 if resolved_ranges.is_empty() {
                     // No satisfiable ranges - this will be handled by the caller with 416 response
@@ -98,113 +107,83 @@ impl FileEntry {
                 }
 
                 if resolved_ranges.len() == 1 {
-                    // Single range - use optimized path that avoids reading entire file
                     let (start, end) = resolved_ranges[0];
                     Some(self.get_single_range_content(start, end).await)
                 } else {
-                    // Multiple ranges - need to build multipart response
-                    // For cached content, use zero-copy slicing; for uncached, read efficiently
                     Some(self.get_multipart_range_content(&resolved_ranges).await)
                 }
             }
         }
     }
 
-    /// Get content for a single range request - optimized to avoid reading entire file
     async fn get_single_range_content(&self, start: u64, end: u64) -> (BoxBody<Bytes, BodyError>, ContentResult) {
-        let content_length = self.meta.length;
-        let content_range = format_content_range(start, end, content_length);
-
-        // If content is cached, slice directly without copying
-        if let Some(raw_content) = &self.content.raw {
-            let start_idx = start as usize;
-            let end_idx = (end + 1) as usize;
-            let end_idx = end_idx.min(raw_content.len());
-
-            if start_idx < raw_content.len() {
-                // Use Bytes::slice for zero-copy
-                let range_bytes = raw_content.slice(start_idx..end_idx);
-                let full_body = Full::new(range_bytes).map_err(|never| -> BodyError { match never {} });
-                return (BoxBody::new(full_body), ContentResult::SingleRange { content_range });
-            }
-        }
-
-        // For uncached files, seek and read only the needed bytes
-        let range_length = end - start + 1;
-        match File::open(&self.meta.file_path).await {
-            Ok(mut file) => {
-                // Seek to start position
-                if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
-                    trace!("Failed to seek file {} for range: {}", self.meta.file_path, e);
-                    return (empty_body(), ContentResult::Error);
-                }
-
-                // Read only the range
-                let mut buffer = vec![0u8; range_length as usize];
-                match file.read_exact(&mut buffer).await {
-                    Ok(_) => {
-                        let range_bytes = Bytes::from(buffer);
-                        let full_body = Full::new(range_bytes).map_err(|never| -> BodyError { match never {} });
-                        (BoxBody::new(full_body), ContentResult::SingleRange { content_range })
-                    }
-                    Err(e) => {
-                        trace!("Failed to read range from file {}: {}", self.meta.file_path, e);
-                        (empty_body(), ContentResult::Error)
-                    }
-                }
-            }
-            Err(e) => {
-                trace!("Failed to open file {} for range: {}", self.meta.file_path, e);
-                (empty_body(), ContentResult::Error)
-            }
-        }
+        let content_range = format_content_range(start, end, self.meta.length);
+        self.stream_ranges(vec![RangeSegment::Range { start, length: end - start + 1 }], ContentResult::SingleRange { content_range })
+            .await
     }
 
-    /// Get content for multiple range requests - builds multipart response
     async fn get_multipart_range_content(&self, resolved_ranges: &[(u64, u64)]) -> (BoxBody<Bytes, BodyError>, ContentResult) {
-        let content_length = self.meta.length;
+        let boundary = generate_multipart_boundary();
+        let mut segments = Vec::with_capacity(resolved_ranges.len() * 3 + 1);
+        for &(start, end) in resolved_ranges {
+            let header = multipart_part_header(&boundary, &self.meta.mime_type, start, end, self.meta.length);
+            segments.push(RangeSegment::Framing(Bytes::from(header)));
+            segments.push(RangeSegment::Range { start, length: end - start + 1 });
+            segments.push(RangeSegment::Framing(Bytes::from_static(b"\r\n")));
+        }
+        segments.push(RangeSegment::Framing(Bytes::from(multipart_closing_boundary(&boundary))));
 
-        // If content is cached, use zero-copy slicing for multipart
-        if let Some(raw_content) = &self.content.raw {
-            let (body_bytes, content_type) = build_multipart_body(resolved_ranges, raw_content.as_ref(), &self.meta.mime_type, content_length);
-            trace!("Serving {} ranges as multipart from cache", resolved_ranges.len());
-            let full_body = Full::new(body_bytes).map_err(|never| -> BodyError { match never {} });
-            return (BoxBody::new(full_body), ContentResult::MultipartRange { content_type });
+        let content_type = format!("multipart/byteranges; boundary={boundary}");
+        self.stream_ranges(segments, ContentResult::MultipartRange { content_type }).await
+    }
+
+    async fn stream_ranges(&self, segments: Vec<RangeSegment>, result: ContentResult) -> (BoxBody<Bytes, BodyError>, ContentResult) {
+        let Some(length) = segments.iter().try_fold(0u64, |total, segment| total.checked_add(segment.len())) else {
+            trace!("Range response length overflow for {}", self.meta.file_path);
+            return (empty_body(), ContentResult::Error);
+        };
+
+        if let Some(raw) = &self.content.raw
+            && raw.len() as u64 >= self.meta.length
+        {
+            let raw = raw.clone();
+            let chunks = stream::iter(segments.into_iter().map(move |segment| {
+                let bytes = match segment {
+                    RangeSegment::Framing(bytes) => bytes,
+                    RangeSegment::Range { start, length } => raw.slice(start as usize..(start + length) as usize),
+                };
+                Ok(bytes)
+            }));
+            return (RangeBody::boxed(chunks, length), result);
         }
 
-        // For uncached files, read each range separately and build multipart
-        let mut range_contents: Vec<Vec<u8>> = Vec::with_capacity(resolved_ranges.len());
-
-        match File::open(&self.meta.file_path).await {
-            Ok(mut file) => {
-                for &(start, end) in resolved_ranges {
-                    let range_length = (end - start + 1) as usize;
-
-                    if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
-                        trace!("Failed to seek file {} for multipart range: {}", self.meta.file_path, e);
-                        return (empty_body(), ContentResult::Error);
-                    }
-
-                    let mut buffer = vec![0u8; range_length];
-                    if let Err(e) = file.read_exact(&mut buffer).await {
-                        trace!("Failed to read multipart range from file {}: {}", self.meta.file_path, e);
-                        return (empty_body(), ContentResult::Error);
-                    }
-                    range_contents.push(buffer);
-                }
-            }
-            Err(e) => {
-                trace!("Failed to open file {} for multipart ranges: {}", self.meta.file_path, e);
+        let file = match File::open(&self.meta.file_path).await {
+            Ok(file) => file,
+            Err(error) => {
+                trace!("Failed to open file {} for range response: {}", self.meta.file_path, error);
                 return (empty_body(), ContentResult::Error);
             }
-        }
+        };
 
-        // Build multipart body from the collected ranges
-        let (body_bytes, content_type) = build_multipart_body_from_parts(resolved_ranges, &range_contents, &self.meta.mime_type, content_length);
+        let chunks = stream::try_unfold((file, segments.into_iter(), 0u64), |(mut file, mut segments, mut remaining)| async move {
+            if remaining == 0 {
+                match segments.next() {
+                    Some(RangeSegment::Framing(bytes)) => return Ok(Some((bytes, (file, segments, remaining)))),
+                    Some(RangeSegment::Range { start, length }) => {
+                        file.seek(SeekFrom::Start(start)).await?;
+                        remaining = length;
+                    }
+                    None => return Ok(None),
+                }
+            }
 
-        trace!("Serving {} ranges as multipart from disk", resolved_ranges.len());
-        let full_body = Full::new(body_bytes).map_err(|never| -> BodyError { match never {} });
-        (BoxBody::new(full_body), ContentResult::MultipartRange { content_type })
+            let chunk_size = remaining.min(FILE_STREAM_CHUNK_SIZE as u64) as usize;
+            let mut chunk = vec![0; chunk_size];
+            // Report a truncated file as a body error instead of ending the part early.
+            file.read_exact(&mut chunk).await?;
+            Ok(Some((Bytes::from(chunk), (file, segments, remaining - chunk_size as u64))))
+        });
+        (RangeBody::boxed(chunks, length), result)
     }
 
     /// Get the full content stream
@@ -242,7 +221,7 @@ impl FileEntry {
                 }
             };
 
-            let stream = ReaderStream::with_capacity(file, 64 * 1024).map_ok(Frame::data);
+            let stream = ReaderStream::with_capacity(file, FILE_STREAM_CHUNK_SIZE).map_ok(Frame::data);
             let streambody = http_body_util::BodyExt::map_err(StreamBody::new(stream), box_err);
             return (
                 BoxBody::new(streambody),
@@ -288,6 +267,181 @@ impl FileEntry {
     }
 }
 
+enum RangeSegment {
+    Framing(Bytes),
+    Range { start: u64, length: u64 },
+}
+
+impl RangeSegment {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Framing(bytes) => bytes.len() as u64,
+            Self::Range { length, .. } => *length,
+        }
+    }
+}
+
+// The known remaining length lets Hyper frame streamed ranges with Content-Length.
+struct RangeBody<S> {
+    chunks: Pin<Box<S>>,
+    remaining: u64,
+}
+
+impl<S: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static> RangeBody<S> {
+    fn boxed(chunks: S, remaining: u64) -> BoxBody<Bytes, BodyError> {
+        BoxBody::new(Self { chunks: Box::pin(chunks), remaining })
+    }
+}
+
+impl<S: Stream<Item = io::Result<Bytes>>> Body for RangeBody<S> {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+        let frame = ready!(self.chunks.as_mut().poll_next(cx)).map(|chunk| {
+            chunk.map_err(box_err).map(|bytes| {
+                self.remaining -= bytes.len() as u64;
+                Frame::data(bytes)
+            })
+        });
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+}
+
 fn empty_body() -> BoxBody<Bytes, BodyError> {
     BoxBody::new(Full::new(Bytes::new()).map_err(|never| -> BodyError { match never {} }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{convert::Infallible, sync::Arc, time::Duration};
+
+    use http_body_util::Empty;
+    use hyper_util::rt::TokioIo;
+
+    use super::*;
+    use crate::http::request_response::gruxi_response::GruxiResponse;
+
+    fn file_entry(length: u64, raw: Option<Bytes>) -> FileEntry {
+        FileEntry {
+            meta: FileMeta {
+                file_path: std::env::temp_dir().join(format!("gruxi-range-{}", uuid::Uuid::new_v4())).to_string_lossy().into_owned(),
+                is_directory: false,
+                exists: true,
+                length,
+                mime_type: "text/plain".to_string(),
+                last_modified: SystemTime::UNIX_EPOCH,
+                etag_header: None,
+                last_modified_header: None,
+                expires_header: None,
+                cache_control_header: None,
+            },
+            content: ContentCache { raw, gzip: None },
+        }
+    }
+
+    #[tokio::test]
+    async fn single_disk_range_is_chunked_and_has_an_exact_length() {
+        let length = FILE_STREAM_CHUNK_SIZE as u64 + 7;
+        let content = [b"prefix".as_slice(), &vec![b'a'; length as usize], b"suffix"].concat();
+        let entry = file_entry(content.len() as u64, None);
+        tokio::fs::write(&entry.meta.file_path, &content).await.unwrap();
+
+        let (mut body, result) = entry.handle_range_request(&format!("bytes=6-{}", 6 + length - 1)).await.unwrap();
+        assert!(matches!(result, ContentResult::SingleRange { .. }));
+        assert_eq!(body.size_hint().exact(), Some(length));
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first, content[6..6 + FILE_STREAM_CHUNK_SIZE]);
+        assert_eq!(body.size_hint().exact(), Some(7));
+        assert_eq!(body.collect().await.unwrap().to_bytes(), content[6 + FILE_STREAM_CHUNK_SIZE..6 + length as usize]);
+
+        let entry = Arc::new(entry);
+        let (client, server) = tokio::io::duplex(FILE_STREAM_CHUNK_SIZE);
+        let service_entry = Arc::clone(&entry);
+        let service = hyper::service::service_fn(move |request| {
+            let entry = Arc::clone(&service_entry);
+            async move {
+                let (body, result) = entry.get_content_stream(&mut GruxiRequest::from_hyper(request)).await;
+                assert!(matches!(result, ContentResult::SingleRange { .. }));
+                Ok::<_, Infallible>(GruxiResponse::new_with_body(206, body).into_hyper())
+            }
+        });
+        let server = tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server), service));
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client)).await.unwrap();
+        let client = tokio::spawn(connection);
+        let request = http::Request::builder()
+            .uri("/")
+            .header("Host", "example.com")
+            .header("Connection", "close")
+            .header("Range", format!("bytes=6-{}", 6 + length - 1))
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let response = sender.send_request(request).await.unwrap();
+            assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()[http::header::CONTENT_LENGTH], length.to_string());
+            assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), content[6..6 + length as usize]);
+            client.await.unwrap().unwrap();
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+
+        tokio::fs::remove_file(&entry.meta.file_path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multipart_ranges_preserve_order_framing_and_cached_slices() {
+        let content = Bytes::from_static(b"0123456789");
+        for cached in [false, true] {
+            let entry = file_entry(content.len() as u64, cached.then(|| content.clone()));
+            if !cached {
+                tokio::fs::write(&entry.meta.file_path, &content).await.unwrap();
+            }
+
+            let (mut body, result) = entry.handle_range_request("bytes=7-8,1-2,2-3").await.unwrap();
+            let ContentResult::MultipartRange { content_type } = result else {
+                panic!("expected a multipart response")
+            };
+            let boundary = content_type.strip_prefix("multipart/byteranges; boundary=").unwrap();
+            let first_header = format!("--{boundary}\r\nContent-Type: text/plain\r\nContent-Range: bytes 7-8/10\r\n\r\n");
+            let rest = format!("\r\n--{boundary}\r\nContent-Type: text/plain\r\nContent-Range: bytes 1-3/10\r\n\r\n123\r\n--{boundary}--\r\n");
+            assert_eq!(body.size_hint().exact(), Some((first_header.len() + 2 + rest.len()) as u64));
+            assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), first_header.as_bytes());
+            let first_part = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(first_part, "78");
+            if cached {
+                assert_eq!(first_part.as_ptr(), content.slice(7..9).as_ptr());
+            }
+            assert_eq!(body.collect().await.unwrap().to_bytes(), rest.as_bytes());
+
+            if !cached {
+                tokio::fs::remove_file(&entry.meta.file_path).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_range_reports_unexpected_eof() {
+        let entry = file_entry(10, None);
+        tokio::fs::write(&entry.meta.file_path, b"012").await.unwrap();
+
+        let (body, result) = entry.handle_range_request("bytes=1-7,1-5").await.unwrap();
+        let ContentResult::SingleRange { content_range } = result else {
+            panic!("expected overlapping ranges to coalesce")
+        };
+        assert_eq!(content_range, "bytes 1-7/10");
+        let error = body.collect().await.unwrap_err();
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+
+        tokio::fs::remove_file(&entry.meta.file_path).await.unwrap();
+    }
 }

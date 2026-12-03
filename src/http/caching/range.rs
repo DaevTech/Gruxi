@@ -246,11 +246,40 @@ pub fn format_content_range_unsatisfiable(complete_length: u64) -> String {
     format!("bytes */{}", complete_length)
 }
 
+pub(crate) fn coalesce_overlapping_ranges(mut ranges: Vec<(usize, (u64, u64))>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable_by_key(|&(_, (start, _))| start);
+
+    let mut merged: Vec<(usize, (u64, u64))> = Vec::with_capacity(ranges.len());
+    for (index, (start, end)) in ranges {
+        if let Some((previous_index, (_, previous_end))) = merged.last_mut()
+            && start <= *previous_end
+        {
+            *previous_end = (*previous_end).max(end);
+            *previous_index = (*previous_index).min(index);
+        } else {
+            merged.push((index, (start, end)));
+        }
+    }
+
+    // Keep disjoint parts in request order, using the earliest request index for merged parts.
+    merged.sort_unstable_by_key(|&(index, _)| index);
+    merged.into_iter().map(|(_, range)| range).collect()
+}
+
 /// Generate a multipart boundary string
 pub fn generate_multipart_boundary() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     format!("gruxi_boundary_{:x}", timestamp)
+}
+
+pub(crate) fn multipart_part_header(boundary: &str, content_type: &str, start: u64, end: u64, complete_length: u64) -> String {
+    let content_range = format_content_range(start, end, complete_length);
+    format!("--{boundary}\r\nContent-Type: {content_type}\r\nContent-Range: {content_range}\r\n\r\n")
+}
+
+pub(crate) fn multipart_closing_boundary(boundary: &str) -> String {
+    format!("--{boundary}--\r\n")
 }
 
 /// Build a multipart/byteranges body for multiple ranges
@@ -265,24 +294,7 @@ pub fn build_multipart_body(
     let mut body = Vec::new();
 
     for (start, end) in ranges {
-        // Boundary delimiter
-        body.extend_from_slice(b"--");
-        body.extend_from_slice(boundary.as_bytes());
-        body.extend_from_slice(b"\r\n");
-
-        // Content-Type header for this part
-        body.extend_from_slice(b"Content-Type: ");
-        body.extend_from_slice(content_type.as_bytes());
-        body.extend_from_slice(b"\r\n");
-
-        // Content-Range header for this part
-        body.extend_from_slice(b"Content-Range: ");
-        let range_header = format_content_range(*start, *end, complete_length);
-        body.extend_from_slice(range_header.as_bytes());
-        body.extend_from_slice(b"\r\n");
-
-        // Empty line before content
-        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(multipart_part_header(&boundary, content_type, *start, *end, complete_length).as_bytes());
 
         // The actual content for this range
         let range_start = *start as usize;
@@ -293,10 +305,7 @@ pub fn build_multipart_body(
         body.extend_from_slice(b"\r\n");
     }
 
-    // Final boundary delimiter
-    body.extend_from_slice(b"--");
-    body.extend_from_slice(boundary.as_bytes());
-    body.extend_from_slice(b"--\r\n");
+    body.extend_from_slice(multipart_closing_boundary(&boundary).as_bytes());
 
     let content_type_header = format!("multipart/byteranges; boundary={}", boundary);
     (Bytes::from(body), content_type_header)
@@ -315,24 +324,7 @@ pub fn build_multipart_body_from_parts(
     let mut body = Vec::new();
 
     for (i, (start, end)) in ranges.iter().enumerate() {
-        // Boundary delimiter
-        body.extend_from_slice(b"--");
-        body.extend_from_slice(boundary.as_bytes());
-        body.extend_from_slice(b"\r\n");
-
-        // Content-Type header for this part
-        body.extend_from_slice(b"Content-Type: ");
-        body.extend_from_slice(content_type.as_bytes());
-        body.extend_from_slice(b"\r\n");
-
-        // Content-Range header for this part
-        body.extend_from_slice(b"Content-Range: ");
-        let range_header = format_content_range(*start, *end, complete_length);
-        body.extend_from_slice(range_header.as_bytes());
-        body.extend_from_slice(b"\r\n");
-
-        // Empty line before content
-        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(multipart_part_header(&boundary, content_type, *start, *end, complete_length).as_bytes());
 
         // The actual content for this range (from pre-read parts)
         if let Some(part) = parts.get(i) {
@@ -341,10 +333,7 @@ pub fn build_multipart_body_from_parts(
         body.extend_from_slice(b"\r\n");
     }
 
-    // Final boundary delimiter
-    body.extend_from_slice(b"--");
-    body.extend_from_slice(boundary.as_bytes());
-    body.extend_from_slice(b"--\r\n");
+    body.extend_from_slice(multipart_closing_boundary(&boundary).as_bytes());
 
     let content_type_header = format!("multipart/byteranges; boundary={}", boundary);
     (Bytes::from(body), content_type_header)

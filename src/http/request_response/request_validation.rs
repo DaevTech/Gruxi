@@ -44,7 +44,7 @@ pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Bindin
 
     // Protect our server from overly large bodies
     let max_body_size = core_config.server_settings.max_body_size;
-    if max_body_size > 0 && (http_method == "POST" || http_method == "PUT") {
+    if max_body_size > 0 {
         // Check Content-Length header if present
         if let Some(content_length_header) = gruxi_request.get_headers().get("Content-Length")
             && let Ok(content_length_str) = content_length_header.to_str()
@@ -57,7 +57,7 @@ pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Bindin
 
         // Also check the expected body size
         if gruxi_request.get_body_size() > max_body_size {
-            debug!("Payload too large for request based on actual body size: {:?}", gruxi_request);
+            debug!("Payload too large for request based on expected body size: {:?}", gruxi_request);
             return Err(GruxiResponse::new_empty_with_status(hyper::StatusCode::PAYLOAD_TOO_LARGE.as_u16()));
         }
     }
@@ -87,6 +87,13 @@ pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Bindin
         return Err(resp);
     }
 
+    if max_body_size > 0
+        && let Err(status) = gruxi_request.buffer_unknown_length_body(max_body_size).await
+    {
+        debug!("Failed to validate request body ({}): {:?}", status, gruxi_request);
+        return Err(GruxiResponse::new_empty_with_status(status.as_u16()));
+    }
+
     Ok(())
 }
 
@@ -96,6 +103,22 @@ mod tests {
     use hyper::body::Bytes;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_patch_body_declared_over_limit() {
+        let max_body_size = get_configuration_manager().get_core().load().server_settings.max_body_size;
+        let raw_request = Request::builder()
+            .method("PATCH")
+            .uri("/")
+            .header("Host", "example.com")
+            .header("Content-Length", max_body_size + 1)
+            .body(Bytes::new())
+            .unwrap();
+        let mut request = GruxiRequest::new(raw_request);
+
+        let response = validate_request(&mut request, &Binding::new(), &Site::new()).await.unwrap_err();
+        assert_eq!(response.get_status(), hyper::StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_force_tls_redirect() {

@@ -1,12 +1,11 @@
 use http::HeaderValue;
 use http::header::HOST;
 use http::request::Parts;
-use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
-use hyper::HeaderMap;
-use hyper::Request;
-use hyper::body::Body;
-use hyper::body::Bytes;
+use http_body_util::{BodyExt, LengthLimitError, Limited, StreamBody};
+use hyper::body::{Body, Bytes, Frame, Incoming};
+use hyper::{HeaderMap, Request, StatusCode};
+use std::fmt;
 use std::mem;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,15 +14,29 @@ use tokio::sync::Semaphore;
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::GruxiErrorKind;
 use crate::error::gruxi_error_enums::GruxiRequestError;
-use crate::http::request_response::gruxi_body::GruxiBody;
 use crate::http::request_response::gruxi_request_processor_data::GruxiRequestProcessorData;
+
+enum RequestBody {
+    Buffered(Bytes),
+    Incoming(Incoming),
+    Collected { bytes: Bytes, trailers: Option<HeaderMap> },
+}
+
+impl fmt::Debug for RequestBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Buffered(bytes) | Self::Collected { bytes, .. } => write!(f, "RequestBody::Buffered(len={})", bytes.len()),
+            Self::Incoming(_) => f.write_str("RequestBody::Incoming(..)"),
+        }
+    }
+}
 
 // Wrapper around hyper Request to add calculated data and serve as a request in Gruxi
 #[derive(Debug)]
 pub struct GruxiRequest {
     // Parts of the original request
     parts: Parts,
-    body: GruxiBody,
+    body: RequestBody,
     // Additional computed request data, primarily derived from request data
     data: GruxiRequestData,
     // Optional connection semaphore for limiting concurrent requests, such as towards PHP
@@ -67,7 +80,7 @@ impl GruxiRequest {
 
         Self {
             parts,
-            body: GruxiBody::Buffered(body),
+            body: RequestBody::Buffered(body),
             data,
             connection_semaphore: None,
             upgrade_future,
@@ -80,7 +93,7 @@ impl GruxiRequest {
         let body_size_hint = hyper_request.body().size_hint().upper().unwrap_or(0);
 
         let (mut parts, body) = hyper_request.into_parts();
-        let body = GruxiBody::Streaming(body);
+        let body = RequestBody::Incoming(body);
 
         // Check if this request has the Upgrade header - if so, we need to extract the upgrade extensions
         let upgrade_future = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
@@ -269,19 +282,31 @@ impl GruxiRequest {
         };
         after_host.strip_prefix(':')?.parse().ok()
     }
-    // Returns the full body bytes. Beware this consumes the internal body bytes
+    pub(super) async fn buffer_unknown_length_body(&mut self, max_body_size: u64) -> Result<(), StatusCode> {
+        // Hyper enforces its known framing lengths. Unknown-length bodies must be read
+        // before dispatch so an oversized body can be rejected without reaching a handler.
+        if let RequestBody::Incoming(body) = &mut self.body
+            && body.size_hint().upper().is_none()
+        {
+            let limit = usize::try_from(max_body_size).unwrap_or(usize::MAX);
+            let collected = Limited::new(body, limit)
+                .collect()
+                .await
+                .map_err(|err| if err.is::<LengthLimitError>() { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST })?;
+            let trailers = collected.trailers().cloned();
+            let bytes = collected.to_bytes();
+            self.data.body_size_hint = bytes.len() as u64;
+            self.body = RequestBody::Collected { bytes, trailers };
+        }
+        Ok(())
+    }
+
+    // Returns the full body bytes, consuming the stream if the body was not already buffered.
     pub async fn get_body_bytes(&mut self) -> Bytes {
         match &mut self.body {
-            GruxiBody::Buffered(bytes) => bytes.clone(),
-            GruxiBody::Streaming(incoming_body) => {
+            RequestBody::Buffered(bytes) | RequestBody::Collected { bytes, .. } => bytes.clone(),
+            RequestBody::Incoming(incoming_body) => {
                 let body = incoming_body.collect().await;
-                match body {
-                    Ok(bytes) => bytes.to_bytes(),
-                    Err(_) => Bytes::new(),
-                }
-            }
-            GruxiBody::StreamingBoxed(boxed_body) => {
-                let body = boxed_body.collect().await;
                 match body {
                     Ok(bytes) => bytes.to_bytes(),
                     Err(_) => Bytes::new(),
@@ -291,16 +316,20 @@ impl GruxiRequest {
     }
 
     pub fn get_streaming_http_request(&mut self) -> Result<Request<BoxBody<Bytes, hyper::Error>>, GruxiError> {
-        match mem::replace(&mut self.body, GruxiBody::Buffered(Bytes::new())) {
-            GruxiBody::Streaming(incoming_body) => {
-                let request = Request::from_parts(self.parts.clone(), incoming_body.boxed());
-                Ok(request)
+        let body = match mem::replace(&mut self.body, RequestBody::Buffered(Bytes::new())) {
+            RequestBody::Incoming(incoming_body) => incoming_body.boxed(),
+            RequestBody::Collected { bytes, trailers } => {
+                // Keep the size hint unknown on replay so HTTP/1.1 can forward trailers.
+                let data = (!bytes.is_empty()).then_some(Frame::data(bytes));
+                let frames = data.into_iter().chain(trailers.map(Frame::trailers)).map(Ok);
+                StreamBody::new(futures::stream::iter(frames)).boxed()
             }
             other => {
                 self.body = other;
-                Err(GruxiError::new_with_kind_only(GruxiErrorKind::GruxiRequest(GruxiRequestError::GetStreamingBodyError)))
+                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::GruxiRequest(GruxiRequestError::GetStreamingBodyError)));
             }
-        }
+        };
+        Ok(Request::from_parts(self.parts.clone(), body))
     }
 
     pub fn take_upgrade(&mut self) -> Option<hyper::upgrade::OnUpgrade> {
@@ -424,8 +453,55 @@ impl GruxiRequest {
 
 #[cfg(test)]
 mod tests {
+    use std::{convert::Infallible, time::Duration};
+
+    use http_body_util::Empty;
+    use hyper_util::rt::TokioIo;
+
     use super::*;
-    use hyper::Request;
+
+    #[tokio::test]
+    async fn test_unknown_length_body_limit_and_replay() {
+        for (limit, expected_status) in [(5, StatusCode::PAYLOAD_TOO_LARGE), (6, StatusCode::OK)] {
+            let (client, server) = tokio::io::duplex(1024);
+            let service = hyper::service::service_fn(move |request| async move {
+                let mut request = GruxiRequest::from_hyper(request);
+                assert_eq!(request.get_body_size(), 0);
+
+                let status = match request.buffer_unknown_length_body(limit).await {
+                    Err(status) => status,
+                    Ok(()) => {
+                        assert_eq!(request.get_body_size(), 6);
+                        assert_eq!(request.get_body_bytes().await, Bytes::from_static(b"abcdef"));
+                        let replay = request.get_streaming_http_request().unwrap().into_body().collect().await.unwrap();
+                        assert_eq!(replay.trailers().unwrap()["x-upload-result"], "ok");
+                        assert_eq!(replay.to_bytes(), Bytes::from_static(b"abcdef"));
+                        StatusCode::OK
+                    }
+                };
+                Ok::<_, Infallible>(http::Response::builder().status(status).body(Empty::<Bytes>::new()).unwrap())
+            });
+            let server = tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server), service));
+            let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client)).await.unwrap();
+            let client = tokio::spawn(connection);
+
+            let mut trailers = HeaderMap::new();
+            trailers.insert("x-upload-result", HeaderValue::from_static("ok"));
+            let frames = [Frame::data(Bytes::from_static(b"abc")), Frame::data(Bytes::from_static(b"def")), Frame::trailers(trailers)];
+            let request = Request::builder()
+                .method("PATCH")
+                .uri("/")
+                .header("Host", "example.com")
+                .header("Connection", "close")
+                .header("Trailer", "X-Upload-Result")
+                .body(StreamBody::new(futures::stream::iter(frames.map(Ok::<_, Infallible>))))
+                .unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(2), sender.send_request(request)).await.unwrap().unwrap();
+            assert_eq!(response.status(), expected_status);
+            client.await.unwrap().unwrap();
+            server.await.unwrap().unwrap();
+        }
+    }
 
     fn make_request_with_accept_encoding(value: &str) -> GruxiRequest {
         let req = Request::builder().uri("http://localhost/").header("Accept-Encoding", value).body(Bytes::new()).unwrap();
