@@ -1,11 +1,14 @@
 use http::HeaderValue;
 use std::{
+    fs::{File, Metadata},
+    io::{self, Read},
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
 
 use crate::{
     compression::{compression_policy::CompressionPolicy, response_compression::compress_content},
+    config::core::Core,
     file::file_entry::{ContentCache, FileEntry, FileMeta},
     http::caching::etag::etag_strong_from_metadata,
     runtime::configuration_manager::get_configuration_manager,
@@ -18,12 +21,13 @@ use arc_swap::{ArcSwap, Guard};
 use dashmap::DashMap;
 use hyper::body::Bytes;
 use moka::future::Cache;
+use tokio::sync::OnceCell;
 
 pub const CACHE_404_MAX_SIZE: u64 = 10000; // Max size of cache is currently hardcoded, but we may need to let it scale with X sites in some clever way, instead of global max
 
 pub struct FileReaderCache {
-    // Normal content cache
-    cache: Cache<String, Arc<FileEntry>>,
+    // Metadata and its lazily loaded content share one cache entry and expiration.
+    cache: Cache<String, Arc<CachedFile>>,
 
     // 404 cache
     cache_404: Cache<String, ()>,
@@ -47,10 +51,28 @@ pub struct FileReaderCache {
     cache_control_header_cache: DashMap<String, HeaderValue>,
 }
 
+struct CachedFile {
+    metadata: Arc<FileEntry>,
+    loaded: OnceCell<Arc<FileEntry>>,
+}
+
+impl CachedFile {
+    fn new(metadata: Arc<FileEntry>) -> Self {
+        Self { metadata, loaded: OnceCell::new() }
+    }
+
+    fn entry(&self) -> Arc<FileEntry> {
+        self.loaded.get().unwrap_or(&self.metadata).clone()
+    }
+}
+
 impl FileReaderCache {
     pub fn new() -> Self {
         let core_config = get_configuration_manager().get_core().load();
+        Self::from_config(&core_config)
+    }
 
+    fn from_config(core_config: &Core) -> Self {
         // Get some data from file cache config
         let file_cache_config = &core_config.file_cache;
         let is_caching_enabled = file_cache_config.is_enabled;
@@ -163,11 +185,16 @@ impl FileReaderCache {
     pub async fn get_file_metadata(&self, file_path: &str) -> Arc<FileEntry> {
         if self.is_caching_enabled {
             if let Some(entry) = self.cache.get(file_path).await {
-                return entry;
+                return entry.entry();
             }
             if self.cache_404.get(file_path).await.is_some() {
                 return self.get_empty_file_with_path(file_path);
             }
+            return self
+                .cache
+                .optionally_get_with_by_ref(file_path, async { self.get_fresh_metadata(file_path).await.map(|metadata| Arc::new(CachedFile::new(metadata))) })
+                .await
+                .map_or_else(|| self.get_empty_file_with_path(file_path), |entry| entry.entry());
         } else if let Some(cache) = &self.cache_short_lived
             && let Some(entry) = cache.get(file_path).await
         {
@@ -178,39 +205,30 @@ impl FileReaderCache {
     }
 
     pub async fn load_file_content(&self, entry: Arc<FileEntry>) -> Arc<FileEntry> {
-        if !entry.meta.exists || entry.content.raw.is_some() {
+        if !entry.meta.exists || entry.meta.is_directory || entry.meta.length > self.max_file_size || entry.content.raw.is_some() {
             return entry;
         }
 
         let file_path = &entry.meta.file_path;
-        let cache = if self.is_caching_enabled {
-            &self.cache
+        if self.is_caching_enabled {
+            if let Some(cached) = self.cache.get(file_path).await {
+                return match cached.loaded.get_or_try_init(|| self.read_file_content(&cached.metadata)).await {
+                    Ok(loaded) => loaded.clone(),
+                    Err(_) => cached.entry(),
+                };
+            }
         } else if let Some(cache) = &self.cache_short_lived
-            && !entry.meta.is_directory
-            && entry.meta.length <= self.max_file_size
             && ACCESS_COUNTERS.file_access_counter.record_access(file_path)
         {
-            cache
-        } else {
-            return entry;
-        };
-
-        cache
-            .get_with_by_ref(file_path, async {
-                let mut file_entry = FileEntry {
-                    meta: entry.meta.clone(),
-                    content: ContentCache { raw: None, gzip: None },
-                };
-                self.populate_file_entry_with_content(&mut file_entry).await;
-                Arc::new(file_entry)
-            })
-            .await
+            return cache.optionally_get_with_by_ref(file_path, async { self.read_file_content(&entry).await.ok() }).await.unwrap_or(entry);
+        }
+        entry
     }
 
     async fn get_fresh_metadata(&self, file_path: &str) -> Option<Arc<FileEntry>> {
         let metadata_result = tokio::fs::metadata(file_path).await;
-        let (length, is_directory, last_modified) = match metadata_result {
-            Ok(metadata) => (metadata.len(), metadata.is_dir(), metadata.modified().unwrap_or(SystemTime::now())),
+        let metadata = match metadata_result {
+            Ok(metadata) => metadata,
             Err(_) => {
                 // If file doesn't exist, we add to 404 cache and return an empty result, to avoid unnecessary disk reads for non-existent files in the future
                 if self.is_caching_enabled {
@@ -219,6 +237,16 @@ impl FileReaderCache {
                 return None;
             }
         };
+
+        Some(Arc::new(FileEntry {
+            meta: self.build_file_meta(file_path, &metadata, metadata.len()),
+            content: ContentCache { raw: None, gzip: None },
+        }))
+    }
+
+    fn build_file_meta(&self, file_path: &str, metadata: &Metadata, length: u64) -> FileMeta {
+        let is_directory = metadata.is_dir();
+        let last_modified = metadata.modified().unwrap_or_else(|_| SystemTime::now());
 
         // Determine MIME type, if we have a file
         let mut mime_type = String::new();
@@ -254,49 +282,76 @@ impl FileReaderCache {
         // Cache control header if enabled
         let cache_control_header_value = self.get_cache_control_header(&mime_type);
 
-        let file_entry = FileEntry {
-            meta: FileMeta {
-                file_path: file_path.to_string(),
-                is_directory,
-                exists: true,
-                length,
-                mime_type: HeaderValue::try_from(mime_type).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-                last_modified,
-                etag_header,
-                last_modified_header: last_modified_header_value,
-                expires_header: expires_header_value,
-                cache_control_header: cache_control_header_value,
-            },
-            content: ContentCache { raw: None, gzip: None },
-        };
-
-        Some(Arc::new(file_entry))
+        FileMeta {
+            file_path: file_path.to_string(),
+            is_directory,
+            exists: true,
+            length,
+            mime_type: HeaderValue::try_from(mime_type).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+            last_modified,
+            etag_header,
+            last_modified_header: last_modified_header_value,
+            expires_header: expires_header_value,
+            cache_control_header: cache_control_header_value,
+        }
     }
 
-    async fn populate_file_entry_with_content(&self, file_entry: &mut FileEntry) {
-        if !file_entry.meta.is_directory && file_entry.meta.length <= self.max_file_size {
-            match tokio::fs::read(&file_entry.meta.file_path).await {
-                Ok(file_bytes) => {
-                    file_entry.content.raw = Some(Bytes::from(file_bytes));
+    async fn read_file_content(&self, entry: &FileEntry) -> io::Result<Arc<FileEntry>> {
+        let file_path = entry.meta.file_path.clone();
+        let max_file_size = self.max_file_size;
+        // The metadata-only lookup may have preceded the first body request by
+        // several seconds. Read the metadata and bytes from the same open file.
+        let result = tokio::task::spawn_blocking(move || {
+            let file = File::open(file_path)?;
+            let mut metadata = file.metadata()?;
+            if metadata.is_dir() {
+                return Err(io::Error::other("File became a directory"));
+            }
+            if metadata.len() > max_file_size {
+                return Ok((metadata, None));
+            }
 
-                    if self.should_compress(file_entry.meta.mime_type.to_str().unwrap_or_default(), file_entry.meta.length) {
-                        let raw_content = file_entry.content.raw.as_ref().unwrap();
-                        match compress_content(raw_content) {
-                            Ok(compressed_bytes) => {
-                                file_entry.content.gzip = Some(Bytes::from(compressed_bytes));
-                            }
-                            Err(e) => {
-                                warn!("Failed to compress file {}: {}", file_entry.meta.file_path, e);
-                            }
-                        }
-                    }
-                    trace!("File content cached for file: {}", file_entry.meta.file_path);
-                }
-                Err(e) => {
-                    trace!("Failed to read file {}: {}", file_entry.meta.file_path, e);
+            let mut reader = file.take(max_file_size.saturating_add(1));
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != metadata.len() {
+                metadata = reader.get_ref().metadata()?;
+            }
+            let raw = (bytes.len() as u64 <= max_file_size).then(|| Bytes::from(bytes));
+            Ok((metadata, raw))
+        })
+        .await
+        .map_err(io::Error::other)?;
+        let (metadata, raw) = result.inspect_err(|error| {
+            trace!("Failed to read file {}: {}", entry.meta.file_path, error);
+        })?;
+
+        let length = raw.as_ref().map_or_else(|| metadata.len(), |bytes| bytes.len() as u64);
+        let meta = if length == entry.meta.length && metadata.modified().is_ok_and(|modified| modified == entry.meta.last_modified) {
+            entry.meta.clone()
+        } else {
+            self.build_file_meta(&entry.meta.file_path, &metadata, length)
+        };
+        let gzip = if let Some(bytes) = &raw
+            && self.should_compress(meta.mime_type.to_str().unwrap_or_default(), meta.length)
+        {
+            match compress_content(bytes) {
+                Ok(compressed_bytes) => Some(Bytes::from(compressed_bytes)),
+                Err(error) => {
+                    warn!("Failed to compress file {}: {}", meta.file_path, error);
+                    None
                 }
             }
+        } else {
+            None
+        };
+        if raw.is_some() {
+            trace!("File content cached for file: {}", meta.file_path);
         }
+        Ok(Arc::new(FileEntry {
+            meta,
+            content: ContentCache { raw, gzip },
+        }))
     }
 
     // Check if a MIME type should be compressed
@@ -352,5 +407,52 @@ pub fn get_file_reader_cache() -> Guard<Arc<FileReaderCache>> {
 pub fn reload_file_reader_cache() {
     if let Some(cache) = FILE_READER_CACHE_SINGLETON.get() {
         cache.store(Arc::new(FileReaderCache::new()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn directory_metadata_is_shared_until_cache_clear() {
+        let directory = std::env::temp_dir().join(format!("gruxi-directory-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.to_str().unwrap();
+        let cache = FileReaderCache::from_config(&Core::new());
+
+        let (first, second) = tokio::join!(cache.get_file_metadata(path), cache.get_file_metadata(path));
+        assert!(first.meta.is_directory);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        std::fs::remove_dir(&directory).unwrap();
+        let warm = cache.get_file_metadata(path).await;
+        assert!(Arc::ptr_eq(&first, &warm));
+
+        cache.clear_cache().await;
+        assert!(!cache.get_file_metadata(path).await.meta.exists);
+    }
+
+    #[tokio::test]
+    async fn deferred_content_load_refreshes_metadata_and_shares_the_result() {
+        let file = std::env::temp_dir().join(format!("gruxi-content-cache-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "old").unwrap();
+        let path = file.to_str().unwrap();
+        let cache = FileReaderCache::from_config(&Core::new());
+
+        let metadata = cache.get_file_metadata(path).await;
+        assert_eq!(metadata.meta.length, 3);
+        assert!(metadata.content.raw.is_none());
+
+        let contents = Bytes::from_static(b"new contents");
+        std::fs::write(&file, &contents).unwrap();
+        let (first, second) = tokio::join!(cache.load_file_content(metadata.clone()), cache.load_file_content(metadata.clone()));
+        std::fs::remove_file(&file).unwrap();
+
+        assert_eq!(first.meta.length, contents.len() as u64);
+        assert_ne!(first.meta.etag_header, metadata.meta.etag_header);
+        assert_eq!(first.content.raw.as_ref(), Some(&contents));
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &cache.get_file_metadata(path).await));
     }
 }

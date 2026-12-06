@@ -160,7 +160,7 @@ const saveConfiguration = async () => {
         });
 
         if (JSON.stringify(originalConfig.value.core) === JSON.stringify(config.value.core)) {
-            successMessage.value = 'Bindings, managed systems, sites, and site associations saved and applied.';
+            successMessage.value = 'Configuration saved and applied.';
             setTimeout(() => { successMessage.value = ''; }, 10000);
             return;
         }
@@ -169,7 +169,7 @@ const saveConfiguration = async () => {
         if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Server did not return the saved core settings');
         originalConfig.value.core = copy(saved);
         config.value.core = saved;
-        successMessage.value = 'Configuration saved. Some settings may require a restart.';
+        successMessage.value = 'Configuration saved and applied.';
         setTimeout(() => { successMessage.value = ''; }, 10000);
     } catch (err) {
         console.error('Config saving error:', err);

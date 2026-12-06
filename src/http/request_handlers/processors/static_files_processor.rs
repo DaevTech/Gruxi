@@ -1,5 +1,5 @@
 use crate::error;
-use crate::file::file_entry::ContentResult;
+use crate::file::file_entry::{ContentResult, FileMeta};
 use crate::file::file_reader_cache::get_file_reader_cache;
 use crate::http::http_util::trailing_slash_check;
 use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
@@ -170,14 +170,22 @@ impl ProcessorTrait for StaticFileProcessor {
         }
 
         // Evaluate preconditions before loading content or selecting a range.
-        if let Some(etag) = file_data.meta.etag_header.as_ref() {
-            let mut response = GruxiResponse::new_empty_with_status(200);
-            if handle_conditional_headers(gruxi_request, &mut response, etag, &file_data.meta.last_modified, file_data.meta.last_modified_header.as_ref()) {
-                return Ok(response);
-            }
+        if let Some(response) = conditional_response(gruxi_request, &file_data.meta) {
+            return Ok(response);
         }
 
-        let file_data = file_reader_cache.load_file_content(file_data).await;
+        let file_data = if file_data.content.raw.is_some() {
+            file_data
+        } else {
+            let loaded = file_reader_cache.load_file_content(file_data.clone()).await;
+            // A deferred read may find a newer version than the cached metadata.
+            if (loaded.meta.etag_header != file_data.meta.etag_header || loaded.meta.last_modified != file_data.meta.last_modified)
+                && let Some(response) = conditional_response(gruxi_request, &loaded.meta)
+            {
+                return Ok(response);
+            }
+            loaded
+        };
         // Get a stream of the file content, based on the accept-encoding header and range requests
         let (stream, content_result) = file_data.get_content_stream(gruxi_request).await;
 
@@ -270,6 +278,12 @@ fn static_file_not_found() -> GruxiError {
     GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound))
 }
 
+fn conditional_response(request: &GruxiRequest, meta: &FileMeta) -> Option<GruxiResponse> {
+    let etag = meta.etag_header.as_ref()?;
+    let mut response = GruxiResponse::new_empty_with_status(200);
+    handle_conditional_headers(request, &mut response, etag, &meta.last_modified, meta.last_modified_header.as_ref()).then_some(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +344,32 @@ mod tests {
         assert!(cache.get_file_metadata(file_path).await.content.raw.is_none());
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_if_match_fails_when_deferred_content_has_changed() {
+        let dir = std::env::temp_dir().join(format!("gruxi-static-stale-validator-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("index.html");
+        std::fs::write(&file, "old").unwrap();
+
+        let mut processor = StaticFileProcessor::new(dir.to_string_lossy().to_string(), vec!["index.html".into()]);
+        processor.initialize();
+        let site = Site::new();
+        let binding = test_binding_runtime();
+        let processors = ProcessorManager::from_site(&site);
+        let request = hyper::Request::builder().uri("/").header(hyper::header::IF_NONE_MATCH, "*").body(Bytes::new()).unwrap();
+        let response = processor.handle_request(&mut GruxiRequest::new(request), &site, &binding, &processors).await.unwrap();
+        assert_eq!(response.get_status(), 304);
+        let etag = &response.headers()[hyper::header::ETAG];
+
+        std::fs::write(&file, "new content").unwrap();
+        let request = hyper::Request::builder().uri("/").header(hyper::header::IF_MATCH, etag).body(Bytes::new()).unwrap();
+        let response = processor.handle_request(&mut GruxiRequest::new(request), &site, &binding, &processors).await.unwrap();
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        assert_eq!(response.get_status(), 412);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
