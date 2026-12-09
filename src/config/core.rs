@@ -1,11 +1,9 @@
-use crate::config::caching::Caching;
 use crate::config::gzip::Gzip;
-use crate::config::http_caching::HttpCaching;
 use crate::config::logging::Logging;
 use crate::config::server_settings::ServerSettings;
 use crate::config::telemetry::Telemetry;
 use crate::config::tls_settings::TlsSettings;
-use crate::config::{admin_portal::AdminPortal, file_cache::FileCache};
+use crate::config::admin_portal::AdminPortal;
 use crate::core::database_connection::get_database_connection;
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{DatabaseError, GruxiErrorKind};
@@ -15,28 +13,22 @@ use sqlite::Connection;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Core {
-    pub caching: Caching,
-    pub file_cache: FileCache,
     pub gzip: Gzip,
     pub server_settings: ServerSettings,
     pub admin_portal: AdminPortal,
     pub telemetry: Telemetry,
     pub tls_settings: TlsSettings,
-    pub http_caching: HttpCaching,
     pub logging: Logging,
 }
 
 impl Core {
     pub fn new() -> Self {
         Self {
-            caching: Caching::new(),
-            file_cache: FileCache::new(),
             gzip: Gzip::new(),
             server_settings: ServerSettings::new(),
             admin_portal: AdminPortal::new(),
             telemetry: Telemetry::new(),
             tls_settings: TlsSettings::new(),
-            http_caching: HttpCaching::new(),
             logging: Logging::new(),
         }
 
@@ -63,27 +55,6 @@ impl Core {
 
         for (key, value) in data {
             match key.as_str() {
-                // Caching
-                "caching_is_short_lived_caches_allowed" => {
-                    core.caching.is_short_lived_caches_allowed = value.parse::<bool>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse caching_is_short_lived_caches_allowed: {}", e)))?;
-                }
-
-                // File cache
-                "file_cache_is_enabled" => {
-                    core.file_cache.is_enabled = value.parse::<bool>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse file_cache_is_enabled: {}", e)))?;
-                }
-                "file_cache_cache_item_size" => {
-                    core.file_cache.cache_item_size = value.parse::<u64>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse file_cache_cache_item_size: {}", e)))?;
-                }
-                "file_cache_cache_max_size_per_file" => {
-                    core.file_cache.cache_max_size_per_file = value
-                        .parse::<u64>()
-                        .map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse file_cache_cache_max_size_per_file: {}", e)))?;
-                }
-                "file_cache_max_item_lifetime" => {
-                    core.file_cache.max_item_lifetime = value.parse::<u64>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse file_cache_max_item_lifetime: {}", e)))?;
-                }
-
                 // Gzip
                 "gzip_is_enabled" => {
                     core.gzip.is_enabled = value.parse::<bool>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse gzip_is_enabled: {}", e)))?;
@@ -132,12 +103,6 @@ impl Core {
                 }
                 "tls_use_staging_server" => {
                     core.tls_settings.use_staging_server = value.parse::<bool>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse tls_use_staging_server: {}", e)))?;
-                }
-
-                // HTTP Caching settings
-                "http_caching_enabled_caching" => {
-                    core.http_caching.enabled_caching = value.parse::<bool>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse http_caching_enabled_caching: {}", e)))?;
-                    core.http_caching.update_headers_settings();
                 }
 
                 // Logging settings
@@ -194,11 +159,6 @@ impl Core {
 
     fn save_to_database(&self, connection: &Connection) -> Result<(), GruxiError> {
         let settings = [
-            ("caching_is_short_lived_caches_allowed", self.caching.is_short_lived_caches_allowed.to_string()),
-            ("file_cache_is_enabled", self.file_cache.is_enabled.to_string()),
-            ("file_cache_cache_item_size", self.file_cache.cache_item_size.to_string()),
-            ("file_cache_cache_max_size_per_file", self.file_cache.cache_max_size_per_file.to_string()),
-            ("file_cache_max_item_lifetime", self.file_cache.max_item_lifetime.to_string()),
             ("gzip_is_enabled", self.gzip.is_enabled.to_string()),
             ("gzip_compressible_content_types", self.gzip.compressible_content_types.join(",")),
             ("max_body_size", self.server_settings.max_body_size.to_string()),
@@ -211,7 +171,6 @@ impl Core {
             ("admin_portal_allow_unauthenticated_access", self.admin_portal.allow_unauthenticated_access.to_string()),
             ("tls_account_email", self.tls_settings.account_email.clone()),
             ("tls_use_staging_server", self.tls_settings.use_staging_server.to_string()),
-            ("http_caching_enabled_caching", self.http_caching.enabled_caching.to_string()),
             ("logging_log_rotation_enabled", self.logging.log_rotation_enabled.to_string()),
             ("logging_rotate_by_size", self.logging.rotate_by_size.to_string()),
             ("logging_max_log_file_size_mb", self.logging.max_log_file_size_mb.to_string()),
@@ -249,33 +208,16 @@ impl Core {
     }
 
     pub fn sanitize(&mut self) {
-        self.caching.sanitize();
-        self.file_cache.sanitize();
         self.gzip.sanitize();
         self.server_settings.sanitize();
         self.admin_portal.sanitize();
         self.telemetry.sanitize();
         self.tls_settings.sanitize();
-        self.http_caching.sanitize();
         self.logging.sanitize();
     }
 
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
-
-        // Validate caching settings
-        if let Err(caching_errors) = self.caching.validate() {
-            for error in caching_errors {
-                errors.push(format!("Caching: {}", error));
-            }
-        }
-
-        // Validate file cache settings
-        if let Err(file_cache_errors) = self.file_cache.validate() {
-            for error in file_cache_errors {
-                errors.push(format!("File Cache: {}", error));
-            }
-        }
 
         // Validate gzip settings
         if let Err(gzip_errors) = self.gzip.validate() {
@@ -309,13 +251,6 @@ impl Core {
         if let Err(tls_errors) = self.tls_settings.validate() {
             for error in tls_errors {
                 errors.push(format!("TLS Settings: {}", error));
-            }
-        }
-
-        // Validate HTTP caching settings
-        if let Err(http_caching_errors) = self.http_caching.validate() {
-            for error in http_caching_errors {
-                errors.push(format!("HTTP Caching: {}", error));
             }
         }
 
@@ -362,8 +297,6 @@ mod tests {
         core.server_settings.blocked_file_patterns = vec![".secret".to_string(), ".old".to_string()];
         core.admin_portal.domain_name = "test'host".to_string();
         core.telemetry.bearer_token = Some("token'with quote".to_string());
-        core.http_caching.enabled_caching = false;
-        core.http_caching.update_headers_settings();
         core.save_to_database(&connection).unwrap();
         let loaded = Core::parse_from_database(Core::load_from_database(&connection).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&loaded).unwrap(), serde_json::to_value(&core).unwrap());
@@ -373,7 +306,7 @@ mod tests {
         core.save_to_database(&connection).unwrap();
         let loaded = Core::parse_from_database(Core::load_from_database(&connection).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&loaded).unwrap(), serde_json::to_value(&core).unwrap());
-        assert_eq!(Core::load_from_database(&connection).unwrap().len(), 25);
+        assert_eq!(Core::load_from_database(&connection).unwrap().len(), 19);
     }
 
     #[test]
@@ -381,11 +314,11 @@ mod tests {
         let connection = database();
         let mut core = Core::new();
         core.save_to_database(&connection).unwrap();
-        connection.execute("CREATE TRIGGER reject_gzip BEFORE UPDATE ON server_settings WHEN NEW.setting_key = 'gzip_is_enabled' BEGIN SELECT RAISE(FAIL, 'test failure'); END").unwrap();
-        core.file_cache.is_enabled = !core.file_cache.is_enabled;
+        connection.execute("CREATE TRIGGER reject_setting BEFORE UPDATE ON server_settings WHEN NEW.setting_key = 'max_body_size' BEGIN SELECT RAISE(FAIL, 'test failure'); END").unwrap();
+        core.gzip.is_enabled = !core.gzip.is_enabled;
         assert!(core.save_to_database(&connection).is_err());
         let loaded = Core::parse_from_database(Core::load_from_database(&connection).unwrap()).unwrap();
-        assert_ne!(loaded.file_cache.is_enabled, core.file_cache.is_enabled);
+        assert_ne!(loaded.gzip.is_enabled, core.gzip.is_enabled);
     }
 
     #[test]

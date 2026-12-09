@@ -61,51 +61,6 @@ impl MetricsExporter {
             })
             .build();
 
-        let _file_cache_enabled = meter
-            .u64_observable_gauge("gruxi_file_cache_enabled")
-            .with_description("Whether the file cache is enabled (1) or disabled (0)")
-            .with_callback(|observer: &dyn AsyncInstrument<u64>| {
-                let monitoring = get_monitoring_state();
-                observer.observe(if monitoring.get_file_cache_enabled() { 1 } else { 0 }, &[]);
-            })
-            .build();
-
-        let _file_cache_current_items = meter
-            .u64_observable_gauge("gruxi_file_cache_current_items")
-            .with_description("Current number of items in the file cache")
-            .with_callback(|observer: &dyn AsyncInstrument<u64>| {
-                let monitoring = get_monitoring_state();
-                observer.observe(monitoring.get_file_cache_current_items() as u64, &[]);
-            })
-            .build();
-
-        let _file_cache_max_items = meter
-            .u64_observable_gauge("gruxi_file_cache_max_items")
-            .with_description("Maximum number of items the file cache can hold")
-            .with_callback(|observer: &dyn AsyncInstrument<u64>| {
-                let monitoring = get_monitoring_state();
-                observer.observe(monitoring.get_file_cache_max_items() as u64, &[]);
-            })
-            .build();
-
-        let _file_not_found_cache_current_items = meter
-            .u64_observable_gauge("gruxi_file_not_found_cache_current_items")
-            .with_description("Current number of items in the file not found cache")
-            .with_callback(|observer: &dyn AsyncInstrument<u64>| {
-                let monitoring = get_monitoring_state();
-                observer.observe(monitoring.get_file_not_found_cache_current_items() as u64, &[]);
-            })
-            .build();
-
-        let _file_not_found_cache_max_items = meter
-            .u64_observable_gauge("gruxi_file_not_found_cache_max_items")
-            .with_description("Maximum number of items the file not found cache can hold")
-            .with_callback(|observer: &dyn AsyncInstrument<u64>| {
-                let monitoring = get_monitoring_state();
-                observer.observe(monitoring.get_file_not_found_cache_max_items() as u64, &[]);
-            })
-            .build();
-
         MetricsExporter { registry, _provider: provider }
     }
 }

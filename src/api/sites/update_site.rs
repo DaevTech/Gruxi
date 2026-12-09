@@ -7,11 +7,11 @@ use hyper::StatusCode;
 
 pub async fn handle(request: &mut GruxiRequest) -> Result<GruxiResponse, GruxiError> {
     let site = match read_site(request).await {
-        Ok(site) => site,
+        Ok(result) => result,
         Err(response) => return Ok(response),
     };
-    Ok(match get_site_manager().update_site(site.clone()) {
-        Ok(()) => json_response(StatusCode::OK, &site),
+    Ok(match get_site_manager().update_site(site) {
+        Ok(site) => json_response(StatusCode::OK, &site),
         Err(error) => change_error(error),
     })
 }

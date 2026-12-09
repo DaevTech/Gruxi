@@ -1,9 +1,10 @@
 mod common;
 
 use common::{
-    get_http_server_addr, get_status_code, parse_http_response_bytes,
+    api_fixtures::CachingSite, get_status_code, parse_http_response_bytes,
     send_raw_http_request_bytes,
 };
+use std::net::SocketAddr;
 
 /// ETag and Conditional Headers Test Suite for Gruxi Web Server
 ///
@@ -16,7 +17,7 @@ use common::{
 ///
 /// SETUP INSTRUCTIONS:
 /// 1. Start Gruxi server: `cargo run` (in separate terminal)
-/// 2. Ensure server is running on 127.0.0.1:80
+/// 2. Ensure the admin portal is running and uses the repository database
 /// 3. Ensure www-default/ directory has index.html
 /// 4. Run tests: `cargo test --test test_etag_conditional_headers`
 ///
@@ -39,8 +40,7 @@ use common::{
 /// - If-Unmodified-Since with future date: 200 OK (proceed with request)
 
 /// Helper to get ETag and Last-Modified from index.html
-async fn get_resource_metadata() -> (Option<String>, Option<String>) {
-    let server_addr = get_http_server_addr();
+async fn get_resource_metadata(server_addr: SocketAddr) -> (Option<String>, Option<String>) {
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request)
         .await
@@ -54,6 +54,8 @@ async fn get_resource_metadata() -> (Option<String>, Option<String>) {
         .get("last-modified")
         .map(|v| v.to_str().unwrap_or("").to_string());
 
+    assert!(etag.is_some(), "Caching-enabled site must return ETag");
+    assert!(last_modified.is_some(), "Caching-enabled site must return Last-Modified");
     (etag, last_modified)
 }
 
@@ -64,10 +66,11 @@ async fn get_resource_metadata() -> (Option<String>, Option<String>) {
 /// Test If-Match with matching ETag should return 200 OK
 #[tokio::test]
 async fn test_if_match_with_matching_etag_returns_200() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the actual ETag of the resource
-    let (etag, _) = get_resource_metadata().await;
+    let (etag, _) = get_resource_metadata(server_addr).await;
 
     if let Some(etag_value) = etag {
         let request = format!(
@@ -92,7 +95,8 @@ async fn test_if_match_with_matching_etag_returns_200() {
 /// Test If-Match with non-matching ETag should return 412 Precondition Failed
 #[tokio::test]
 async fn test_if_match_with_non_matching_etag_returns_412() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // Use a fake ETag that definitely won't match
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Match: \"nonexistent-etag-12345\"\r\n\r\n";
@@ -110,7 +114,8 @@ async fn test_if_match_with_non_matching_etag_returns_412() {
 /// Test If-Match with wildcard "*" should return 200 OK if resource exists
 #[tokio::test]
 async fn test_if_match_with_wildcard_returns_200() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Match: *\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request).await.unwrap();
@@ -127,7 +132,8 @@ async fn test_if_match_with_wildcard_returns_200() {
 /// Test If-Match with wildcard "*" on non-existent resource should return 412
 #[tokio::test]
 async fn test_if_match_wildcard_on_missing_resource_returns_412() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /nonexistent-file-xyz.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Match: *\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request).await.unwrap();
@@ -146,10 +152,11 @@ async fn test_if_match_wildcard_on_missing_resource_returns_412() {
 /// Test If-Match with multiple ETags (one matching)
 #[tokio::test]
 async fn test_if_match_with_multiple_etags_one_matching() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the actual ETag of the resource
-    let (etag, _) = get_resource_metadata().await;
+    let (etag, _) = get_resource_metadata(server_addr).await;
 
     if let Some(etag_value) = etag {
         let request = format!(
@@ -177,10 +184,11 @@ async fn test_if_match_with_multiple_etags_one_matching() {
 /// Test If-None-Match with matching ETag on GET should return 304 Not Modified
 #[tokio::test]
 async fn test_if_none_match_with_matching_etag_returns_304() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the actual ETag of the resource
-    let (etag, _) = get_resource_metadata().await;
+    let (etag, _) = get_resource_metadata(server_addr).await;
 
     if let Some(etag_value) = etag {
         let request = format!(
@@ -208,10 +216,11 @@ async fn test_if_none_match_with_matching_etag_returns_304() {
 /// Test If-None-Match with matching ETag on HEAD should return 304 Not Modified
 #[tokio::test]
 async fn test_if_none_match_head_with_matching_etag_returns_304() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the actual ETag of the resource
-    let (etag, _) = get_resource_metadata().await;
+    let (etag, _) = get_resource_metadata(server_addr).await;
 
     if let Some(etag_value) = etag {
         let request = format!(
@@ -235,7 +244,8 @@ async fn test_if_none_match_head_with_matching_etag_returns_304() {
 /// Test If-None-Match with non-matching ETag should return 200 OK with body
 #[tokio::test]
 async fn test_if_none_match_with_non_matching_etag_returns_200() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // Use a fake ETag that definitely won't match
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-None-Match: \"nonexistent-etag-12345\"\r\n\r\n";
@@ -257,7 +267,8 @@ async fn test_if_none_match_with_non_matching_etag_returns_200() {
 /// Test If-None-Match with wildcard "*" on existing resource should return 304
 #[tokio::test]
 async fn test_if_none_match_with_wildcard_returns_304() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-None-Match: *\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request).await.unwrap();
@@ -274,7 +285,8 @@ async fn test_if_none_match_with_wildcard_returns_304() {
 /// Test If-None-Match with wildcard "*" on non-existent resource should return 404
 #[tokio::test]
 async fn test_if_none_match_wildcard_on_missing_resource_returns_404() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /nonexistent-file-xyz.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-None-Match: *\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request).await.unwrap();
@@ -292,10 +304,11 @@ async fn test_if_none_match_wildcard_on_missing_resource_returns_404() {
 /// Test If-None-Match with multiple ETags (one matching)
 #[tokio::test]
 async fn test_if_none_match_with_multiple_etags_one_matching() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the actual ETag of the resource
-    let (etag, _) = get_resource_metadata().await;
+    let (etag, _) = get_resource_metadata(server_addr).await;
 
     if let Some(etag_value) = etag {
         let request = format!(
@@ -319,10 +332,11 @@ async fn test_if_none_match_with_multiple_etags_one_matching() {
 /// Test weak ETag comparison in If-None-Match
 #[tokio::test]
 async fn test_if_none_match_weak_etag_comparison() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the actual ETag of the resource
-    let (etag, _) = get_resource_metadata().await;
+    let (etag, _) = get_resource_metadata(server_addr).await;
 
     if let Some(etag_value) = etag {
         // If the server returns a strong ETag, try using its weak equivalent
@@ -359,7 +373,8 @@ async fn test_if_none_match_weak_etag_comparison() {
 /// Test If-Modified-Since with old date should return 200 OK
 #[tokio::test]
 async fn test_if_modified_since_with_old_date_returns_200() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // Use a very old date - resource should have been modified since then
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n";
@@ -381,7 +396,8 @@ async fn test_if_modified_since_with_old_date_returns_200() {
 /// Test If-Modified-Since with future date should return 304 Not Modified
 #[tokio::test]
 async fn test_if_modified_since_with_future_date_returns_304() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // Use a future date - resource should not have been modified since then
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Modified-Since: Fri, 01 Jan 2100 00:00:00 GMT\r\n\r\n";
@@ -403,10 +419,11 @@ async fn test_if_modified_since_with_future_date_returns_304() {
 /// Test If-Modified-Since with exact Last-Modified date should return 304
 #[tokio::test]
 async fn test_if_modified_since_with_exact_last_modified_returns_304() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the Last-Modified date of the resource
-    let (_, last_modified) = get_resource_metadata().await;
+    let (_, last_modified) = get_resource_metadata(server_addr).await;
 
     if let Some(last_modified_value) = last_modified {
         let request = format!(
@@ -431,7 +448,8 @@ async fn test_if_modified_since_with_exact_last_modified_returns_304() {
 /// Test If-Modified-Since on HEAD request with future date returns 304
 #[tokio::test]
 async fn test_if_modified_since_head_with_future_date_returns_304() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "HEAD /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Modified-Since: Fri, 01 Jan 2100 00:00:00 GMT\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request).await.unwrap();
@@ -448,7 +466,8 @@ async fn test_if_modified_since_head_with_future_date_returns_304() {
 /// Test If-Modified-Since with invalid date format should be ignored (return 200)
 #[tokio::test]
 async fn test_if_modified_since_with_invalid_date_returns_200() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // Use an invalid date format
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Modified-Since: not-a-valid-date\r\n\r\n";
@@ -471,7 +490,8 @@ async fn test_if_modified_since_with_invalid_date_returns_200() {
 /// Test If-Modified-Since on non-existent resource returns 404
 #[tokio::test]
 async fn test_if_modified_since_on_missing_resource_returns_404() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /nonexistent-file-xyz.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request).await.unwrap();
@@ -492,7 +512,8 @@ async fn test_if_modified_since_on_missing_resource_returns_404() {
 /// Test If-Unmodified-Since with future date should return 200 OK
 #[tokio::test]
 async fn test_if_unmodified_since_with_future_date_returns_200() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // Use a future date - resource has not been modified since then (it existed before)
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Unmodified-Since: Fri, 01 Jan 2100 00:00:00 GMT\r\n\r\n";
@@ -514,7 +535,8 @@ async fn test_if_unmodified_since_with_future_date_returns_200() {
 /// Test If-Unmodified-Since with old date should return 412 Precondition Failed
 #[tokio::test]
 async fn test_if_unmodified_since_with_old_date_returns_412() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // Use a very old date - resource was modified after that
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Unmodified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n";
@@ -532,10 +554,11 @@ async fn test_if_unmodified_since_with_old_date_returns_412() {
 /// Test If-Unmodified-Since with exact Last-Modified date should return 200
 #[tokio::test]
 async fn test_if_unmodified_since_with_exact_last_modified_returns_200() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the Last-Modified date of the resource
-    let (_, last_modified) = get_resource_metadata().await;
+    let (_, last_modified) = get_resource_metadata(server_addr).await;
 
     if let Some(last_modified_value) = last_modified {
         let request = format!(
@@ -560,7 +583,8 @@ async fn test_if_unmodified_since_with_exact_last_modified_returns_200() {
 /// Test If-Unmodified-Since on HEAD request with future date returns 200
 #[tokio::test]
 async fn test_if_unmodified_since_head_with_future_date_returns_200() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "HEAD /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Unmodified-Since: Fri, 01 Jan 2100 00:00:00 GMT\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request).await.unwrap();
@@ -577,7 +601,8 @@ async fn test_if_unmodified_since_head_with_future_date_returns_200() {
 /// Test If-Unmodified-Since with invalid date format should be ignored (return 200)
 #[tokio::test]
 async fn test_if_unmodified_since_with_invalid_date_returns_200() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // Use an invalid date format
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Unmodified-Since: not-a-valid-date\r\n\r\n";
@@ -600,7 +625,8 @@ async fn test_if_unmodified_since_with_invalid_date_returns_200() {
 /// Test If-Unmodified-Since on non-existent resource returns 404 or 412
 #[tokio::test]
 async fn test_if_unmodified_since_on_missing_resource() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /nonexistent-file-xyz.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Unmodified-Since: Fri, 01 Jan 2100 00:00:00 GMT\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request).await.unwrap();
@@ -622,7 +648,8 @@ async fn test_if_unmodified_since_on_missing_resource() {
 /// Test precedence: If-Match takes precedence over If-Modified-Since
 #[tokio::test]
 async fn test_if_match_takes_precedence_over_if_modified_since() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // If-Match with non-matching ETag should return 412, even with If-Modified-Since
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Match: \"nonexistent-etag\"\r\nIf-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n";
@@ -640,10 +667,11 @@ async fn test_if_match_takes_precedence_over_if_modified_since() {
 /// Test: If-None-Match with If-Modified-Since (both conditions must be met for 304)
 #[tokio::test]
 async fn test_if_none_match_with_if_modified_since_combined() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the actual ETag of the resource
-    let (etag, _) = get_resource_metadata().await;
+    let (etag, _) = get_resource_metadata(server_addr).await;
 
     if let Some(etag_value) = etag {
         // Both If-None-Match (matching) and If-Modified-Since (future date) - should return 304
@@ -668,10 +696,11 @@ async fn test_if_none_match_with_if_modified_since_combined() {
 /// Test: If-None-Match matching but If-Modified-Since old date
 #[tokio::test]
 async fn test_if_none_match_matching_but_if_modified_since_old() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the actual ETag of the resource
-    let (etag, _) = get_resource_metadata().await;
+    let (etag, _) = get_resource_metadata(server_addr).await;
 
     if let Some(etag_value) = etag {
         // If-None-Match matches (would be 304) but If-Modified-Since is old (would be 200)
@@ -704,10 +733,11 @@ async fn test_if_none_match_matching_but_if_modified_since_old() {
 /// Test 304 response includes required headers (ETag and/or Last-Modified if originally sent)
 #[tokio::test]
 async fn test_304_response_includes_validator_headers() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the resource to check what headers it includes
-    let (etag, last_modified) = get_resource_metadata().await;
+    let (etag, last_modified) = get_resource_metadata(server_addr).await;
 
     if let Some(etag_value) = etag.clone() {
         let request = format!(
@@ -751,7 +781,8 @@ async fn test_304_response_includes_validator_headers() {
 /// Test 304 response does not include Content-Length for body
 #[tokio::test]
 async fn test_304_response_no_body() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-Modified-Since: Fri, 01 Jan 2100 00:00:00 GMT\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request).await.unwrap();

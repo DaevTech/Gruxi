@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    get_http_server_addr, get_status_code, parse_http_response_bytes,
+    api_fixtures::CachingSite,
+    get_status_code, parse_http_response_bytes,
     send_raw_http_request_bytes,
 };
 
@@ -16,7 +17,7 @@ use common::{
 ///
 /// SETUP INSTRUCTIONS:
 /// 1. Start Gruxi server: `cargo run` (in separate terminal)
-/// 2. Ensure server is running on 127.0.0.1:80
+/// 2. Ensure the admin portal is running and uses the repository database
 /// 3. Ensure www-default/ directory has index.html
 /// 4. Run tests: `cargo test --test test_caching_headers`
 ///
@@ -35,7 +36,8 @@ use common::{
 /// Test that responses include Last-Modified header for static files
 #[tokio::test]
 async fn test_last_modified_header_present() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request)
@@ -56,7 +58,8 @@ async fn test_last_modified_header_present() {
 /// Test that Last-Modified header has valid HTTP-date format (RFC 7231 Section 7.1.1.1)
 #[tokio::test]
 async fn test_last_modified_header_format() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request)
@@ -96,7 +99,8 @@ async fn test_last_modified_header_format() {
 /// Test that Last-Modified is consistent across multiple requests
 #[tokio::test]
 async fn test_last_modified_header_consistency() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
 
@@ -128,7 +132,8 @@ async fn test_last_modified_header_consistency() {
 /// Test that HEAD request includes Last-Modified header
 #[tokio::test]
 async fn test_last_modified_header_on_head_request() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "HEAD /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request)
@@ -149,7 +154,8 @@ async fn test_last_modified_header_on_head_request() {
 /// Test that Last-Modified matches between GET and HEAD requests
 #[tokio::test]
 async fn test_last_modified_matches_get_and_head() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let get_request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let get_response = send_raw_http_request_bytes(server_addr, get_request)
@@ -183,7 +189,8 @@ async fn test_last_modified_matches_get_and_head() {
 /// Test that responses may include Expires header for cacheable resources
 #[tokio::test]
 async fn test_expires_header_format_if_present() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request)
@@ -213,7 +220,8 @@ async fn test_expires_header_format_if_present() {
 /// Test that Expires header on HEAD request matches GET request
 #[tokio::test]
 async fn test_expires_header_matches_get_and_head() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let get_request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let get_response = send_raw_http_request_bytes(server_addr, get_request)
@@ -244,7 +252,8 @@ async fn test_expires_header_matches_get_and_head() {
 /// Test that Expires is consistent across multiple requests
 #[tokio::test]
 async fn test_expires_header_consistency() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
 
@@ -283,7 +292,8 @@ async fn test_expires_header_consistency() {
 /// Test that Cache-Control header format is valid if present
 #[tokio::test]
 async fn test_cache_control_header_format_if_present() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request)
@@ -333,7 +343,8 @@ async fn test_cache_control_header_format_if_present() {
 /// Test Cache-Control matches between GET and HEAD requests
 #[tokio::test]
 async fn test_cache_control_matches_get_and_head() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let get_request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let get_response = send_raw_http_request_bytes(server_addr, get_request)
@@ -367,7 +378,8 @@ async fn test_cache_control_matches_get_and_head() {
 /// Test that responses include ETag header for static files
 #[tokio::test]
 async fn test_etag_header_present() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request)
@@ -388,7 +400,8 @@ async fn test_etag_header_present() {
 /// Test that ETag header has valid format (quoted string or weak validator)
 #[tokio::test]
 async fn test_etag_header_format() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request)
@@ -416,7 +429,8 @@ async fn test_etag_header_format() {
 /// Test that ETag is consistent across multiple requests
 #[tokio::test]
 async fn test_etag_header_consistency() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
 
@@ -444,7 +458,8 @@ async fn test_etag_header_consistency() {
 /// Test that HEAD request includes ETag header
 #[tokio::test]
 async fn test_etag_header_on_head_request() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "HEAD /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request)
@@ -465,7 +480,8 @@ async fn test_etag_header_on_head_request() {
 /// Test that ETag matches between GET and HEAD requests
 #[tokio::test]
 async fn test_etag_matches_get_and_head() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let get_request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let get_response = send_raw_http_request_bytes(server_addr, get_request)
@@ -495,7 +511,8 @@ async fn test_etag_matches_get_and_head() {
 /// Test that all caching-related headers are present for static files
 #[tokio::test]
 async fn test_all_caching_headers_present() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     let request = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = send_raw_http_request_bytes(server_addr, request)
@@ -530,7 +547,8 @@ async fn test_all_caching_headers_present() {
 /// Test 304 response includes validator headers
 #[tokio::test]
 async fn test_304_includes_validator_headers() {
-    let server_addr = get_http_server_addr();
+    let site = CachingSite::new().await;
+    let server_addr = site.addr;
 
     // First, get the ETag
     let initial_request =

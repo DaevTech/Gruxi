@@ -1,5 +1,9 @@
 use crate::config::binding::{DEFAULT_BINDING_ID, DEFAULT_TLS_BINDING_ID};
+use std::sync::Arc;
 use crate::config::binding_site_relation::BindingSiteRelationship;
+use crate::config::file_cache::FileCache;
+use crate::config::gzip::Gzip;
+use crate::config::http_caching::HttpCaching;
 use crate::config::request_handler::{Processor, RequestHandler};
 use crate::core::database_connection::get_database_connection;
 use crate::database::data::site_db::{delete_site_handlers, load_sites_from_db, save_site_handlers, save_site_to_db};
@@ -9,6 +13,7 @@ use crate::error::{
     gruxi_error_enums::{DatabaseError, GruxiErrorKind, SiteError},
 };
 use crate::file::app_paths::get_app_paths;
+use crate::file::file_reader_cache::FileReaderCache;
 use crate::http::request_handlers::processors::static_files_processor::StaticFileProcessor;
 use crate::logging::access_logging::get_access_logging;
 use serde::{Deserialize, Serialize};
@@ -50,6 +55,14 @@ pub struct Site {
     pub force_tls_port: u16,
     // Canonical host (for redirecting non-canonical hosts to the canonical one - Needs to be one of the hostnames in the hostnames list)
     pub canonical_host: String,
+    // Configuration elements
+    #[serde(default)]
+    pub is_short_lived_caches_allowed: bool,
+    pub file_cache_config: Option<FileCache>,
+    pub http_caching_config: Option<HttpCaching>,
+    // Derived structures, started based on the configuration
+    #[serde(skip)]
+    pub file_cache: Arc<FileReaderCache>,
 }
 
 // Supported rewrite functions
@@ -81,7 +94,20 @@ impl Site {
             force_tls: false,
             force_tls_port: 443,
             canonical_host: String::new(),
+            is_short_lived_caches_allowed: false,
+            file_cache_config: None,
+            http_caching_config: None,
+            file_cache: Arc::new(FileReaderCache::new()),
         }
+    }
+
+    pub fn rebuild_file_cache(&mut self, gzip: &Gzip) {
+        self.file_cache = Arc::new(FileReaderCache::from_settings(
+            self.file_cache_config.as_ref(),
+            self.http_caching_config.as_ref(),
+            self.is_short_lived_caches_allowed,
+            gzip,
+        ));
     }
 
     pub fn init(&mut self) {
@@ -96,6 +122,13 @@ impl Site {
     }
 
     pub fn sanitize(&mut self) {
+        if let Some(file_cache) = &mut self.file_cache_config {
+            file_cache.sanitize();
+        }
+        if let Some(http_caching) = &mut self.http_caching_config {
+            http_caching.sanitize();
+        }
+
         // Trim whitespace from hostnames
         for hostname in &mut self.hostnames {
             *hostname = hostname.trim().to_string();
@@ -130,6 +163,16 @@ impl Site {
 
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        if let Some(file_cache) = &self.file_cache_config {
+            if let Err(caching_errors) = file_cache.validate() {
+                errors.extend(caching_errors.into_iter().map(|error| format!("File cache: {}", error)));
+            }
+        }
+        if let Some(http_caching) = &self.http_caching_config {
+            if let Err(caching_errors) = http_caching.validate() {
+                errors.extend(caching_errors.into_iter().map(|error| format!("HTTP caching : {}", error)));
+            }
+        }
 
         if self.id.is_empty() || self.id == "." || self.id == ".." || !self.id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)) {
             errors.push("Invalid site id".to_string());
@@ -474,6 +517,41 @@ fn test_site_persistence_existence_and_conflicts() {
             ..
         })
     ));
+}
+
+#[test]
+fn site_caching_round_trips_and_deletes_with_site() {
+    let connection = sqlite::open(":memory:").unwrap();
+    connection.execute("PRAGMA foreign_keys=ON").unwrap();
+    for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
+        connection.execute(sql).unwrap();
+    }
+    let mut site = Site::new();
+    site.is_short_lived_caches_allowed = true;
+    let mut file_cache = FileCache::new();
+    file_cache.cache_item_size = 27;
+    site.file_cache_config = Some(file_cache);
+    site.http_caching_config = Some(HttpCaching::new());
+    site.sanitize();
+    site.save_in_connection(&connection, true).unwrap();
+    let loaded = load_sites_from_db(&connection).unwrap().remove(0);
+
+    assert_eq!(loaded.file_cache_config.as_ref().unwrap().cache_item_size, 27);
+    assert!(loaded.http_caching_config.is_some());
+    assert!(loaded.is_short_lived_caches_allowed);
+    connection.execute("CREATE TRIGGER reject_cache_update BEFORE UPDATE ON sites BEGIN SELECT RAISE(FAIL, 'test failure'); END").unwrap();
+    site.file_cache_config.as_mut().unwrap().cache_item_size = 100;
+    assert!(site.save_in_connection(&connection, false).is_err());
+    assert_eq!(load_sites_from_db(&connection).unwrap().remove(0).file_cache_config.unwrap().cache_item_size, 27);
+    connection.execute("DROP TRIGGER reject_cache_update").unwrap();
+    site.file_cache_config = None;
+    site.http_caching_config = None;
+    site.save_in_connection(&connection, false).unwrap();
+    let disabled = load_sites_from_db(&connection).unwrap().remove(0);
+    assert!(disabled.file_cache_config.is_none());
+    assert!(disabled.http_caching_config.is_none());
+    Site::delete(&connection, &site.id).unwrap();
+    assert!(load_sites_from_db(&connection).unwrap().is_empty());
 }
 
 #[test]

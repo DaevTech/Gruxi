@@ -2,30 +2,35 @@ use http::HeaderValue;
 use std::{
     fs::{File, Metadata},
     io::{self, Read},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use crate::{
     compression::{compression_policy::CompressionPolicy, response_compression::compress_content},
-    config::core::Core,
+    config::{file_cache::FileCache, gzip::Gzip, http_caching::HttpCaching},
     file::file_entry::{ContentCache, FileEntry, FileMeta},
     http::caching::etag::etag_strong_from_metadata,
-    runtime::configuration_manager::get_configuration_manager,
     trace,
     util::access_counters::ACCESS_COUNTERS,
     warn,
 };
 
-use arc_swap::{ArcSwap, Guard};
 use dashmap::DashMap;
 use hyper::body::Bytes;
 use moka::future::Cache;
 use tokio::sync::OnceCell;
 
-pub const CACHE_404_MAX_SIZE: u64 = 10000; // Max size of cache is currently hardcoded, but we may need to let it scale with X sites in some clever way, instead of global max
+pub(crate) const DEFAULT_CACHE_CAPACITY: u64 = 1000;
+const DEFAULT_CACHE_TTL: u64 = 60; // in seconds
+const DEFAULT_MAX_FILE_SIZE: u64 = 1024 * 1024; // 1 MB
 
+#[derive(Debug)]
 pub struct FileReaderCache {
+    // General cache settings
+    is_caching_enabled: bool,
+    max_file_size: u64,
+
     // Metadata and its lazily loaded content share one cache entry and expiration.
     cache: Cache<String, Arc<CachedFile>>,
 
@@ -34,10 +39,6 @@ pub struct FileReaderCache {
 
     // Short lived cache when primary cache is disabled
     cache_short_lived: Option<Cache<String, Arc<FileEntry>>>,
-
-    // General cache settings
-    is_caching_enabled: bool,
-    max_file_size: u64,
 
     // Compression related
     gzip_enabled: bool,
@@ -51,6 +52,7 @@ pub struct FileReaderCache {
     cache_control_header_cache: DashMap<String, HeaderValue>,
 }
 
+#[derive(Debug)]
 struct CachedFile {
     metadata: Arc<FileEntry>,
     loaded: OnceCell<Arc<FileEntry>>,
@@ -66,45 +68,51 @@ impl CachedFile {
     }
 }
 
+impl Default for FileReaderCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FileReaderCache {
     pub fn new() -> Self {
-        let core_config = get_configuration_manager().get_core().load();
-        Self::from_config(&core_config)
+        FileReaderCache {
+            is_caching_enabled: false,
+            max_file_size: DEFAULT_MAX_FILE_SIZE,
+            cache: Cache::builder().max_capacity(DEFAULT_CACHE_CAPACITY).time_to_live(Duration::from_secs(DEFAULT_CACHE_TTL)).build(),
+            cache_404: Cache::builder().max_capacity(DEFAULT_CACHE_CAPACITY).time_to_live(Duration::from_secs(DEFAULT_CACHE_TTL)).build(),
+            cache_short_lived: None,
+            gzip_enabled: false,
+            compression_policy: CompressionPolicy::new(Vec::new()),
+            etag_enabled: false,
+            last_modified_header_enabled: false,
+            expires_header_enabled: false,
+            cache_control_header_enabled: false,
+            cache_control_header_cache: DashMap::new(),
+        }
     }
 
-    fn from_config(core_config: &Core) -> Self {
+    pub fn from_settings(file_cache_config: Option<&FileCache>, http_caching_config: Option<&HttpCaching>, is_short_lived_caches_allowed: bool, gzip_config: &Gzip) -> Self {
         // Get some data from file cache config
-        let file_cache_config = &core_config.file_cache;
-        let is_caching_enabled = file_cache_config.is_enabled;
+        let is_caching_enabled = file_cache_config.is_some();
+        let defaults = FileCache::new();
+        let file_cache_config = file_cache_config.unwrap_or(&defaults);
         let max_file_size = file_cache_config.cache_max_size_per_file;
         let capacity = file_cache_config.cache_item_size;
         let max_item_lifetime = file_cache_config.max_item_lifetime;
 
         // Compression
-        let gzip_config = &core_config.gzip;
         let gzip_enabled = gzip_config.is_enabled;
         let compression_policy = CompressionPolicy::new(gzip_config.compressible_content_types.clone());
 
-        // Caching short lived cache
-        let is_short_lived_caches_allowed = core_config.caching.is_short_lived_caches_allowed;
-
         // HTTP caching related settings
-        let http_caching_config = &core_config.http_caching;
-        // Etag enabled
-        let etag_enabled = http_caching_config.enable_header_etag;
-        // Last modified header enabled
-        let last_modified_header_enabled = http_caching_config.enable_header_last_modified;
-        // Expires header enabled
-        let expires_header_enabled = http_caching_config.enable_header_expires;
-        // Cache-control header enabled
-        let cache_control_header_enabled = http_caching_config.enable_header_cache_control;
         let cache_control_header_cache = DashMap::new();
 
         // Create the actual caches
         let cache = Cache::builder().max_capacity(capacity).time_to_live(Duration::from_secs(max_item_lifetime)).build();
 
         // 404 cache
-        let cache_404 = Cache::builder().max_capacity(CACHE_404_MAX_SIZE).time_to_live(Duration::from_secs(max_item_lifetime)).build();
+        let cache_404 = Cache::builder().max_capacity(DEFAULT_CACHE_CAPACITY).time_to_live(Duration::from_secs(max_item_lifetime)).build();
 
         // Short lived cache when primary cache is disabled
         let cache_short_lived = if !is_caching_enabled && is_short_lived_caches_allowed {
@@ -121,12 +129,18 @@ impl FileReaderCache {
             max_file_size,
             gzip_enabled,
             compression_policy,
-            etag_enabled,
-            last_modified_header_enabled,
-            expires_header_enabled,
-            cache_control_header_enabled,
+            etag_enabled: http_caching_config.is_some_and(HttpCaching::is_etag_enabled),
+            last_modified_header_enabled: http_caching_config.is_some_and(HttpCaching::is_last_modified_enabled),
+            expires_header_enabled: http_caching_config.is_some_and(HttpCaching::is_expires_enabled),
+            cache_control_header_enabled: http_caching_config.is_some_and(HttpCaching::is_cache_control_enabled),
             cache_control_header_cache,
             cache_short_lived,
+        }
+    }
+    pub fn get_cache_max_capacity(&self) -> u64 {
+        match self.cache.policy().max_capacity() {
+            Some(capacity) => capacity,
+            None => 0,
         }
     }
 
@@ -136,6 +150,13 @@ impl FileReaderCache {
 
     pub fn get_404_cache_item_count(&self) -> u64 {
         self.cache_404.entry_count()
+    }
+
+    pub fn get_404_cache_max_capacity(&self) -> u64 {
+        match self.cache_404.policy().max_capacity() {
+            Some(capacity) => capacity,
+            None => 0,
+        }
     }
 
     pub async fn clear_cache(&self) {
@@ -394,32 +415,57 @@ impl FileReaderCache {
     }
 }
 
-static FILE_READER_CACHE_SINGLETON: OnceLock<ArcSwap<FileReaderCache>> = OnceLock::new();
-
-fn get_file_reader_cache_static() -> &'static ArcSwap<FileReaderCache> {
-    FILE_READER_CACHE_SINGLETON.get_or_init(|| ArcSwap::from_pointee(FileReaderCache::new()))
-}
-
-pub fn get_file_reader_cache() -> Guard<Arc<FileReaderCache>> {
-    get_file_reader_cache_static().load()
-}
-
-pub fn reload_file_reader_cache() {
-    if let Some(cache) = FILE_READER_CACHE_SINGLETON.get() {
-        cache.store(Arc::new(FileReaderCache::new()));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disabled_file_cache_uses_default_short_lived_limits_and_independent_http_gzip() {
+        let small = std::env::temp_dir().join(format!("gruxi-short-small-{}.txt", uuid::Uuid::new_v4()));
+        let large = std::env::temp_dir().join(format!("gruxi-short-large-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&small, "abc").unwrap();
+        std::fs::write(&large, vec![b'a'; FileCache::new().cache_max_size_per_file as usize + 1]).unwrap();
+        let cache = FileReaderCache::from_settings(None, None, true, &Gzip::new());
+
+        assert!(cache.should_compress("text/css", 2048));
+        assert!(cache.get_file_metadata(small.to_str().unwrap()).await.meta.etag_header.is_none());
+        for _ in 0..7 {
+            cache.get_file(small.to_str().unwrap()).await;
+            cache.get_file(large.to_str().unwrap()).await;
+        }
+        assert_eq!(cache.get_file(small.to_str().unwrap()).await.content.raw.as_deref(), Some(&b"abc"[..]));
+        assert!(cache.get_file(large.to_str().unwrap()).await.content.raw.is_none());
+        std::fs::remove_file(small).unwrap();
+        std::fs::remove_file(large).unwrap();
+    }
+
+    #[tokio::test]
+    async fn site_caches_do_not_share_metadata_or_http_header_policy() {
+        let file = std::env::temp_dir().join(format!("gruxi-isolated-cache-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "first").unwrap();
+        let path = file.to_str().unwrap();
+        let settings = FileCache::new();
+        let http_caching = HttpCaching {};
+        let first = FileReaderCache::from_settings(Some(&settings), Some(&http_caching), false, &Gzip::new());
+        let second = FileReaderCache::from_settings(Some(&settings), None, false, &Gzip::new());
+        let original = first.get_file_metadata(path).await;
+        assert!(original.meta.etag_header.is_some());
+        std::fs::write(&file, "second version").unwrap();
+        let separate = second.get_file_metadata(path).await;
+        assert!(separate.meta.etag_header.is_none());
+        assert_eq!(separate.meta.length, 14);
+        assert_eq!(first.get_file_metadata(path).await.meta.length, 5);
+        second.clear_cache().await;
+        assert_eq!(first.get_file_metadata(path).await.meta.length, 5);
+        std::fs::remove_file(file).unwrap();
+    }
 
     #[tokio::test]
     async fn directory_metadata_is_shared_until_cache_clear() {
         let directory = std::env::temp_dir().join(format!("gruxi-directory-cache-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.to_str().unwrap();
-        let cache = FileReaderCache::from_config(&Core::new());
+        let cache = FileReaderCache::from_settings(Some(&FileCache::new()), Some(&HttpCaching::new()), true, &Gzip::new());
 
         let (first, second) = tokio::join!(cache.get_file_metadata(path), cache.get_file_metadata(path));
         assert!(first.meta.is_directory);
@@ -438,7 +484,8 @@ mod tests {
         let file = std::env::temp_dir().join(format!("gruxi-content-cache-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&file, "old").unwrap();
         let path = file.to_str().unwrap();
-        let cache = FileReaderCache::from_config(&Core::new());
+        let http_caching = HttpCaching::new();
+        let cache = FileReaderCache::from_settings(Some(&FileCache::new()), Some(&http_caching), true, &Gzip::new());
 
         let metadata = cache.get_file_metadata(path).await;
         assert_eq!(metadata.meta.length, 3);

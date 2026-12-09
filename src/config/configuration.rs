@@ -1,9 +1,6 @@
 use crate::config::admin_portal::AdminPortal;
-use crate::config::caching::Caching;
 use crate::config::core::Core;
-use crate::config::file_cache::FileCache;
 use crate::config::gzip::Gzip;
-use crate::config::http_caching::HttpCaching;
 use crate::config::logging::Logging;
 
 use crate::config::server_settings::ServerSettings;
@@ -26,7 +23,7 @@ pub struct Configuration {
     pub php_cgi_handlers: Vec<PhpCgi>,
 }
 
-pub const CURRENT_CONFIGURATION_VERSION: i32 = 13;
+pub const CURRENT_CONFIGURATION_VERSION: i32 = 14;
 
 impl Default for Configuration {
     fn default() -> Self {
@@ -42,14 +39,11 @@ impl Configuration {
             sites: vec![],
             binding_sites: vec![],
             core: Core {
-                caching: Caching::new(),
-                file_cache: FileCache::new(),
                 gzip: Gzip::new(),
                 server_settings: ServerSettings::new(),
                 admin_portal: AdminPortal::new(),
                 telemetry: Telemetry::new(),
                 tls_settings: TlsSettings::new(),
-                http_caching: HttpCaching::new(),
                 logging: Logging::new(),
             },
             php_cgi_handlers: vec![],

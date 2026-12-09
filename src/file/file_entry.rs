@@ -33,11 +33,13 @@ use tokio_util::io::ReaderStream;
 
 const FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
+#[derive(Debug)]
 pub struct FileEntry {
     pub meta: FileMeta,
     pub content: ContentCache,
 }
 
+#[derive(Debug)]
 pub struct ContentCache {
     pub raw: Option<Bytes>,
     pub gzip: Option<Bytes>,

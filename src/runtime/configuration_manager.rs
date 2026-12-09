@@ -5,7 +5,6 @@ use arc_swap::ArcSwap;
 use crate::config::{binding::Binding, core::Core};
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::GruxiErrorKind;
-use crate::file::file_reader_cache::reload_file_reader_cache;
 use crate::runtime::binding_manager::{BindingManager, get_binding_manager};
 use crate::runtime::site_manager::{SiteManager, get_site_manager};
 use crate::telemetry::init::get_telemetry_binding;
@@ -77,8 +76,8 @@ impl ConfigurationManager {
             sites.notify_bindings_changed();
         }
         // Check for file cache changes
-        if old_core.file_cache != new_core.file_cache || old_core.caching != new_core.caching || old_core.gzip != new_core.gzip || old_core.http_caching != new_core.http_caching {
-            reload_file_reader_cache();
+        if old_core.gzip != new_core.gzip {
+            sites.refresh_caches(&new_core.gzip)?;
         }
 
         let old_admin = &old_core.admin_portal;

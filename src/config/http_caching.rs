@@ -1,16 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct HttpCaching {
-    // We only set this, and we internally control the others
-    pub enabled_caching: bool,
-
-    // Internally controlled
-    pub enable_header_etag: bool,
-    pub enable_header_last_modified: bool,
-    pub enable_header_expires: bool,
-    pub enable_header_cache_control: bool,
-}
+#[serde(deny_unknown_fields)]
+pub struct HttpCaching {}
 
 impl Default for HttpCaching {
     fn default() -> Self {
@@ -20,27 +12,23 @@ impl Default for HttpCaching {
 
 impl HttpCaching {
     pub fn new() -> Self {
-        Self {
-            enabled_caching: true,
-            enable_header_etag: true,
-            enable_header_last_modified: true,
-            enable_header_expires: true,
-            enable_header_cache_control: true,
-        }
+        Self {}
     }
 
-    pub fn update_headers_settings(&mut self) {
-        if self.enabled_caching {
-            self.enable_header_etag = true;
-            self.enable_header_last_modified = true;
-            self.enable_header_expires = true;
-            self.enable_header_cache_control = true;
-        } else {
-            self.enable_header_etag = false;
-            self.enable_header_last_modified = false;
-            self.enable_header_expires = false;
-            self.enable_header_cache_control = false;
-        }
+    pub fn is_etag_enabled(&self) -> bool {
+        true
+    }
+
+    pub fn is_last_modified_enabled(&self) -> bool {
+        true
+    }
+
+    pub fn is_expires_enabled(&self) -> bool {
+        true
+    }
+
+    pub fn is_cache_control_enabled(&self) -> bool {
+        true
     }
 
     pub fn sanitize(&mut self) {}

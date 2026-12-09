@@ -56,9 +56,6 @@ async fn editor_save_preserves_api_resources_and_applies_new_site_processor() {
     let original_gzip = config["gzip"]["is_enabled"].as_bool().unwrap();
     assert_eq!(client.request_raw("PUT", "/api/core", "{ not json").await.status, 400);
     let mut invalid = config.clone();
-    invalid["file_cache"]["cache_item_size"] = json!(0);
-    assert_eq!(client.put("/api/core", Some(&invalid)).await.status, 400);
-    invalid = config.clone();
     invalid["gzip"]["compressible_content_types"] = json!(["text/html,application/json"]);
     assert_eq!(client.put("/api/core", Some(&invalid)).await.status, 400);
     invalid = config.clone();

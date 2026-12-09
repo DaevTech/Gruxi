@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct FileCache {
-    pub is_enabled: bool,                   // Whether main file cache is enabled
     pub cache_item_size: u64,               // in number of items, to aim for, not a hard limit
     pub cache_max_size_per_file: u64,       // Max size per file in bytes
     pub max_item_lifetime: u64,             // in seconds
@@ -17,7 +16,6 @@ impl Default for FileCache {
 impl FileCache {
     pub fn new() -> Self {
         FileCache {
-            is_enabled: true,
             cache_item_size: 1000,
             cache_max_size_per_file: 1024 * 1024, // bytes
             max_item_lifetime: 60,                // seconds
@@ -42,6 +40,10 @@ impl FileCache {
         // Validate max_item_lifetime
         if self.max_item_lifetime == 0 {
             errors.push("Max item lifetime cannot be 0".to_string());
+        }
+
+        if [self.cache_item_size, self.cache_max_size_per_file, self.max_item_lifetime].iter().any(|value| *value > i64::MAX as u64) {
+            errors.push("File cache values must fit in a database integer".to_string());
         }
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }

@@ -31,3 +31,45 @@ pub(super) async fn read_site(request: &mut GruxiRequest) -> Result<Site, GruxiR
     }
     Ok(site)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::body::Bytes;
+
+    fn request(value: &serde_json::Value) -> GruxiRequest {
+        GruxiRequest::new(hyper::Request::builder()
+            .uri("/api/sites")
+            .body(Bytes::from(value.to_string()))
+            .unwrap())
+    }
+
+    #[tokio::test]
+    async fn site_payload_defaults_and_validates_caching() {
+        let site = Site::new();
+        let mut value = serde_json::to_value(site).unwrap();
+        value.as_object_mut().unwrap().remove("file_cache_config");
+        value.as_object_mut().unwrap().remove("http_caching_config");
+        value.as_object_mut().unwrap().remove("is_short_lived_caches_allowed");
+        let defaulted = read_site(&mut request(&value)).await.ok().unwrap();
+        assert!(defaulted.file_cache_config.is_none());
+        assert!(defaulted.http_caching_config.is_none());
+        assert!(!defaulted.is_short_lived_caches_allowed);
+        value["file_cache_config"] = serde_json::to_value(crate::config::file_cache::FileCache::new()).unwrap();
+        value["http_caching_config"] = serde_json::json!({});
+        let enabled = read_site(&mut request(&value)).await.ok().unwrap();
+        assert!(enabled.file_cache_config.is_some());
+        assert!(enabled.http_caching_config.is_some());
+        assert_eq!(serde_json::to_value(&enabled).unwrap()["http_caching_config"], serde_json::json!({}));
+        value["http_caching_config"]["enable_header_etag"] = true.into();
+        assert!(read_site(&mut request(&value)).await.is_err());
+        value["http_caching_config"] = serde_json::json!({});
+        value["file_cache_config"]["cache_item_size"] = 0.into();
+        assert!(read_site(&mut request(&value)).await.is_err());
+        value["file_cache_config"] = serde_json::Value::Null;
+        value["http_caching_config"] = serde_json::Value::Null;
+        let disabled = read_site(&mut request(&value)).await.ok().unwrap();
+        assert!(disabled.file_cache_config.is_none());
+        assert!(disabled.http_caching_config.is_none());
+    }
+}

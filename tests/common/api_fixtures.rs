@@ -2,6 +2,40 @@
 
 use super::api_client::{ApiClient, ApiResponse};
 use serde_json::Value;
+use std::net::SocketAddr;
+
+pub struct CachingSite {
+    pub addr: SocketAddr,
+    _binding: CreatedResource,
+    _site: CreatedResource,
+}
+
+impl CachingSite {
+    pub async fn new() -> Self {
+        let client = ApiClient::login().await;
+        let mut payload = site_payload();
+        payload["hostnames"] = serde_json::json!(["127.0.0.1"]);
+        payload["request_handlers"] = serde_json::json!([{
+            "id": uuid::Uuid::new_v4().to_string(),
+            "is_enabled": true,
+            "name": "Caching test",
+            "url_match": ["*"],
+            "processor": { "type": "static", "config": {
+                "id": uuid::Uuid::new_v4().to_string(),
+                "web_root": std::env::current_dir().unwrap().join("www-default").to_str().unwrap().replace('\\', "/"),
+                "web_root_index_file_list": ["index.html"]
+            }}
+        }]);
+        let (site, response) = CreatedResource::create(&client, "/api/sites", payload).await;
+        assert_eq!(response.status, 201, "{}", response.body);
+        let (binding, response) = CreatedResource::create(&client, "/api/bindings", binding_payload()).await;
+        assert_eq!(response.status, 201, "{}", response.body);
+        let addr = SocketAddr::from(([127, 0, 0, 1], binding.payload["port"].as_u64().unwrap() as u16));
+        let response = client.put(&format!("{}/bindings/{}", site.path(), binding.id), None).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        Self { addr, _binding: binding, _site: site }
+    }
+}
 
 /// Find a free local TCP port (high range, so it will not collide with Gruxi's own bindings).
 pub fn free_port() -> u16 {
@@ -70,6 +104,13 @@ pub fn binding_payload() -> Value {
 pub fn site_payload() -> Value {
     serde_json::json!({
         "id": uuid::Uuid::new_v4().to_string(),
+        "is_short_lived_caches_allowed": true,
+        "file_cache_config": {
+            "cache_item_size": 1000,
+            "cache_max_size_per_file": 1048576,
+            "max_item_lifetime": 60
+        },
+        "http_caching_config": {},
         "hostnames": ["example.com"],
         "is_default": false,
         "is_enabled": true,

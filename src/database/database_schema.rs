@@ -77,6 +77,7 @@ pub fn set_schema_version(version: i32) -> Result<(), String> {
     Ok(())
 }
 
+
 //
 //  SQL Statements for initializing the database schema
 //
@@ -125,7 +126,13 @@ fn get_init_sql() -> Vec<String> {
         tls_automatic_enabled BOOLEAN NOT NULL DEFAULT 0,
         force_tls BOOLEAN NOT NULL DEFAULT 0,
         force_tls_port INTEGER NOT NULL DEFAULT 443,
-        canonical_host TEXT NOT NULL DEFAULT ''
+        canonical_host TEXT NOT NULL DEFAULT '',
+        is_short_lived_caches_allowed INTEGER NOT NULL DEFAULT 0 CHECK(is_short_lived_caches_allowed IN (0, 1)),
+        file_cache_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(file_cache_is_enabled IN (0, 1)),
+        file_cache_cache_item_size INTEGER NOT NULL DEFAULT 1000 CHECK(typeof(file_cache_cache_item_size) = 'integer' AND file_cache_cache_item_size > 0),
+        file_cache_max_size_per_file INTEGER NOT NULL DEFAULT 1048576 CHECK(typeof(file_cache_max_size_per_file) = 'integer' AND file_cache_max_size_per_file > 0),
+        file_cache_max_item_lifetime INTEGER NOT NULL DEFAULT 60 CHECK(typeof(file_cache_max_item_lifetime) = 'integer' AND file_cache_max_item_lifetime > 0),
+        http_caching_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(http_caching_is_enabled IN (0, 1))
     );"
         .to_string(),
         // Junction table for many-to-many relationship between bindings and sites

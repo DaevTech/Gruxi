@@ -7,7 +7,6 @@ use crate::core::operation_mode::{get_operation_mode_as_string, is_valid_operati
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{AdminApiError, GruxiErrorKind};
 use crate::file::app_paths::get_app_paths;
-use crate::file::file_reader_cache::get_file_reader_cache;
 use crate::file::normalized_path::NormalizedPath;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
@@ -699,7 +698,9 @@ pub async fn admin_post_cache_clear_endpoint(gruxi_request: &mut GruxiRequest, _
     }
 
     // Clear the file reader cache
-    get_file_reader_cache().clear_cache().await;
+    for site in crate::runtime::site_manager::get_site_manager().get_sites() {
+        site.file_cache.clear_cache().await;
+    }
     get_compression_cache().clear_cache().await;
 
     let return_message = "Caches cleared".to_string();

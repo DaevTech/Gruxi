@@ -142,8 +142,6 @@ async fn accept_tcp_stream(listener: &TcpListener) -> std::io::Result<(TcpStream
 }
 
 pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listener: Arc<TcpListener>) {
-    let should_increment_connections_in_queue = !binding_runtime.binding.is_admin && !binding_runtime.binding.is_telemetry;
-
     let mut accept_backoff = INITIAL_ACCEPT_BACKOFF;
     if binding_runtime.binding.is_tls {
         let mut site_changes = get_site_manager().subscribe_changes();
@@ -227,17 +225,17 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                                 };
                                 let io = TokioIo::new(tls_stream);
                                 // Increment connections in queue when connection is ready to be served
-                                if should_increment_connections_in_queue {
-                                    get_monitoring_state().increment_connections_in_queue();
+                                if local_binding_runtime.should_be_monitored {
+                                    get_monitoring_state().increment_connections_in_queue(&local_binding_runtime.binding.id);
                                 }
 
-                                if let Err(panic) = std::panic::AssertUnwindSafe(serve_connection(io, local_binding_runtime, remote_socket)).catch_unwind().await {
+                                if let Err(panic) = std::panic::AssertUnwindSafe(serve_connection(io, local_binding_runtime.clone(), remote_socket)).catch_unwind().await {
                                     handle_connection_panic(panic);
                                 }
 
                                 // Decrement when connection is fully handled
-                                if should_increment_connections_in_queue {
-                                    get_monitoring_state().decrement_connections_in_queue();
+                                if local_binding_runtime.should_be_monitored {
+                                    get_monitoring_state().decrement_connections_in_queue(&local_binding_runtime.binding.id);
                                 }
                             });
                         }
@@ -270,8 +268,8 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
 
                             tokio::spawn(async move {
                                 // Increment connections in queue when connection is ready to be served
-                                if should_increment_connections_in_queue {
-                                    get_monitoring_state().increment_connections_in_queue();
+                                if local_binding_runtime.should_be_monitored {
+                                    get_monitoring_state().increment_connections_in_queue(&local_binding_runtime.binding.id);
                                 }
 
                                 if let Err(panic) = std::panic::AssertUnwindSafe(serve_connection(io, local_binding_runtime.clone(), remote_socket)).catch_unwind().await {
@@ -279,8 +277,8 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                                 }
 
                                 // Decrement when connection is fully handled
-                                if should_increment_connections_in_queue {
-                                    get_monitoring_state().decrement_connections_in_queue();
+                                if local_binding_runtime.should_be_monitored {
+                                    get_monitoring_state().decrement_connections_in_queue(&local_binding_runtime.binding.id);
                                 }
                             });
                         }
@@ -330,11 +328,6 @@ where
     let svc = service_fn(move |req: Request<Incoming>| {
         let binding_runtime = local_binding_runtime.clone();
         async move {
-            // Count the request in monitoring, except for admin bindings
-            if !binding_runtime.binding.is_admin && !binding_runtime.binding.is_telemetry {
-                get_monitoring_state().increment_requests_served();
-            }
-
             let mut gruxi_request = GruxiRequest::from_hyper(req);
             gruxi_request.set_tls_connection(binding_runtime.binding.is_tls);
             gruxi_request.set_remote_ip(remote_addr);
@@ -409,7 +402,7 @@ mod tests {
         assert!(stream.nodelay().unwrap());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tls_listener_closes_stalled_handshake() {
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let addr = listener.local_addr().unwrap();

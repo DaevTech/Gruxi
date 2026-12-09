@@ -63,9 +63,7 @@ const expandedItems = reactive({
     siteSubsections: {},
     phpCgiHandlers: {},
     coreSubsections: {
-        fileCache: false,
         gzip: false,
-        httpCaching: false,
         logging: false,
     },
 });
@@ -383,7 +381,28 @@ const addSite = () => {
         force_tls: false,
         force_tls_port: 443,
         canonical_host: '',
+        is_short_lived_caches_allowed: false,
+        file_cache_config: null,
+        http_caching_config: null,
     });
+};
+
+const addSiteFileCache = (site) => {
+    if (!site.file_cache_config) {
+        site.file_cache_config = {
+            cache_item_size: 1000,
+            cache_max_size_per_file: 1024 * 1024,
+            max_item_lifetime: 60,
+        };
+    }
+    expandedItems.siteSubsections[`${site.id}-configuration`] = true;
+    expandedItems.siteSubsections[`${site.id}-file-cache`] = true;
+};
+
+const addSiteHttpCaching = (site) => {
+    site.http_caching_config = {};
+    expandedItems.siteSubsections[`${site.id}-configuration`] = true;
+    expandedItems.siteSubsections[`${site.id}-http-caching`] = true;
 };
 
 // Remove site
@@ -613,16 +632,6 @@ const bytesToMb = (bytes) => {
 const mbToBytes = (mb) => {
     return Math.round(mb * 1024 * 1024);
 };
-
-// Computed properties for MB values
-const fileCacheMaxSizePerFileMb = computed({
-    get: () => (config.value?.core?.file_cache?.cache_max_size_per_file ? bytesToMb(config.value.core.file_cache.cache_max_size_per_file) : 0),
-    set: (value) => {
-        if (config.value?.core?.file_cache) {
-            config.value.core.file_cache.cache_max_size_per_file = mbToBytes(value);
-        }
-    },
-});
 
 const serverMaxBodySizeMb = computed({
     get: () => (config.value?.core?.server_settings?.max_body_size ? bytesToMb(config.value.core.server_settings.max_body_size) : 0),
@@ -1257,6 +1266,78 @@ onMounted(() => {
                                     </div>
                                 </div>
                             </div>
+
+                            <div class="configuration-sections">
+                                <div class="subsection-header compact" @click="toggleSiteSubsection(site.id, 'configuration')">
+                                    <div class="header-left">
+                                        <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'configuration') }">▶</span>
+                                        <h5 class="subsection-title">Configuration Sections</h5>
+                                    </div>
+                                    <div class="processors-toolbar">
+                                        <button v-if="!site.file_cache_config" @click.stop="addSiteFileCache(site)" class="add-button small">+ File Cache</button>
+                                        <button v-if="!site.http_caching_config" @click.stop="addSiteHttpCaching(site)" class="add-button small">+ HTTP Caching</button>
+                                    </div>
+                                </div>
+
+                                <div v-if="isSiteSubsectionExpanded(site.id, 'configuration')">
+                                    <div class="form-grid compact">
+                                        <div class="form-field full-width">
+                                            <label>
+                                                <input v-model="site.is_short_lived_caches_allowed" type="checkbox" />
+                                                Allow Short-Lived Caches
+                                                <span class="help-icon" data-tooltip="Allow short-lived caches for frequently accessed files when the file cache is disabled, and for compressed responses.">?</span>
+                                            </label>
+                                        </div>
+                                    </div>
+                                    <div v-if="site.file_cache_config" class="processor-item">
+                                        <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'file-cache')">
+                                            <div class="header-left">
+                                                <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'file-cache') }">▶</span>
+                                                <span class="hierarchy-indicator">⚡</span>
+                                                <h6>File Cache</h6>
+                                                <span class="default-badge">ENABLED</span>
+                                            </div>
+                                            <button @click.stop="site.file_cache_config = null" class="remove-button compact small">Remove</button>
+                                        </div>
+                                        <div v-if="isSiteSubsectionExpanded(site.id, 'file-cache')" class="item-content">
+                                            <div class="form-grid compact">
+                                                <div class="form-grid">
+                                                    <div class="form-field">
+                                                        <label>Max Cached Files/Directories <span class="help-icon" data-tooltip="Target number of files and directories to cache for this site.">?</span></label>
+                                                        <input v-model.number="site.file_cache_config.cache_item_size" type="number" min="1" />
+                                                    </div>
+                                                    <div class="form-field">
+                                                        <label>Max Size Per File (MB) <span class="help-icon" data-tooltip="Files larger than this size are not cached.">?</span></label>
+                                                        <input
+                                                            :value="site.file_cache_config.cache_max_size_per_file / (1024 * 1024)"
+                                                            @change="site.file_cache_config.cache_max_size_per_file = $event.target.value === '' ? '' : mbToBytes(Number($event.target.value))"
+                                                            type="number" min="0.00000095367431640625" step="any"
+                                                        />
+                                                    </div>
+                                                    <div class="form-field">
+                                                        <label>Max Time To Keep a File Cached (seconds) <span class="help-icon" data-tooltip="Longer durations can delay the visibility of file changes.">?</span></label>
+                                                        <input v-model.number="site.file_cache_config.max_item_lifetime" type="number" min="1" />
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div v-if="site.http_caching_config" class="processor-item">
+                                        <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'http-caching')">
+                                            <div class="header-left">
+                                                <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'http-caching') }">▶</span>
+                                                <span class="hierarchy-indicator">⚡</span>
+                                                <h6>HTTP Caching</h6>
+                                                <span class="default-badge">ENABLED</span>
+                                            </div>
+                                            <button @click.stop="site.http_caching_config = null" class="remove-button compact small">Remove</button>
+                                        </div>
+                                        <div v-if="isSiteSubsectionExpanded(site.id, 'http-caching')" class="item-content">
+                                            <p>Enables ETag, Last-Modified, Expires and Cache-Control headers for static files.</p>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -1434,79 +1515,6 @@ onMounted(() => {
                                     <input v-model="config.core.telemetry.bearer_token" type="text" placeholder="Enter bearer token for telemetry endpoints" />
                                 </div>
                             </div>
-                        </div>
-                    </div>
-
-                    <!-- Caching Settings -->
-                    <div class="binding-item">
-                        <div class="item-header compact" @click="toggleCoreSubsection('caching')">
-                            <div class="header-left">
-                                <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('caching') }">▶</span>
-                                <span class="hierarchy-indicator">⚡</span>
-                                <h4>Caching</h4>
-                                <span v-if="config.core.file_cache?.is_enabled" class="default-badge">FILE CACHE ENABLED</span>
-                                <span v-if="!config.core.file_cache?.is_enabled" class="admin-badge">FILE CACHE DISABLED</span>
-                                <span v-if="!config.core.file_cache?.is_enabled && config.core.caching?.is_short_lived_caches_allowed" class="default-badge">SHORT LIVED CACHE ENABLED</span>
-                                <span v-if="config.core.http_caching?.enabled_caching" class="default-badge">HTTP CACHING HEADERS ENABLED</span>
-                            </div>
-                        </div>
-
-                        <div v-if="isCoreSubsectionExpanded('caching')" class="item-content">
-                            <div class="form-grid compact">
-                                <h5>General</h5>
-                                <div class="form-field full-width">
-                                    <label>
-                                        <input v-model="config.core.caching.is_short_lived_caches_allowed" type="checkbox" />
-                                        Allow Short-Lived Caches when File Cache is Disabled
-                                        <span class="help-icon" data-tooltip="Allow short-lived caches for data that are frequently accessed and for a short duration. This only has effect if main file cache is disabled.">?</span>
-                                    </label>
-                                </div>
-                            </div>
-
-                            <hr />
-
-                            <div class="form-grid compact">
-                                <h5>File Cache</h5>
-
-                                <div class="form-grid">
-                                    <div class="form-field full-width">
-                                        <label>
-                                            <input v-model="config.core.file_cache.is_enabled" type="checkbox" />
-                                            Enable File Caching
-                                            <span class="help-icon" data-tooltip="Enable or disable file caching in the Gruxi server.">?</span>
-                                        </label>
-                                    </div>
-
-                                    <div class="form-field">
-                                        <label>Max Cached Files/Directories <span class="help-icon" data-tooltip="Maximum number of files/directories to cache in the file cache.">?</span></label>
-                                        <input v-model.number="config.core.file_cache.cache_item_size" type="number" min="1" />
-                                    </div>
-                                    <div class="form-field">
-                                        <label>Max Size Per File (MB) <span class="help-icon" data-tooltip="Maximum size of each file to be cached in megabytes. If larger, the file will not be cached.">?</span></label>
-                                        <input v-model.number="fileCacheMaxSizePerFileMb" type="number" min="0" step="0.01" />
-                                    </div>
-                                    <div class="form-field">
-                                        <label>Max Time To Keep a File Cached (seconds) <span class="help-icon" data-tooltip="Maximum time in seconds to keep a file/directory in the cache before it is eligible for eviction. Longer durations will also make file changes less frequently reflected in the cache.">?</span></label>
-                                        <input v-model.number="config.core.file_cache.max_item_lifetime" type="number" min="0" />
-                                    </div>
-                                </div>
-                            </div>
-
-                            <hr />
-
-                             <div class="form-grid compact">
-                                <h5>HTTP Caching Headers</h5>
-
-                                <div class="form-field full-width">
-                                    <label>
-                                        <input v-model="config.core.http_caching.enabled_caching" type="checkbox" />
-                                        Enable HTTP Caching Headers
-                                        <span class="help-icon" data-tooltip="When enabled, Gruxi will add caching-related HTTP headers (ETag, Last-Modified, Expires, Cache-Control) to responses for static files. This improves performance by allowing browsers to cache files locally.">?</span>
-                                    </label>
-                                </div>
-                            </div>
-
-
                         </div>
                     </div>
 
@@ -2728,7 +2736,8 @@ hr {
 .request-processing-section,
 .processors-section,
 .tls-settings-section,
-.logging-settings-section {
+.logging-settings-section,
+.configuration-sections {
     margin: 1rem 1rem;
     padding: 5px;
     background: #f8fafc;

@@ -1,5 +1,6 @@
 use crate::config::admin_portal::AdminPortal;
 use crate::config::binding::Protocol;
+use crate::config::{file_cache::FileCache, http_caching::HttpCaching};
 use crate::config::{binding::Binding, site::Site};
 use uuid::Uuid;
 
@@ -39,6 +40,9 @@ pub fn get_telemetry_site(admin_portal: &AdminPortal) -> Site {
         force_tls: false,
         force_tls_port: 8001,
         canonical_host: "".to_string(),
+        file_cache_config: Some(FileCache::new()),
+        http_caching_config: Some(HttpCaching::new()),
+        ..Site::new()
     };
 
     admin_portal.apply_site_tls(&mut telemetry_site);

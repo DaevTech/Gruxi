@@ -1,11 +1,12 @@
+use dashmap::DashMap;
+
+use crate::trace;
+
+#[derive(Debug)]
 pub struct CompressionPolicy {
     compressible_content_types: Vec<String>,
     compressible_content_types_cache: DashMap<String, bool>,
 }
-
-use dashmap::DashMap;
-
-use crate::trace;
 
 impl CompressionPolicy {
     pub fn new(compressible_content_types: Vec<String>) -> Self {

@@ -15,6 +15,20 @@ test('editing a nested processor saves its owning site', async () => {
     assert.deepEqual(updates, draft);
 });
 
+test('editing one site cache saves only that site with its complete settings', async () => {
+    const original = [
+        { id: 'one', is_short_lived_caches_allowed: true, file_cache_config: { cache_item_size: 10, cache_max_size_per_file: 1024, max_item_lifetime: 60 }, http_caching_config: {} },
+        { id: 'two', is_short_lived_caches_allowed: false, file_cache_config: null, http_caching_config: null },
+    ];
+    const draft = structuredClone(original);
+    draft[0].file_cache_config.cache_item_size = 50;
+    draft[0].http_caching_config = null;
+    const updates = [];
+    await saveResourceChanges({ update: async (site) => { updates.push(site); return site; } }, original, draft, () => {});
+    assert.deepEqual(updates, [draft[0]]);
+    assert.deepEqual(draft[1], original[1]);
+});
+
 test('editor loads resources without prefetching site relationships', async () => {
     const originalFetch = globalThis.fetch;
     const calls = [];

@@ -16,6 +16,7 @@ const MIGRATIONS: &[Migration] = &[
     (10, 11, migrate_db_10_to_11),
     (11, 12, migrate_db_11_to_12),
     (12, 13, migrate_db_12_to_13),
+    (13, 14, migrate_db_13_to_14),
 ];
 
 pub fn migrate_database() -> i32 {
@@ -160,6 +161,30 @@ fn migrate_db_12_to_13(connection: &Connection) -> Result<(), sqlite::Error> {
     connection.execute("DELETE FROM server_settings WHERE setting_key = 'max_connection_duration_seconds';")
 }
 
+fn migrate_db_13_to_14(connection: &Connection) -> Result<(), sqlite::Error> {
+    connection.execute("ALTER TABLE sites ADD COLUMN is_short_lived_caches_allowed INTEGER NOT NULL DEFAULT 0 CHECK(is_short_lived_caches_allowed IN (0, 1));")?;
+    connection.execute("ALTER TABLE sites ADD COLUMN file_cache_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(file_cache_is_enabled IN (0, 1));")?;
+    connection.execute("ALTER TABLE sites ADD COLUMN file_cache_cache_item_size INTEGER NOT NULL DEFAULT 1000 CHECK(typeof(file_cache_cache_item_size) = 'integer' AND file_cache_cache_item_size > 0);")?;
+    connection.execute("ALTER TABLE sites ADD COLUMN file_cache_max_size_per_file INTEGER NOT NULL DEFAULT 1048576 CHECK(typeof(file_cache_max_size_per_file) = 'integer' AND file_cache_max_size_per_file > 0);")?;
+    connection.execute("ALTER TABLE sites ADD COLUMN file_cache_max_item_lifetime INTEGER NOT NULL DEFAULT 60 CHECK(typeof(file_cache_max_item_lifetime) = 'integer' AND file_cache_max_item_lifetime > 0);")?;
+    connection.execute("ALTER TABLE sites ADD COLUMN http_caching_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(http_caching_is_enabled IN (0, 1));")?;
+    connection.execute(
+        "UPDATE sites SET
+           is_short_lived_caches_allowed = COALESCE((SELECT CASE setting_value WHEN 'true' THEN 1 WHEN 'false' THEN 0 ELSE -1 END FROM server_settings WHERE setting_key = 'caching_is_short_lived_caches_allowed' LIMIT 1), 1),
+           http_caching_is_enabled = COALESCE((SELECT CASE setting_value WHEN 'true' THEN 1 WHEN 'false' THEN 0 ELSE -1 END FROM server_settings WHERE setting_key = 'http_caching_enabled_caching' LIMIT 1), 1),
+           file_cache_is_enabled = COALESCE((SELECT CASE setting_value WHEN 'true' THEN 1 WHEN 'false' THEN 0 ELSE -1 END FROM server_settings WHERE setting_key = 'file_cache_is_enabled' LIMIT 1), 1),
+           file_cache_cache_item_size = COALESCE((SELECT setting_value FROM server_settings WHERE setting_key = 'file_cache_cache_item_size' LIMIT 1), 1000),
+           file_cache_max_size_per_file = COALESCE((SELECT setting_value FROM server_settings WHERE setting_key = 'file_cache_max_size_per_file' LIMIT 1), 1048576),
+           file_cache_max_item_lifetime = COALESCE((SELECT setting_value FROM server_settings WHERE setting_key = 'file_cache_max_item_lifetime' LIMIT 1), 60);"
+    )?;
+    connection.execute(
+        "DELETE FROM server_settings WHERE setting_key IN (
+          'caching_is_short_lived_caches_allowed', 'http_caching_enabled_caching',
+          'file_cache_is_enabled', 'file_cache_cache_item_size',
+          'file_cache_max_size_per_file', 'file_cache_max_item_lifetime'
+        );"
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,7 +200,7 @@ mod tests {
             .execute("CREATE TABLE php_processors (id TEXT); CREATE TABLE php_cgi_handlers (id TEXT, request_timeout INTEGER);")
             .unwrap();
         connection
-            .execute("CREATE TABLE sites (tls_cert_path TEXT, tls_key_path TEXT); CREATE TABLE bindings (id TEXT, is_admin BOOLEAN);")
+            .execute("CREATE TABLE sites (id TEXT PRIMARY KEY, tls_cert_path TEXT, tls_key_path TEXT); CREATE TABLE bindings (id TEXT, is_admin BOOLEAN);")
             .unwrap();
         connection
             .execute(
@@ -183,23 +208,24 @@ mod tests {
                 INSERT INTO server_settings VALUES ('max_connection_duration_seconds', '120'), ('max_body_size', '1024');",
             )
             .unwrap();
-        connection.execute("INSERT INTO sites VALUES ('./certs/site.pem', 'certs/key.pem');").unwrap();
+        connection.execute("INSERT INTO sites VALUES ('site-1', './certs/site.pem', 'certs/key.pem');").unwrap();
 
-        assert_eq!(apply_migrations(&connection, 2), 13);
+        assert_eq!(apply_migrations(&connection, 2), 14);
 
         let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
         assert_eq!(version.next().unwrap(), sqlite::State::Row);
-        assert_eq!(version.read::<String, _>(0).unwrap(), "13");
+        assert_eq!(version.read::<String, _>(0).unwrap(), "14");
         let mut settings = connection.prepare("SELECT setting_key, setting_value FROM server_settings").unwrap();
         assert_eq!(settings.next().unwrap(), sqlite::State::Row);
         assert_eq!(settings.read::<String, _>(0).unwrap(), "max_body_size");
         assert_eq!(settings.read::<String, _>(1).unwrap(), "1024");
         assert_eq!(settings.next().unwrap(), sqlite::State::Done);
-        let mut site = connection.prepare("SELECT tls_cert_path, tls_key_path, force_tls_port FROM sites").unwrap();
+        let mut site = connection.prepare("SELECT tls_cert_path, tls_key_path, force_tls_port, is_short_lived_caches_allowed, file_cache_is_enabled, http_caching_is_enabled FROM sites").unwrap();
         assert_eq!(site.next().unwrap(), sqlite::State::Row);
         assert_eq!(site.read::<String, _>(0).unwrap(), "site.pem");
         assert_eq!(site.read::<String, _>(1).unwrap(), "key.pem");
         assert_eq!(site.read::<i64, _>(2).unwrap(), 443);
+        for index in 3..=5 { assert_eq!(site.read::<i64, _>(index).unwrap(), 1); }
         assert!(connection.prepare("SELECT server_software_spoof FROM php_processors").is_ok());
         assert!(connection.prepare("SELECT protocol FROM bindings").is_ok());
         assert!(connection.prepare("SELECT is_admin FROM bindings").is_err());
@@ -211,8 +237,69 @@ mod tests {
     fn migrations_leave_unmatched_versions_unchanged() {
         let connection = sqlite::open(":memory:").unwrap();
         assert_eq!(apply_migrations(&connection, 1), 1);
-        assert_eq!(apply_migrations(&connection, 13), 13);
         assert_eq!(apply_migrations(&connection, 14), 14);
+        assert_eq!(apply_migrations(&connection, 15), 15);
+    }
+
+    #[test]
+    fn migration_copies_cache_settings_for_each_site_and_removes_only_old_keys() {
+        let connection = sqlite::open(":memory:").unwrap();
+        connection.execute(
+            "CREATE TABLE gruxi (gruxi_key TEXT, gruxi_value TEXT);
+             INSERT INTO gruxi VALUES ('schema_version', '13');
+             CREATE TABLE sites (id TEXT PRIMARY KEY);
+             INSERT INTO sites VALUES ('a'), ('b');
+             CREATE TABLE server_settings (setting_key TEXT, setting_value TEXT);
+             INSERT INTO server_settings VALUES
+                ('caching_is_short_lived_caches_allowed', 'true'),
+                ('http_caching_enabled_caching', 'false'),
+                ('file_cache_is_enabled', 'false'),
+                ('file_cache_cache_item_size', '17'),
+                ('file_cache_max_size_per_file', '12345'),
+                ('file_cache_max_item_lifetime', '42'),
+                ('max_body_size', '1024');"
+        ).unwrap();
+        migrate_db_helper(&connection, 13, 14, migrate_db_13_to_14).unwrap();
+        let mut rows = connection.prepare(
+            "SELECT id, is_short_lived_caches_allowed, http_caching_is_enabled, file_cache_is_enabled,
+                    file_cache_cache_item_size, file_cache_max_size_per_file, file_cache_max_item_lifetime
+             FROM sites ORDER BY id"
+        ).unwrap();
+        for id in ["a", "b"] {
+            assert_eq!(rows.next().unwrap(), sqlite::State::Row);
+            assert_eq!(rows.read::<String, _>(0).unwrap(), id);
+            assert_eq!(rows.read::<i64, _>(1).unwrap(), 1);
+            for index in 2..=3 { assert_eq!(rows.read::<i64, _>(index).unwrap(), 0); }
+            assert_eq!(rows.read::<i64, _>(4).unwrap(), 17);
+            assert_eq!(rows.read::<i64, _>(5).unwrap(), 12345);
+            assert_eq!(rows.read::<i64, _>(6).unwrap(), 42);
+        }
+        assert_eq!(rows.next().unwrap(), sqlite::State::Done);
+        let mut remaining = connection.prepare("SELECT setting_key FROM server_settings").unwrap();
+        assert_eq!(remaining.next().unwrap(), sqlite::State::Row);
+        assert_eq!(remaining.read::<String, _>(0).unwrap(), "max_body_size");
+        assert_eq!(remaining.next().unwrap(), sqlite::State::Done);
+    }
+
+    #[test]
+    fn invalid_cache_migration_rolls_back() {
+        let connection = sqlite::open(":memory:").unwrap();
+        connection.execute(
+            "CREATE TABLE gruxi (gruxi_key TEXT, gruxi_value TEXT);
+             INSERT INTO gruxi VALUES ('schema_version', '13');
+             CREATE TABLE sites (id TEXT PRIMARY KEY);
+             INSERT INTO sites VALUES ('a');
+             CREATE TABLE server_settings (setting_key TEXT, setting_value TEXT);
+             INSERT INTO server_settings VALUES ('file_cache_cache_item_size', 'invalid');"
+        ).unwrap();
+        assert!(migrate_db_helper(&connection, 13, 14, migrate_db_13_to_14).is_err());
+        assert!(connection.prepare("SELECT file_cache_is_enabled FROM sites").is_err());
+        let mut version = connection.prepare("SELECT gruxi_value FROM gruxi").unwrap();
+        assert_eq!(version.next().unwrap(), sqlite::State::Row);
+        assert_eq!(version.read::<String, _>(0).unwrap(), "13");
+        let mut setting = connection.prepare("SELECT setting_value FROM server_settings").unwrap();
+        assert_eq!(setting.next().unwrap(), sqlite::State::Row);
+        assert_eq!(setting.read::<String, _>(0).unwrap(), "invalid");
     }
 
     #[test]

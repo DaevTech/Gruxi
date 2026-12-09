@@ -1,4 +1,5 @@
 use crate::config::binding::Protocol;
+use crate::config::{file_cache::FileCache, http_caching::HttpCaching};
 use crate::error;
 use crate::http::request_handlers::processor_trait::ProcessorTrait;
 use crate::runtime::configuration_manager::get_configuration_manager;
@@ -122,6 +123,9 @@ pub fn get_admin_portal_site() -> Site {
         force_tls: false, // No need to force TLS since this site is only served on the admin TLS port
         force_tls_port: 8000,
         canonical_host: "".to_string(),
+        file_cache_config: Some(FileCache::new()),
+        http_caching_config: Some(HttpCaching::new()),
+        ..Site::new()
     };
 
     core_config.admin_portal.apply_site_tls(&mut admin_site);

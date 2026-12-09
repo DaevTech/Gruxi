@@ -1,6 +1,5 @@
 use crate::error;
 use crate::file::file_entry::{ContentResult, FileMeta};
-use crate::file::file_reader_cache::get_file_reader_cache;
 use crate::http::http_util::trailing_slash_check;
 use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
 use crate::runtime::binding_manager::BindingRuntime;
@@ -122,7 +121,7 @@ impl ProcessorTrait for StaticFileProcessor {
             ))));
         }
 
-        let file_reader_cache = get_file_reader_cache();
+        let file_reader_cache = &site.file_cache;
         let mut file_data = file_reader_cache.get_file_metadata(normalized_path.get_full_path()).await;
 
         if let Err(response) = trailing_slash_check(file_data.clone(), path) {
@@ -294,6 +293,40 @@ mod tests {
         BindingRuntime::new(Binding::new())
     }
 
+    fn site_with_http_caching() -> Site {
+        let mut site = Site::new();
+        site.file_cache_config = Some(crate::config::file_cache::FileCache::new());
+        site.http_caching_config = Some(crate::config::http_caching::HttpCaching::new());
+        site.rebuild_file_cache(&crate::config::gzip::Gzip::new());
+        site
+    }
+
+    #[tokio::test]
+    async fn caching_headers_follow_each_site_for_the_same_file() {
+        let dir = std::env::temp_dir().join(format!("gruxi-static-cache-sites-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "content").unwrap();
+        let mut processor = StaticFileProcessor::new(dir.to_string_lossy().to_string(), vec![]);
+        processor.initialize();
+        let enabled = site_with_http_caching();
+        let mut disabled = Site::new();
+        disabled.rebuild_file_cache(&crate::config::gzip::Gzip::new());
+
+        for (site, expected) in [(&enabled, true), (&disabled, false)] {
+            let request = hyper::Request::builder().uri("/sample.txt").body(Bytes::new()).unwrap();
+            let response = processor.handle_request(
+                &mut GruxiRequest::new(request), site, &test_binding_runtime(), &ProcessorManager::from_site(site)
+            ).await.unwrap();
+            assert_eq!(response.get_status(), 200);
+            for name in [hyper::header::ETAG, hyper::header::LAST_MODIFIED, hyper::header::EXPIRES, hyper::header::CACHE_CONTROL] {
+                assert_eq!(response.headers().contains_key(name), expected);
+            }
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn blocked_directories_do_not_redirect() {
         let dir = std::env::temp_dir().join(format!("gruxi-static-blocked-{}", Uuid::new_v4()));
@@ -326,10 +359,10 @@ mod tests {
 
         let mut processor = StaticFileProcessor::new(dir.to_string_lossy().to_string(), vec![]);
         processor.initialize();
-        let site = Site::new();
+        let site = site_with_http_caching();
         let file_path = NormalizedPath::new(dir.to_str().unwrap(), "/sample.txt", false).unwrap();
         let file_path = file_path.get_full_path();
-        let cache = get_file_reader_cache();
+        let cache = &site.file_cache;
         let etag = cache.get_file_metadata(file_path).await.meta.etag_header.clone().unwrap();
         let request = hyper::Request::builder()
             .uri("/sample.txt")
@@ -355,7 +388,7 @@ mod tests {
 
         let mut processor = StaticFileProcessor::new(dir.to_string_lossy().to_string(), vec!["index.html".into()]);
         processor.initialize();
-        let site = Site::new();
+        let site = site_with_http_caching();
         let binding = test_binding_runtime();
         let processors = ProcessorManager::from_site(&site);
         let request = hyper::Request::builder().uri("/").header(hyper::header::IF_NONE_MATCH, "*").body(Bytes::new()).unwrap();

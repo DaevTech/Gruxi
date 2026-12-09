@@ -1,5 +1,6 @@
 use crate::admin_portal::http_admin_api::*;
 use crate::compression::response_compression::maybe_compress_response;
+use crate::core::monitoring::get_monitoring_state;
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{AdminApiError, GruxiErrorKind, TelemetryApiError};
 use crate::http::http_util::normalize_routing_path;
@@ -28,6 +29,8 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
         gruxi_request.get_headers()
     );
 
+
+
     // Get site manager
     let site_manager = get_site_manager();
     let hostname = gruxi_request.get_hostname();
@@ -35,6 +38,8 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
     let site_runtime = match site_manager.get_site_for_request(&binding_runtime.binding.id, hostname) {
         Ok(site_runtime) => site_runtime,
         Err(_) => {
+            get_monitoring_state().increment_requests_served(&binding_runtime.binding.id);
+
             if hostname.is_empty() {
                 trace!("No hostname provided in request on binding ID: '{}'", &binding_runtime.binding.id);
                 return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::BAD_REQUEST.as_u16()));
@@ -44,6 +49,12 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
             }
         }
     };
+
+     // Count the request in monitoring
+    if binding_runtime.should_be_monitored {
+        get_monitoring_state().increment_requests_served_with_site(&binding_runtime.binding.id, &site_runtime.site.id);
+    }
+
     let mut response = handle_site_request(&mut gruxi_request, &binding_runtime, &site_runtime).await;
     if gruxi_request.get_http_method() == "HEAD" {
         response.omit_head_body();
@@ -160,7 +171,7 @@ async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: 
     // Consider gzipping content if not already gzipped
     let core_config = get_configuration_manager().get_core().load();
     if core_config.gzip.is_enabled {
-        maybe_compress_response(gruxi_request, &mut response, core_config.caching.is_short_lived_caches_allowed).await;
+        maybe_compress_response(gruxi_request, &mut response, site.is_short_lived_caches_allowed, &site.file_cache).await;
     }
 
     if gruxi_request.get_http_method() == "OPTIONS" && !response.headers().contains_key(hyper::header::ALLOW) {

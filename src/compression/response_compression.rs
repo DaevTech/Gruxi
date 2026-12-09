@@ -1,5 +1,5 @@
 use crate::compression::compression_cache::get_compression_cache;
-use crate::file::file_reader_cache::get_file_reader_cache;
+use crate::file::file_reader_cache::FileReaderCache;
 use crate::http::request_response::gruxi_body::GruxiBody::Buffered;
 use crate::http::request_response::gruxi_request::GruxiRequest;
 use crate::http::request_response::gruxi_response::GruxiResponse;
@@ -10,7 +10,7 @@ use http::{HeaderValue, header};
 use hyper::body::Bytes;
 use std::io::Write;
 
-pub async fn maybe_compress_response(request: &GruxiRequest, response: &mut GruxiResponse, is_short_lived_caches_allowed: bool) {
+pub async fn maybe_compress_response(request: &GruxiRequest, response: &mut GruxiResponse, is_short_lived_caches_allowed: bool, file_reader_cache: &FileReaderCache) {
     // Responses without a body must never be touched
     let status = response.get_status();
     if status < 200 || status == 204 || status == 205 || status == 206 || status == 304 {
@@ -62,7 +62,7 @@ pub async fn maybe_compress_response(request: &GruxiRequest, response: &mut Grux
                 let content_length = body_bytes.len() as u64;
                 let content_type = content_type_header.to_str().unwrap_or("");
                 trace!("Compression check: Content-Type header: {}, Content-Length: {}", content_type, content_length);
-                if !is_event_stream(content_type) && get_file_reader_cache().should_compress(content_type, content_length) {
+                if !is_event_stream(content_type) && file_reader_cache.should_compress(content_type, content_length) {
                     trace!("Content is eligible for compression, will compress response");
                     compress_response(response, body_bytes, is_short_lived_caches_allowed).await;
                 }
@@ -173,6 +173,7 @@ pub fn compress_content(content: &[u8]) -> Result<Vec<u8>, std::io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{file_cache::FileCache, gzip::Gzip, http_caching::HttpCaching};
     use crate::http::request_response::body_error::BodyError;
     use flate2::read::GzDecoder;
     use http_body_util::{BodyExt, Full};
@@ -187,14 +188,22 @@ mod tests {
         Bytes::from(vec![b'a'; 2048])
     }
 
+    fn gzip_file_reader_cache() -> FileReaderCache {
+        let gzip = Gzip {
+            is_enabled: true,
+            compressible_content_types: vec!["text/".into(), "Text/Event-Stream".into()],
+        };
+        FileReaderCache::from_settings(Some(&FileCache::new()), Some(&HttpCaching::new()), false, &gzip)
+    }
+
     #[tokio::test]
     async fn streamed_responses_are_not_buffered_or_compressed() {
         let body = Full::new(compressible_body()).map_err(|never| -> BodyError { match never {} }).boxed();
         let mut response = GruxiResponse::new_with_body(200, body);
         response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
         response.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from_static("2048"));
-
-        maybe_compress_response(&gzip_request(), &mut response, false).await;
+        let file_reader_cache = gzip_file_reader_cache();
+        maybe_compress_response(&gzip_request(), &mut response, false, &file_reader_cache).await;
 
         assert!(response.get_buffered_body().is_none());
         assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
@@ -209,7 +218,9 @@ mod tests {
         let mut response = GruxiResponse::new_with_bytes(200, body.clone());
         response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("Text/Event-Stream; charset=utf-8"));
 
-        maybe_compress_response(&gzip_request(), &mut response, false).await;
+        let file_reader_cache = gzip_file_reader_cache();
+        assert!(file_reader_cache.should_compress("Text/Event-Stream; charset=utf-8", body.len() as u64));
+        maybe_compress_response(&gzip_request(), &mut response, false, &file_reader_cache).await;
 
         assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
         assert_eq!(response.get_buffered_body().unwrap(), body);
@@ -217,6 +228,7 @@ mod tests {
 
     #[tokio::test]
     async fn compression_updates_representation_headers_without_discarding_vary() {
+        let file_reader_cache = gzip_file_reader_cache();
         let mut response = GruxiResponse::new_with_bytes(200, compressible_body());
         response.set_resource_id("asset.css".to_string());
         response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/css"));
@@ -224,7 +236,7 @@ mod tests {
         response.headers_mut().insert(header::ETAG, HeaderValue::from_static("\"v1\""));
         response.headers_mut().insert(header::VARY, HeaderValue::from_static("Origin"));
 
-        maybe_compress_response(&gzip_request(), &mut response, false).await;
+        maybe_compress_response(&gzip_request(), &mut response, false, &file_reader_cache).await;
 
         assert_eq!(response.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
         assert!(response.headers().get(header::CONTENT_LENGTH).is_none());
@@ -244,8 +256,10 @@ mod tests {
         response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/css"));
         response.headers_mut().insert(header::VARY, HeaderValue::from_static("Origin, accept-encoding"));
 
-        maybe_compress_response(&gzip_request(), &mut response, false).await;
+        let file_reader_cache = gzip_file_reader_cache();
+        maybe_compress_response(&gzip_request(), &mut response, false, &file_reader_cache).await;
 
+        assert_eq!(response.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
         let vary: Vec<_> = response.headers().get_all(header::VARY).iter().map(|value| value.to_str().unwrap()).collect();
         assert_eq!(vary, vec!["Origin, accept-encoding"]);
     }

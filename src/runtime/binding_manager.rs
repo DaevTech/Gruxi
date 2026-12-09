@@ -23,6 +23,7 @@ pub struct BindingManager {
 
 #[derive(Debug)]
 pub struct BindingRuntime {
+    pub should_be_monitored: bool,
     pub binding: Binding,
     pub stop_binding_token: CancellationToken,
     pub http_builder: Builder<TokioExecutor>,
@@ -41,6 +42,7 @@ impl BindingRuntime {
             .keep_alive_timeout(Duration::from_secs(10));
 
         Self {
+            should_be_monitored: !binding.is_admin && !binding.is_telemetry,
             binding,
             stop_binding_token: CancellationToken::new(),
             http_builder,

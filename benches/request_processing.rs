@@ -22,6 +22,7 @@ pub fn request_processing_benchmark(c: &mut Criterion) {
     let first_binding = bindings.first().unwrap();
 
     let binding_runtime = BindingRuntime {
+        should_be_monitored: false,
         binding: first_binding.clone(),
         stop_binding_token: CancellationToken::new(),
         http_builder: HttpAutoBuilder::new(TokioExecutor::new()),
