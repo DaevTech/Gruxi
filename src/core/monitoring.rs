@@ -1,5 +1,8 @@
+use crate::admin_portal::init::ADMIN_PORTAL_SITE_ID;
+use crate::config::binding::Protocol::{self};
 use crate::runtime::binding_manager::get_binding_manager;
 use crate::runtime::site_manager::get_site_manager;
+use crate::telemetry::init::TELEMETRY_SITE_ID;
 use crate::{debug, error};
 use dashmap::DashMap;
 use std::collections::HashMap;
@@ -23,7 +26,9 @@ pub struct MonitoringState {
 
 #[derive(Debug)]
 pub struct BindingState {
-    binding_id: String,
+    ip: String,
+    port: u16,
+    protocol: &'static str,
     active_connections: AtomicUsize,
     requests_served: AtomicUsize,
     requests_served_last: AtomicUsize,
@@ -34,7 +39,9 @@ pub struct BindingState {
 impl Default for BindingState {
     fn default() -> Self {
         BindingState {
-            binding_id: String::new(),
+            ip: String::new(),
+            port: 0,
+            protocol: "tcp",
             active_connections: AtomicUsize::new(0),
             requests_served: AtomicUsize::new(0),
             requests_served_last: AtomicUsize::new(0),
@@ -113,17 +120,28 @@ impl MonitoringState {
             }
         };
         let bindings_result = binding_manager.get_configuration_bindings();
-        let bindings = match bindings_result {
+        let mut bindings = match bindings_result {
             Ok(b) => b,
             Err(e) => {
                 error!("Failed to get configuration bindings in monitoring task: {:?}", e);
                 return;
             }
         };
-        // Sync the bindings, adding each one in clean state and remove if they no longer exist in the configuration
+        // Sync the bindings, adding each one in clean state and remove if they no longer exist in the configuration, sorted by port
+        bindings.sort_by_key(|b| b.port);
         for binding in &bindings {
+            if binding.is_admin || binding.is_telemetry {
+                continue;
+            }
+
             // Add it in clean state, only if it doesn't already exist
             self.binding_states.entry(binding.id.clone()).or_insert_with(BindingState::default);
+
+            if let Some(mut binding_state) = self.binding_states.get_mut(&binding.id) {
+                binding_state.ip = binding.ip.clone();
+                binding_state.port = binding.port;
+                binding_state.protocol = if binding.protocol == Protocol::Tcp { "tcp" } else { "udp" };
+            }
         }
         // Remove bindings that no longer exist in the configuration
         self.binding_states.retain(|id, _| bindings.iter().any(|b| &b.id == id));
@@ -133,11 +151,17 @@ impl MonitoringState {
         let site_manager = get_site_manager();
         let mut sites_existing_ids = HashMap::new();
         for site in site_manager.get_sites() {
+            // Exceptions
+            if site.id == ADMIN_PORTAL_SITE_ID || site.id == TELEMETRY_SITE_ID {
+                continue;
+            }
+
             self.site_states.entry(site.id.clone()).or_insert_with(SiteState::default);
             sites_existing_ids.insert(site.id.clone(), true);
 
             if let Some(mut site_state) = self.site_states.get_mut(&site.id) {
                 site_state.site_hostnames = site.hostnames.clone();
+                site_state.file_cache_stats.enabled.store(site.file_cache_config.is_some(), Ordering::Relaxed);
 
                 if site.file_cache_config.is_some() {
                     site_state.file_cache_stats.max_items.store(site.file_cache.get_cache_max_capacity() as usize, Ordering::Relaxed);
@@ -210,7 +234,7 @@ impl MonitoringState {
             let current_requests = monitoring_state.get_requests_served();
             let last_requests = monitoring_state.requests_served_last.load(Ordering::Relaxed);
             let requests_per_sec = Self::calculate_requests_per_sec(current_requests, last_requests, elapsed_secs);
-            monitoring_state.requests_served_per_sec.store(requests_per_sec.to_bits() as usize, Ordering::Relaxed);
+            monitoring_state.requests_served_per_sec.store(requests_per_sec, Ordering::Relaxed);
             monitoring_state.requests_served_last.store(current_requests, Ordering::Relaxed);
 
             // Update binding specific requests per second
@@ -218,7 +242,7 @@ impl MonitoringState {
                 let current_requests = binding_state.requests_served.load(Ordering::Relaxed);
                 let last_requests = binding_state.requests_served_last.load(Ordering::Relaxed);
                 let requests_per_sec = Self::calculate_requests_per_sec(current_requests, last_requests, elapsed_secs);
-                binding_state.requests_served_per_sec.store(requests_per_sec.to_bits() as usize, Ordering::Relaxed);
+                binding_state.requests_served_per_sec.store(requests_per_sec, Ordering::Relaxed);
                 binding_state.requests_served_last.store(current_requests, Ordering::Relaxed);
             }
 
@@ -227,7 +251,7 @@ impl MonitoringState {
                 let current_requests = site_state.requests_served.load(Ordering::Relaxed);
                 let last_requests = site_state.requests_served_last.load(Ordering::Relaxed);
                 let requests_per_sec = Self::calculate_requests_per_sec(current_requests, last_requests, elapsed_secs);
-                site_state.requests_served_per_sec.store(requests_per_sec.to_bits() as usize, Ordering::Relaxed);
+                site_state.requests_served_per_sec.store(requests_per_sec, Ordering::Relaxed);
                 site_state.requests_served_last.store(current_requests, Ordering::Relaxed);
             }
 
@@ -238,10 +262,9 @@ impl MonitoringState {
         }
     }
 
-    fn calculate_requests_per_sec(current_requests: usize, last_requests: usize, elapsed_secs: f64) -> f64 {
+    fn calculate_requests_per_sec(current_requests: usize, last_requests: usize, elapsed_secs: f64) -> usize {
         let requests_diff = current_requests.saturating_sub(last_requests);
-        let requests_per_sec: f64 = requests_diff as f64 / elapsed_secs.max(0.001);
-        requests_per_sec.round().clamp(0.0, f64::MAX)
+        (requests_diff as f64 / elapsed_secs.max(0.001)).round() as usize
     }
 
     pub fn increment_requests_served_with_site(&self, binding_id: &str, site_id: &str) {
@@ -284,8 +307,8 @@ impl MonitoringState {
         self.active_connections.load(Ordering::Relaxed)
     }
 
-    pub fn get_requests_per_sec(&self) -> f64 {
-        f64::from_bits(self.requests_served_per_sec.load(Ordering::Relaxed) as u64)
+    pub fn get_requests_per_sec(&self) -> usize {
+        self.requests_served_per_sec.load(Ordering::Relaxed)
     }
 
     pub fn get_uptime_seconds(&self) -> u64 {
@@ -332,7 +355,9 @@ impl MonitoringState {
                 (
                     entry.key().clone(),
                     serde_json::json!({
-                        "binding_id": state.binding_id,
+                        "ip": state.ip,
+                        "port": state.port,
+                        "protocol": state.protocol,
                         "requests_served": state.requests_served.load(Ordering::Relaxed),
                         "requests_per_sec": state.requests_served_per_sec.load(Ordering::Relaxed),
                         "uptime_seconds": state.start_time.elapsed().unwrap_or_default().as_secs(),
@@ -343,9 +368,7 @@ impl MonitoringState {
 
         serde_json::json!({
             "requests_served": monitoring_state.get_requests_served(),
-            "requests_per_sec": f64::from_bits(
-                monitoring_state.requests_served_per_sec.load(Ordering::Relaxed) as u64
-            ),
+            "requests_per_sec": monitoring_state.requests_served_per_sec.load(Ordering::Relaxed),
             "active_connections": active_connections,
             "uptime_seconds": monitoring_state.server_start_time.elapsed().unwrap_or_default().as_secs(),
             "site_states": site_states,

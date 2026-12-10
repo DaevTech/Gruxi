@@ -20,6 +20,9 @@ use crate::{
 };
 use uuid::Uuid;
 
+pub const ADMIN_PORTAL_BINDING_ID: &str = "a28599cc-ee2b-44b6-b12e-0087ae8f8067";
+pub const ADMIN_PORTAL_SITE_ID: &str = "b3f5c9d2-1a4e-4f6b-9c2e-123456789abc";
+
 pub fn initialize_admin_site() -> Result<(), GruxiError> {
     // Check if there is at least one admin user
     let connection_result = crate::core::database_connection::get_database_connection();
@@ -50,7 +53,7 @@ pub fn initialize_admin_site() -> Result<(), GruxiError> {
 
 pub fn get_admin_portal_binding() -> Binding {
     Binding {
-        id: "a28599cc-ee2b-44b6-b12e-0087ae8f8067".to_string(),
+        id: ADMIN_PORTAL_BINDING_ID.to_string(),
         ip: "0.0.0.0".to_string(),
         port: 8000,
         is_admin: true,
@@ -78,7 +81,7 @@ pub fn get_admin_portal_site() -> Site {
     let core_config = get_configuration_manager().get_core().load();
 
     let mut admin_site = Site {
-        id: Uuid::new_v4().to_string(),
+        id: ADMIN_PORTAL_SITE_ID.to_string(),
         hostnames: vec![],
         is_default: true,
         is_enabled: true,

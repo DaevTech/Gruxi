@@ -86,6 +86,10 @@ impl Binding {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
+    pub fn get_pretty_label(&self) -> String {
+        format!("{}:{}", self.ip, self.port)
+    }
+
     pub fn save(&self) -> Result<(), GruxiError> {
         let connection = match get_database_connection() {
             Ok(conn) => conn,

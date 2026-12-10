@@ -2,11 +2,13 @@ use crate::config::admin_portal::AdminPortal;
 use crate::config::binding::Protocol;
 use crate::config::{access_log::AccessLogConfig, file_cache::FileCache, http_caching::HttpCaching};
 use crate::config::{binding::Binding, site::Site};
-use uuid::Uuid;
+
+pub const TELEMETRY_BINDING_ID: &str = "8cded5ba-b022-49f8-a42f-0568da125fea";
+pub const TELEMETRY_SITE_ID: &str = "d1f5c9d2-1a4e-4f6b-9c2e-123456789abc";
 
 pub fn get_telemetry_binding() -> Binding {
     Binding {
-        id: "8cded5ba-b022-49f8-a42f-0568da125fea".to_string(),
+        id: TELEMETRY_BINDING_ID.to_string(),
         ip: "0.0.0.0".to_string(),
         port: 8001,
         is_admin: false,
@@ -23,7 +25,7 @@ pub fn get_telemetry_site(admin_portal: &AdminPortal) -> Site {
     let tls_key_path = admin_portal.get_tls_key_path();
 
     let mut telemetry_site = Site {
-        id: Uuid::new_v4().to_string(),
+        id: TELEMETRY_SITE_ID.to_string(),
         hostnames: vec![],
         is_default: true,
         is_enabled: true,

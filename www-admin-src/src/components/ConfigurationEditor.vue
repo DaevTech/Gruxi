@@ -393,6 +393,10 @@ const addSite = () => {
     });
 };
 
+const expandSiteFeatures = (site) => {
+    expandedItems.siteSubsections[`${site.id}-features`] = true;
+};
+
 const addSiteFileCache = (site) => {
     if (!site.file_cache_config) {
         site.file_cache_config = {
@@ -401,36 +405,40 @@ const addSiteFileCache = (site) => {
             max_item_lifetime: 60,
         };
     }
+    expandSiteFeatures(site);
     expandedItems.siteSubsections[`${site.id}-configuration`] = true;
     expandedItems.siteSubsections[`${site.id}-file-cache`] = true;
 };
 
 const addSiteAccessLog = (site) => {
     site.access_log_config = { file_path: `${site.id}-access.log` };
+    expandSiteFeatures(site);
     expandedItems.siteSubsections[`${site.id}-configuration`] = true;
     expandedItems.siteSubsections[`${site.id}-access-log`] = true;
 };
 
 const addSiteHttpCaching = (site) => {
     site.http_caching_config = {};
+    expandSiteFeatures(site);
     expandedItems.siteSubsections[`${site.id}-configuration`] = true;
     expandedItems.siteSubsections[`${site.id}-http-caching`] = true;
 };
 
 const addSiteRewrite = (site) => {
     site.rewrite_config = { rewrite_functions: [] };
-    expandedItems.siteSubsections[`${site.id}-features`] = true;
+    expandSiteFeatures(site);
     expandedItems.siteSubsections[`${site.id}-rewrite`] = true;
 };
 
 const addSiteHeaders = (site) => {
     site.header_config = { extra_headers: [] };
-    expandedItems.siteSubsections[`${site.id}-features`] = true;
+    expandSiteFeatures(site);
     expandedItems.siteSubsections[`${site.id}-headers`] = true;
 };
 
 const addSiteShortCaches = (site) => {
     site.short_caches_config = {};
+    expandSiteFeatures(site);
     expandedItems.siteSubsections[`${site.id}-configuration`] = true;
     expandedItems.siteSubsections[`${site.id}-short-caches`] = true;
 };
@@ -1212,8 +1220,8 @@ onMounted(() => {
                                             <span v-if="site.file_cache_config" class="feature-badge"><span aria-hidden="true">📁</span> File Cache <span class="visually-hidden">enabled</span></span>
                                             <span v-if="site.http_caching_config" class="feature-badge"><span aria-hidden="true">🌐</span> HTTP Caching <span class="visually-hidden">enabled</span></span>
                                             <span v-if="site.short_caches_config" class="feature-badge"><span aria-hidden="true">⏱️</span> Short Caches <span class="visually-hidden">enabled</span></span>
-                                            <span v-if="site.rewrite_config" class="feature-badge">Rewrite <span class="visually-hidden">enabled</span></span>
-                                            <span v-if="site.header_config" class="feature-badge">Headers <span class="visually-hidden">enabled</span></span>
+                                            <span v-if="site.rewrite_config" class="feature-badge"><span aria-hidden="true">🔀</span> Rewrite <span class="visually-hidden">enabled</span></span>
+                                            <span v-if="site.header_config" class="feature-badge"><span aria-hidden="true">🏷️</span> Headers <span class="visually-hidden">enabled</span></span>
                                             <button v-if="!site.access_log_config" @click.stop="addSiteAccessLog(site)" class="add-button small">+ Access Log</button>
                                             <button v-if="!site.file_cache_config" @click.stop="addSiteFileCache(site)" class="add-button small">+ File Cache</button>
                                             <button v-if="!site.http_caching_config" @click.stop="addSiteHttpCaching(site)" class="add-button small">+ HTTP Caching</button>
@@ -1228,6 +1236,7 @@ onMounted(() => {
                                             <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'rewrite')">
                                                 <div class="header-left">
                                                     <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'rewrite') }">▶</span>
+                                                    <span class="hierarchy-indicator" aria-hidden="true">🔀</span>
                                                     <h6>Rewrite</h6>
                                                     <span class="default-badge">ENABLED</span>
                                                 </div>
@@ -1253,6 +1262,7 @@ onMounted(() => {
                                             <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'headers')">
                                                 <div class="header-left">
                                                     <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'headers') }">▶</span>
+                                                    <span class="hierarchy-indicator" aria-hidden="true">🏷️</span>
                                                     <h6>Headers</h6>
                                                     <span class="default-badge">ENABLED</span>
                                                 </div>

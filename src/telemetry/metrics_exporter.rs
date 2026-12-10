@@ -35,11 +35,11 @@ impl MetricsExporter {
             .build();
 
         let _requests_per_sec = meter
-            .f64_observable_gauge("gruxi_requests_per_second")
+            .u64_observable_gauge("gruxi_requests_per_second")
             .with_description("Current requests per second")
-            .with_callback(|observer: &dyn AsyncInstrument<f64>| {
+            .with_callback(|observer: &dyn AsyncInstrument<u64>| {
                 let monitoring = get_monitoring_state();
-                observer.observe(monitoring.get_requests_per_sec(), &[]);
+                observer.observe(monitoring.get_requests_per_sec() as u64, &[]);
             })
             .build();
 

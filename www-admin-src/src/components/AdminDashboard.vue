@@ -18,19 +18,18 @@ const emit = defineEmits(['logout']);
 
 // Dashboard state
 const activeView = ref('server-status');
-const sidebarCollapsed = ref(false);
 const refreshRateStorageKey = 'gruxi_server_status_refresh_rate';
 const refreshRateOptions = [
     { value: 1, label: '1 sec' },
     { value: 5, label: '5 sec' },
-    { value: 10, label: '10 sec' },
-    { value: 30, label: '30 sec' },
-    { value: 60, label: '60 sec' },
+    { value: 15, label: '15 sec' },
+    { value: 0, label: 'Paused' },
 ];
 const defaultRefreshRate = 5;
 const refreshRate = ref(defaultRefreshRate); // Default 5 seconds
 let statsInterval = null;
-const isClearingFileCache = ref(false);
+let healthInterval = null;
+const isRefreshing = ref(false);
 
 // Menu items
 const menuItems = [
@@ -46,15 +45,8 @@ const stats = reactive({
     requests: 0,
     requestsPerSec: 0,
     activeConnections: 0,
-    fileCache: {
-        enabled: false,
-        currentItems: 0,
-        maxItems: 0,
-        mainCachePercent: 0,
-        notFoundCurrentItems: 0,
-        notFoundMaxItems: 0,
-        notFoundCachePercent: 0,
-    },
+    listeners: [],
+    sites: [],
     lastUpdated: new Date(),
 });
 
@@ -69,40 +61,19 @@ const handleLogout = () => {
     emit('logout');
 };
 
-// Clear file cache
-const clearFileCache = async () => {
-    if (isClearingFileCache.value || !stats.fileCache.enabled) {
-        return;
-    }
+const compareListeners = (left, right) =>
+    left.ip.localeCompare(right.ip, undefined, { numeric: true, sensitivity: 'base' }) ||
+    left.port - right.port ||
+    left.protocol.localeCompare(right.protocol);
 
-    try {
-        isClearingFileCache.value = true;
-        const response = await apiFetch('/cache/clear', {
-            method: 'POST',
-        });
-
-        if (response.ok) {
-            await updateStats();
-        } else if (response.status === 401) {
-            emit('logout');
-        } else {
-            console.error('Failed to clear file cache:', response.status);
-        }
-    } catch (error) {
-        console.error('Error clearing file cache:', error);
-    } finally {
-        isClearingFileCache.value = false;
-    }
+const formatListenerAddress = (listener) => {
+    const ip = listener.ip.includes(':') ? `[${listener.ip}]` : listener.ip;
+    return `${ip}:${listener.port}`;
 };
 
 // Navigation
 const setActiveView = (viewId) => {
     activeView.value = viewId;
-};
-
-// Toggle sidebar
-const toggleSidebar = () => {
-    sidebarCollapsed.value = !sidebarCollapsed.value;
 };
 
 // Function to fetch basic data from API
@@ -150,33 +121,27 @@ const updateStats = async () => {
             stats.requests = data.requests_served || 0;
             stats.requestsPerSec = data.requests_per_sec || 0;
             stats.activeConnections = data.active_connections || 0;
-
-            // Update file cache stats
-            if (data.file_cache) {
-                stats.fileCache.enabled = data.file_cache.enabled || false;
-                stats.fileCache.currentItems = data.file_cache.current_items || 0;
-                stats.fileCache.maxItems = data.file_cache.max_items || 0;
-                stats.fileCache.mainCachePercent = parseFloat((stats.fileCache.currentItems / stats.fileCache.maxItems) * 100).toFixed(2);
-                stats.fileCache.notFoundCurrentItems = data.file_cache.not_found_current_items || 0;
-                stats.fileCache.notFoundMaxItems = data.file_cache.not_found_max_items || 0;
-                stats.fileCache.notFoundCachePercent = parseFloat((stats.fileCache.notFoundCurrentItems / stats.fileCache.notFoundMaxItems) * 100).toFixed(2);
-            }
+            stats.listeners = Object.entries(data.binding_states || {}).map(([id, binding]) => ({
+                id,
+                ip: binding.ip,
+                port: binding.port,
+                protocol: String(binding.protocol || '').toUpperCase(),
+                requests: binding.requests_served || 0,
+                requestsPerSec: binding.requests_per_sec || 0,
+                uptime: binding.uptime_seconds || 0,
+            })).sort(compareListeners);
+            stats.sites = Object.entries(data.site_states || {}).map(([id, site]) => ({
+                id,
+                hostnames: Array.isArray(site.hostnames) && site.hostnames.length ? site.hostnames.join(', ') : '*',
+                requests: site.requests_served || 0,
+                requestsPerSec: site.requests_per_sec || 0,
+                uptime: site.uptime_seconds || 0,
+                fileCache: site.file_cache || {},
+            }));
 
             // Convert uptime seconds to human readable format
             const uptimeSeconds = data.uptime_seconds || 0;
-            const days = Math.floor(uptimeSeconds / (24 * 3600));
-            const hours = Math.floor((uptimeSeconds % (24 * 3600)) / 3600);
-            const minutes = Math.floor((uptimeSeconds % 3600) / 60);
-
-            if (days > 0) {
-                stats.uptime = `${days}d ${hours}h`;
-            } else if (hours > 0) {
-                stats.uptime = `${hours}h ${minutes}m`;
-            } else if (minutes > 0) {
-                stats.uptime = `${minutes}m`;
-            } else {
-                stats.uptime = `${uptimeSeconds}s`;
-            }
+            stats.uptime = formatDuration(uptimeSeconds);
 
             stats.lastUpdated = new Date();
         } else if (response.status === 401) {
@@ -224,20 +189,38 @@ const startStatsInterval = () => {
     if (statsInterval) {
         clearInterval(statsInterval);
     }
-    statsInterval = setInterval(updateStats, refreshRate.value * 1000);
+    if (refreshRate.value > 0) {
+        statsInterval = setInterval(updateStats, refreshRate.value * 1000);
+    }
 };
 
-// Format request count with suffixes
-const formatRequestCount = (count) => {
-    if (count >= 1000000000) {
-        return (count / 1000000000).toFixed(0) + 'B';
-    } else if (count >= 1000000) {
-        return (count / 1000000).toFixed(0) + 'M';
-    } else if (count >= 1000) {
-        return (count / 1000).toFixed(0) + 'K';
-    } else {
-        return count.toString();
+const refreshStats = async () => {
+    if (isRefreshing.value) {
+        return;
     }
+    isRefreshing.value = true;
+    try {
+        await checkHealth();
+        await updateStats();
+    } finally {
+        isRefreshing.value = false;
+    }
+};
+
+const formatDuration = (seconds) => {
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor((seconds % 86400) / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    const remainingSeconds = seconds % 60;
+    if (days > 0) return `${days}d ${hours}h`;
+    if (hours > 0) return `${hours}h ${minutes}m`;
+    if (minutes > 0) return `${minutes}m ${remainingSeconds}s`;
+    return `${remainingSeconds}s`;
+};
+
+// Format full request counts with grouping separators
+const formatRequestCount = (count) => {
+    return Number(count).toLocaleString();
 };
 
 const normalizeRefreshRate = (value) => {
@@ -280,9 +263,9 @@ watch(refreshRate, (value) => {
 onMounted(() => {
     refreshRate.value = loadStoredRefreshRate();
     updateBasicData();
-    updateStats();
+    refreshStats();
     startStatsInterval();
-    setInterval(checkHealth, 5 * 1000);
+    healthInterval = setInterval(checkHealth, 5 * 1000);
 });
 
 // Cleanup on unmount
@@ -290,13 +273,16 @@ onUnmounted(() => {
     if (statsInterval) {
         clearInterval(statsInterval);
     }
+    if (healthInterval) {
+        clearInterval(healthInterval);
+    }
 });
 </script>
 
 <template>
     <div class="admin-layout">
         <!-- Left Sidebar -->
-        <aside :class="['sidebar', { collapsed: sidebarCollapsed }]">
+        <aside class="sidebar">
             <div class="sidebar-header">
                 <div class="logo">
                     <span class="logo-icon"
@@ -309,34 +295,32 @@ onUnmounted(() => {
                             </defs>
                             <path d="M176 64H80l-32 64 32 64h96v-64h-48" stroke="url(#a)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" /></svg
                     ></span>
-                    <span v-if="!sidebarCollapsed" class="logo-text">Gruxi admin</span>
+                    <span class="logo-text">Gruxi admin</span>
                 </div>
             </div>
 
-            <nav class="sidebar-nav">
+            <nav class="sidebar-nav" aria-label="Primary">
                 <ul class="nav-list">
                     <li v-for="item in menuItems" :key="item.id" class="nav-item">
                         <button :class="['nav-link', { active: activeView === item.id }]" @click="setActiveView(item.id)">
-                            <span v-if="!sidebarCollapsed" class="nav-text">
-                                {{ item.name }}
-                                <span v-if="item.id === 'server-status'" :class="['menu-status-indicator', stats.serverStatus ? 'online' : 'offline']">
-                                    {{ stats.serverStatus ? 'Online' : 'Offline' }}
-                                </span>
+                            <span class="nav-icon" aria-hidden="true">{{ item.id === 'server-status' ? '◉' : item.id === 'configuration' ? '⚙' : '▤' }}</span>
+                            <span class="nav-text">{{ item.name }}</span>
+                            <span v-if="item.id === 'server-status'" :class="['menu-status-indicator', stats.serverStatus === true ? 'online' : stats.serverStatus === false ? 'offline' : 'unknown']">
+                                {{ stats.serverStatus ? 'Online' : stats.serverStatus === false ? 'Offline' : 'Checking' }}
                             </span>
-                            <span v-else class="nav-text-collapsed">{{ item.name.charAt(0) }}</span>
                         </button>
                     </li>
                 </ul>
             </nav>
 
-            <div v-if="!sidebarCollapsed" class="gruxi-version">Gruxi version: {{ basicData.gruxiVersion }}</div>
+            <div class="gruxi-version">Gruxi version: {{ basicData.gruxiVersion }}</div>
             <div class="sidebar-footer">
                 <!-- Operation Mode Selector -->
-                <OperationModeSelector v-if="!sidebarCollapsed" :user="user" />
+                <OperationModeSelector :user="user" />
 
-                <div v-if="!sidebarCollapsed" class="footer-separator"></div>
+                <div class="footer-separator"></div>
 
-                <div class="user-info" v-if="!sidebarCollapsed" @click="setActiveView('user-profile')" role="button" tabindex="0" @keydown.enter="setActiveView('user-profile')">
+                <div class="user-info" @click="setActiveView('user-profile')" role="button" tabindex="0" @keydown.enter="setActiveView('user-profile')">
                     <div class="user-avatar">👤</div>
                     <div class="user-details">
                         <div class="user-name">{{ user.username }}</div>
@@ -364,6 +348,9 @@ onUnmounted(() => {
                                 </option>
                             </select>
                         </div>
+                        <button class="manual-refresh-btn" type="button" aria-label="Refresh status now" :disabled="isRefreshing" @click="refreshStats">
+                            <span :class="{ spinning: isRefreshing }" aria-hidden="true">↻</span>
+                        </button>
                     </div>
                 </div>
                 <div class="header-right">
@@ -376,76 +363,87 @@ onUnmounted(() => {
             <!-- Content Area -->
             <main class="content-area">
                 <!-- Server Status -->
-                <div v-if="activeView === 'server-status'" class="view-content">
-                    <div class="stats-overview">
-                        <div class="stats-row">
-                            <div class="stat-card">
-                                <div class="stat-header">
-                                    <h3>Server Status</h3>
-                                </div>
-                                <div class="stat-value large greentext" v-if="stats.serverStatus === true">Up</div>
-                                <div class="stat-value large redtext" v-if="stats.serverStatus === false">Down</div>
-                                <div class="stat-value large" v-if="stats.serverStatus === null">Unknown</div>
-                            </div>
+                <div v-if="activeView === 'server-status'" class="view-content server-status-view">
+                    <section class="server-kpis" aria-label="Global server metrics">
+                        <article class="server-kpi-card">
+                            <div class="kpi-heading"><h2>Server Status</h2><span class="status-dot" :class="stats.serverStatus ? 'online' : stats.serverStatus === false ? 'offline' : 'unknown'" aria-hidden="true"></span></div>
+                            <p class="kpi-value" :class="stats.serverStatus ? 'good' : stats.serverStatus === false ? 'bad' : ''">{{ stats.serverStatus === true ? 'Up' : stats.serverStatus === false ? 'Down' : 'Unknown' }}</p>
+                        </article>
+                        <article class="server-kpi-card">
+                            <div class="kpi-heading"><h2>Uptime</h2><span class="kpi-icon" aria-hidden="true">◷</span></div>
+                            <p class="kpi-value">{{ stats.uptime }}</p>
+                        </article>
+                        <article class="server-kpi-card">
+                            <div class="kpi-heading"><h2>Requests Served</h2><span class="kpi-icon" aria-hidden="true">↕</span></div>
+                            <p class="kpi-value">{{ formatRequestCount(stats.requests) }}</p>
+                        </article>
+                        <article class="server-kpi-card">
+                            <div class="kpi-heading"><h2>Requests / Sec</h2><span class="kpi-icon" aria-hidden="true">⌁</span></div>
+                            <p class="kpi-value">{{ stats.requestsPerSec }}</p>
+                        </article>
+                        <article class="server-kpi-card">
+                            <div class="kpi-heading"><h2>Active Conns</h2><span class="kpi-icon" aria-hidden="true">⛓</span></div>
+                            <p class="kpi-value">{{ stats.activeConnections }}</p>
+                        </article>
+                    </section>
 
-                            <div class="stat-card">
-                                <div class="stat-header">
-                                    <h3>Uptime</h3>
-                                </div>
-                                <div class="stat-value">{{ stats.uptime }}</div>
-                            </div>
-
-                            <div class="stat-card">
-                                <div class="stat-header">
-                                    <h3>Requests Served</h3>
-                                </div>
-                                <div class="stat-value">{{ formatRequestCount(stats.requests) }}</div>
-                            </div>
-
-                            <div class="stat-card">
-                                <div class="stat-header">
-                                    <h3>Requests/Second</h3>
-                                </div>
-                                <div class="stat-value">{{ formatRequestCount(stats.requestsPerSec) }}</div>
-                            </div>
-
-                            <div class="stat-card">
-                                <div class="stat-header">
-                                    <h3>Active Connections</h3>
-                                </div>
-                                <div class="stat-value">{{ stats.activeConnections }}</div>
-                            </div>
+                    <section class="status-section" aria-labelledby="listeners-heading">
+                        <div class="section-heading">
+                            <h2 id="listeners-heading">Listeners</h2>
+                            <span class="section-count">{{ stats.listeners.length }}</span>
                         </div>
-
-                        <div class="stats-row">
-                            <div class="stat-card">
-                                <div class="stat-header">
-                                    <h3>File Cache</h3>
-                                    <div class="stat-actions" v-if="stats.fileCache.enabled">
-                                        <button class="stat-action-btn" :disabled="!stats.fileCache.enabled || isClearingFileCache" @click="clearFileCache">
-                                            {{ isClearingFileCache ? 'Clearing...' : 'Clear' }}
-                                        </button>
+                        <div v-if="stats.listeners.length" class="listener-grid">
+                            <article v-for="listener in stats.listeners" :key="listener.id" class="listener-card">
+                                <div class="listener-title">
+                                    <div class="listener-endpoint">
+                                        <span class="listener-address">{{ formatListenerAddress(listener) }}</span>
+                                        <span class="listener-protocol">{{ listener.protocol }}</span>
                                     </div>
+                                    <span class="listener-state" :class="stats.serverStatus === true ? 'online' : stats.serverStatus === false ? 'offline' : 'unknown'">{{ stats.serverStatus === true ? 'Active' : stats.serverStatus === false ? 'Offline' : 'Checking' }}</span>
                                 </div>
-                                <div class="stat-value">
-                                    {{ stats.fileCache.enabled ? stats.fileCache.mainCachePercent + '%' : 'Disabled' }}
+                                <div class="listener-metrics">
+                                    <div><h3>Req / sec</h3><p>{{ listener.requestsPerSec }}</p></div>
+                                    <div><h3>Served</h3><p>{{ formatRequestCount(listener.requests) }}</p></div>
+                                    <div><h3>Uptime</h3><p>{{ formatDuration(listener.uptime) }}</p></div>
                                 </div>
-                                <div class="stat-subtitle">{{ stats.fileCache.currentItems }} / {{ stats.fileCache.maxItems }} files cached</div>
-                            </div>
-                            <div class="stat-card">
-                                <div class="stat-header">
-                                    <h3>File Not Found Cache</h3>
-                                </div>
-                                <div class="stat-value">
-                                    {{ stats.fileCache.enabled ? stats.fileCache.notFoundCachePercent + '%' : 'Disabled' }}
-                                </div>
-                                <div class="stat-subtitle">{{ stats.fileCache.notFoundCurrentItems }} / {{ stats.fileCache.notFoundMaxItems }} cached</div>
-                            </div>
-                            <div class="stat-card hidden"></div>
-                            <div class="stat-card hidden"></div>
-                            <div class="stat-card hidden"></div>
+                            </article>
                         </div>
-                    </div>
+                        <p v-else class="empty-state">No listeners are configured.</p>
+                    </section>
+
+                    <section class="status-section" aria-labelledby="sites-heading">
+                        <div class="section-heading">
+                            <h2 id="sites-heading">Sites</h2>
+                            <span class="section-count">{{ stats.sites.length }}</span>
+                        </div>
+                        <div class="sites-table-wrap">
+                            <table class="sites-table">
+                                <thead>
+                                    <tr>
+                                        <th scope="col">Hostnames</th>
+                                        <th scope="col" class="numeric-cell">Req / Sec</th>
+                                        <th scope="col" class="numeric-cell">Served</th>
+                                        <th scope="col">File Cache</th>
+                                        <th scope="col">Not-Found Cache</th>
+                                        <th scope="col" class="numeric-cell">Uptime</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr v-for="site in stats.sites" :key="site.id">
+                                        <td class="hostname-cell">{{ site.hostnames }}</td>
+                                        <td class="numeric-cell">{{ site.requestsPerSec }}</td>
+                                        <td class="numeric-cell" :class="{ 'primary-value': site.requests > 0 }">{{ formatRequestCount(site.requests) }}</td>
+                                        <td><span class="cache-state" :class="{ enabled: site.fileCache.enabled }">{{ site.fileCache.enabled ? `${site.fileCache.current_items} / ${site.fileCache.max_items}` : 'Disabled' }}</span></td>
+                                        <td><span class="cache-state" :class="{ enabled: site.fileCache.enabled }">{{ site.fileCache.enabled ? `${site.fileCache.not_found_cache_items} / ${site.fileCache.not_found_cache_max_items}` : 'Disabled' }}</span></td>
+                                        <td class="numeric-cell">{{ formatDuration(site.uptime) }}</td>
+                                    </tr>
+                                    <tr v-if="!stats.sites.length">
+                                        <td colspan="6" class="empty-table-cell">No sites are configured.</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
                 </div>
 
                 <!-- Logs View -->
@@ -477,63 +475,72 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-/* Main Layout */
 .admin-layout {
     display: flex;
+    width: 100%;
     height: 100vh;
-    background: #f5f6fa;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    min-height: 600px;
+    overflow: hidden;
+    background: #f4f6fa;
+    color: #191b23;
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
 
-/* Sidebar */
 .sidebar {
-    width: 280px;
-    background: #1f2937;
-    color: white;
     display: flex;
+    flex: 0 0 240px;
     flex-direction: column;
-    border-right: 1px solid #374151;
-    transition: width 0.3s ease;
-}
-
-.sidebar.collapsed {
-    width: 70px;
+    background: #151e2c;
+    border-right: 1px solid #263348;
+    color: #f1f5f9;
 }
 
 .sidebar-header {
-    padding: 1.5rem;
-    border-bottom: 1px solid #374151;
     display: flex;
+    min-height: 72px;
     align-items: center;
-    justify-content: space-between;
+    padding: 1rem 1.25rem;
+    border-bottom: 1px solid #263348;
 }
 
 .logo {
     display: flex;
     align-items: center;
-    gap: 0.75rem;
+    gap: 0.65rem;
 }
 
 .logo-icon {
-    width: 50px;
+    display: grid;
+    width: 32px;
+    height: 32px;
+    flex: 0 0 32px;
+    place-items: center;
+    border-radius: 6px;
+}
+
+.logo-icon svg {
+    width: 25px;
+    height: 25px;
 }
 
 .logo-text {
-    font-size: 1.25rem;
+    color: #f1f5f9;
+    font-size: 0.95rem;
     font-weight: 700;
-    white-space: nowrap;
+    letter-spacing: 0.04em;
     text-transform: uppercase;
+    white-space: nowrap;
 }
 
 .sidebar-nav {
     flex: 1;
-    padding: 1rem 0;
+    padding: 0.75rem 0.5rem;
 }
 
 .nav-list {
-    list-style: none;
-    padding: 0;
     margin: 0;
+    padding: 0;
+    list-style: none;
 }
 
 .nav-item {
@@ -542,497 +549,629 @@ onUnmounted(() => {
 
 .nav-link {
     display: flex;
-    align-items: center;
-    justify-content: left;
     width: 100%;
-    padding: 0.75rem 1.5rem;
+    min-height: 42px;
+    align-items: center;
+    gap: 0.65rem;
+    padding: 0.6rem 0.75rem;
+    border: 0;
+    border-radius: 7px;
     background: transparent;
-    border: none;
-    color: #d1d5db;
-    text-decoration: none;
-    transition: all 0.2s;
+    color: #94a3b8;
     cursor: pointer;
-    text-align: center;
+    text-align: left;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
 }
 
 .nav-link:hover {
-    background: #374151;
-    color: white;
+    background: #1e293b;
+    color: #f1f5f9;
 }
 
 .nav-link.active {
-    background: #3b82f6;
-    color: white;
+    background: #2563eb;
+    color: #fff;
+}
+
+.nav-icon {
+    width: 18px;
+    flex: 0 0 18px;
+    font-size: 1rem;
+    text-align: center;
 }
 
 .nav-text {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    font-size: 0.875rem;
     font-weight: 500;
     white-space: nowrap;
-    display: flex;
-    align-items: center;
-    width: 100%;
 }
 
-.nav-text-collapsed {
-    font-weight: 600;
-    font-size: 1.1rem;
-    color: inherit;
+.menu-status-indicator {
+    display: inline-flex;
+    margin-left: auto;
+    padding: 0.15rem 0.45rem;
+    border-radius: 999px;
+    background: #d1fae5;
+    color: #065f46;
+    font-size: 0.65rem;
+    font-weight: 700;
 }
 
-.sidebar-footer {
-    padding: 1.25rem 1.5rem;
-    border-top: 1px solid #374151;
+.menu-status-indicator.offline {
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+.menu-status-indicator.unknown {
+    background: #e7e7f3;
+    color: #434655;
 }
 
 .gruxi-version {
+    margin: 0 0 0.75rem;
+    padding: 0 1rem;
+    color: #94a3b8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 0.75rem;
-    color: #9ca3af;
-    margin-bottom: 0.75rem;
-    padding: 0rem 1.5rem;
+}
+
+.sidebar-footer {
+    padding: 1rem;
+    border-top: 1px solid #263348;
 }
 
 .footer-separator {
     height: 1px;
-    background: #374151;
-    margin: 1rem -1.5rem 1rem -1.5rem;
+    margin: 1rem -1rem;
+    background: #263348;
 }
 
 .user-info {
     display: flex;
     align-items: center;
     gap: 0.75rem;
-    cursor: pointer;
-    padding: 0.5rem;
+    padding: 0.35rem;
     border-radius: 8px;
-    transition: background 0.2s;
+    cursor: pointer;
 }
 
 .user-info:hover {
-    background: #374151;
+    background: #1e293b;
 }
 
 .user-avatar {
-    width: 40px;
-    height: 40px;
-    background: #3b82f6;
+    display: grid;
+    width: 34px;
+    height: 34px;
+    flex: 0 0 34px;
+    place-items: center;
     border-radius: 50%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 1.25rem;
-    flex-shrink: 0;
+    background: #2563eb;
+    font-size: 1rem;
 }
 
 .user-details {
-    flex: 1;
     min-width: 0;
 }
 
-.user-name {
-    font-weight: 600;
-    font-size: 0.875rem;
-    color: white;
-    white-space: nowrap;
+.user-name,
+.user-role {
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.user-name {
+    color: #fff;
+    font-size: 0.875rem;
+    font-weight: 600;
 }
 
 .user-role {
+    color: #94a3b8;
     font-size: 0.75rem;
-    color: #9ca3af;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
 }
 
-/* Main Content */
 .main-content {
-    flex: 1;
     display: flex;
+    min-width: 0;
+    flex: 1;
     flex-direction: column;
-    background: #f5f6fa;
+    overflow: hidden;
+    background: #f4f6fa;
 }
 
 .top-header {
-    background: white;
-    border-bottom: 1px solid #e5e7eb;
-    padding: 1rem 2rem;
     display: flex;
+    min-height: 68px;
     align-items: center;
     justify-content: space-between;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+    gap: 1rem;
+    padding: 0.8rem 1.5rem;
+    border-bottom: 1px solid #cbd5e1;
+    background: #fff;
+}
+
+.header-left,
+.header-status-info,
+.refresh-rate-selector,
+.header-right {
+    display: flex;
+    align-items: center;
 }
 
 .header-left {
-    display: flex;
-    align-items: center;
-    gap: 1.5rem;
+    flex-wrap: wrap;
+    gap: 1rem;
 }
 
 .page-title {
     margin: 0;
+    color: #191b23;
     font-size: 1.5rem;
     font-weight: 700;
-    color: #1f2937;
+    letter-spacing: -0.02em;
 }
 
 .header-status-info {
-    display: flex;
-    align-items: center;
-    gap: 1.25rem;
-    font-size: 0.875rem;
-    color: #6b7280;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    color: #5b6270;
+    font-size: 0.8rem;
 }
 
 .last-updated {
-    color: #6b7280;
+    color: #5b6270;
+    white-space: nowrap;
 }
 
 .refresh-rate-selector {
-    display: flex;
-    align-items: center;
     gap: 0.5rem;
 }
 
 .refresh-rate-selector label {
-    color: #6b7280;
+    color: #5b6270;
     font-weight: 500;
+    white-space: nowrap;
 }
 
 .refresh-rate-selector select {
-    padding: 0.35rem 0.75rem;
-    border: 1px solid #d1d5db;
+    width: auto;
+    min-width: 96px;
+    padding: 0.35rem 0.55rem;
+    border: 1px solid #cbd5e1;
     border-radius: 6px;
-    background: white;
-    color: #374151;
-    font-size: 0.875rem;
+    background: #fff;
+    color: #191b23;
+    font: inherit;
+}
+
+.manual-refresh-btn {
+    display: inline-flex;
+    width: 34px;
+    height: 34px;
+    min-height: 34px;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 1px solid #cbd5e1;
+    border-radius: 7px;
+    background: #fff;
+    color: #434655;
     cursor: pointer;
-    transition: border-color 0.2s;
-}
-
-.refresh-rate-selector select:hover {
-    border-color: #9ca3af;
-}
-
-.refresh-rate-selector select:focus {
-    outline: none;
-    border-color: #7c3aed;
-    box-shadow: 0 0 0 2px rgba(124, 58, 237, 0.1);
-}
-
-.header-right {
-    display: flex;
-    align-items: center;
-    gap: 1rem;
-}
-
-.logout-btn {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.75rem 1.25rem;
-    background: #ef4444;
-    color: white;
-    border: none;
-    border-radius: 8px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.2s;
-}
-
-.logout-btn:hover {
-    background: #dc2626;
-    transform: translateY(-1px);
-}
-
-.logout-icon {
-    font-size: 1rem;
-}
-
-.logout-text {
-    font-size: 0.875rem;
-}
-
-/* Content Area */
-.content-area {
-    flex: 1;
-    padding: 2rem;
-    overflow-y: auto;
-}
-
-.view-content {
-    max-width: 1700px;
-    margin: 0 auto;
-}
-
-.view-header {
-    margin-bottom: 2rem;
-    text-align: left;
-}
-
-.view-title {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    margin: 0 0 0.5rem 0;
-    font-size: 2rem;
-    font-weight: 700;
-    color: #1e293b;
-}
-
-.view-icon {
-    font-size: 2rem;
-}
-
-.view-description {
-    margin: 0;
-    color: #64748b;
-    font-size: 1.1rem;
-    line-height: 1.5;
-}
-
-/* Stats Overview */
-.stats-overview {
-    display: flex;
-    flex-direction: column;
-    gap: 1.5rem;
-}
-
-.stats-row {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-    gap: 1.5rem;
-}
-
-.stat-card {
-    background: white;
-    border-radius: 12px;
-    padding: 1.5rem;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-    border: 1px solid #e5e7eb;
-    transition: all 0.2s;
-    border-left: 4px solid #3b82f6;
-    position: relative;
-}
-
-.stat-card.hidden {
-    visibility: hidden;
-}
-
-.stat-card:hover {
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-    transform: translateY(-2px);
-}
-
-.stat-card.resource {
-    border-left: 4px solid #10b981;
-}
-
-.stat-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 1rem;
-}
-
-.stat-header h3 {
-    margin: 0;
-    font-size: 1.2rem;
-    font-weight: 600;
-    color: #6b7280;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-}
-
-.stat-value {
-    font-size: 2rem;
-    font-weight: 700;
-    color: #1f2937;
-    margin: 0;
-}
-
-.stat-value.large {
-    font-size: 2.5rem;
-}
-
-.stat-value.small {
     font-size: 1.25rem;
-    font-weight: 600;
 }
 
-.stat-value.greentext {
-    color: #10b981;
-}
-
-.stat-value.redtext {
-    color: #ef4444;
-}
-
-.stat-indicator {
-    display: inline-block;
-    padding: 0.25rem 0.75rem;
-    border-radius: 20px;
-    font-size: 0.75rem;
-    font-weight: 600;
-    margin-top: 0.5rem;
-}
-
-.stat-indicator.online {
-    background: #d1fae5;
-    color: #047857;
-}
-
-.stat-indicator.offline {
-    background: #fee2e2;
-    color: #dc2626;
-}
-
-.server-status-indicator {
-    display: inline-block;
-    padding: 0.25rem 0.75rem;
-    border-radius: 20px;
-    font-size: 0.75rem;
-    font-weight: 600;
-    text-align: center;
-    align-self: flex-start;
-}
-
-.server-status-indicator.online {
-    background: #d1fae5;
-    color: #047857;
-}
-
-.server-status-indicator.offline {
-    background: #fee2e2;
-    color: #dc2626;
-}
-
-.menu-status-indicator {
-    display: inline-block;
-    padding: 0.125rem 0.5rem;
-    border-radius: 12px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    margin-left: 0.5rem;
-}
-
-.menu-status-indicator.online {
-    background: #d1fae5;
-    color: #047857;
-}
-
-.menu-status-indicator.offline {
-    background: #fee2e2;
-    color: #dc2626;
-}
-
-.stat-subtitle {
-    font-size: 0.875rem;
-    font-weight: 500;
-    color: #6b7280;
-    margin-top: 0.25rem;
-}
-
-.stat-actions {
-    position: absolute;
-    right: 20px;
-}
-
-.stat-action-btn {
-    padding: 0.4rem 0.9rem;
-    border-radius: 8px;
-    border: 1px solid #e5e7eb;
+.manual-refresh-btn:hover:not(:disabled) {
     background: #f8fafc;
-    color: #1f2937;
-    font-size: 0.875rem;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.2s;
+    color: #191b23;
 }
 
-.stat-action-btn:hover {
-    background: #e2e8f0;
-}
-
-.stat-action-btn:disabled {
-    cursor: not-allowed;
+.manual-refresh-btn:disabled {
+    cursor: wait;
     opacity: 0.6;
 }
 
-.stat-progress {
+.manual-refresh-btn .spinning {
+    animation: status-refresh-spin 0.8s linear infinite;
+}
+
+.logout-btn {
+    padding: 0.55rem 0.9rem;
+    border: 0;
+    border-radius: 7px;
+    background: #dc2626;
+    color: #fff;
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.logout-btn:hover {
+    background: #b91c1c;
+}
+
+.content-area {
+    min-height: 0;
+    flex: 1;
+    overflow-y: auto;
+    padding: 1.5rem;
+}
+
+.view-content {
+    max-width: 1440px;
+    margin: 0 auto;
+}
+
+.server-status-view {
     display: flex;
-    align-items: center;
+    width: 100%;
+    flex-direction: column;
+    gap: 1.75rem;
+}
+
+.server-kpis {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 1rem;
 }
 
-.progress-bar {
-    flex: 1;
-    height: 8px;
-    background: #f3f4f6;
-    border-radius: 4px;
+.server-kpi-card,
+.listener-card,
+.sites-table-wrap {
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+
+.server-kpi-card {
+    display: flex;
+    min-width: 0;
+    min-height: 112px;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: 1rem;
+}
+
+.kpi-heading,
+.listener-title,
+.section-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+
+.kpi-heading h2 {
+    margin: 0;
     overflow: hidden;
+    color: #5b6270;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-overflow: ellipsis;
+    text-transform: uppercase;
+    white-space: nowrap;
 }
 
-.progress-fill {
-    height: 100%;
-    background: linear-gradient(90deg, #10b981, #059669);
-    transition: width 0.3s ease;
-    border-radius: 4px;
+.status-dot {
+    width: 10px;
+    height: 10px;
+    flex: 0 0 10px;
+    border-radius: 50%;
+    background: #94a3b8;
 }
 
-/* Placeholder Content */
-.placeholder-content {
+.status-dot.online {
+    background: #059669;
+}
+
+.status-dot.offline {
+    background: #dc2626;
+}
+
+.kpi-icon {
+    color: #737686;
+    font-size: 1.1rem;
+    line-height: 1;
+}
+
+.kpi-value {
+    margin: 0;
+    overflow: hidden;
+    color: #191b23;
+    font-size: clamp(1.35rem, 2vw, 1.9rem);
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.kpi-value.good {
+    color: #059669;
+}
+
+.kpi-value.bad {
+    color: #dc2626;
+}
+
+.status-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+}
+
+.section-heading {
+    justify-content: flex-start;
+    gap: 0.6rem;
+}
+
+.section-heading h2 {
+    margin: 0;
+    color: #191b23;
+    font-size: 1.125rem;
+    font-weight: 700;
+}
+
+.section-count {
+    min-width: 24px;
+    padding: 0.15rem 0.4rem;
+    border-radius: 999px;
+    background: #dbe1ff;
+    color: #182d63;
+    font-size: 0.7rem;
+    font-weight: 700;
     text-align: center;
+}
+
+.listener-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1rem;
+}
+
+.listener-card {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 1rem;
+    padding: 1.1rem;
+}
+
+.listener-title {
+    min-width: 0;
+}
+
+.listener-endpoint {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 0.55rem;
+}
+
+.listener-address {
+    overflow-wrap: anywhere;
+    color: #191b23;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.82rem;
+    font-weight: 600;
+}
+
+.listener-protocol {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    padding: 0.25rem 0.55rem;
+    border-radius: 999px;
+    background: #dbe1ff;
+    color: #182d63;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+
+.listener-state,
+.cache-state {
+    display: inline-flex;
+    width: fit-content;
+    flex: 0 0 auto;
+    align-items: center;
+    padding: 0.25rem 0.55rem;
+    border-radius: 999px;
+    background: #e7e7f3;
+    color: #434655;
+    font-size: 0.68rem;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.listener-state.online,
+.cache-state.enabled {
+    background: #d1fae5;
+    color: #065f46;
+}
+
+.listener-state.offline {
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+.listener-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.5rem;
+    padding-top: 0.8rem;
+    border-top: 1px solid #e2e8f0;
+}
+
+.listener-metrics h3 {
+    margin: 0 0 0.25rem;
+    color: #5b6270;
+    font-size: 0.68rem;
+    font-weight: 600;
+}
+
+.listener-metrics p {
+    margin: 0;
+    color: #191b23;
+    font-size: 0.9rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.sites-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+}
+
+.sites-table {
+    width: 100%;
+    min-width: 760px;
+    border-collapse: collapse;
+    text-align: left;
+}
+
+.sites-table th {
+    padding: 0.8rem 1rem;
+    border-bottom: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #5b6270;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+.sites-table td {
+    padding: 0.9rem 1rem;
+    border-bottom: 1px solid #e2e8f0;
+    color: #434655;
+    font-size: 0.82rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.sites-table tr:last-child td {
+    border-bottom: 0;
+}
+
+.sites-table tbody tr:hover {
+    background: #f8fafc;
+}
+
+.hostname-cell {
+    max-width: 320px;
+    overflow-wrap: anywhere;
+    color: #191b23 !important;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-weight: 600;
+    white-space: normal !important;
+}
+
+.numeric-cell {
+    text-align: right;
+}
+
+.sites-table .primary-value {
+    color: #004ac6;
+    font-weight: 700;
+}
+
+.empty-state,
+.empty-table-cell {
+    margin: 0;
+    padding: 1.5rem;
+    color: #737686;
+    font-size: 0.875rem;
+    text-align: center;
+}
+
+.placeholder-content {
     padding: 4rem 2rem;
     color: #6b7280;
-}
-
-.placeholder-icon {
-    font-size: 4rem;
-    margin-bottom: 1.5rem;
-    opacity: 0.5;
+    text-align: center;
 }
 
 .placeholder-content h2 {
-    margin: 0 0 1rem 0;
-    font-size: 1.5rem;
+    margin: 0 0 1rem;
     color: #374151;
+    font-size: 1.5rem;
 }
 
 .placeholder-content p {
-    margin: 0;
-    font-size: 1rem;
     max-width: 400px;
-    margin-left: auto;
-    margin-right: auto;
+    margin: 0 auto;
+    font-size: 1rem;
 }
 
-/* Responsive Design */
+@keyframes status-refresh-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+@media (max-width: 1100px) {
+    .server-kpis {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .listener-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
 @media (max-width: 768px) {
+    .admin-layout {
+        height: auto;
+        min-height: 100vh;
+        overflow: visible;
+        flex-direction: column;
+    }
+
     .sidebar {
         width: 100%;
-        position: fixed;
-        top: 0;
-        left: -100%;
-        z-index: 1000;
-        transition: left 0.3s ease;
+        min-height: auto;
+        flex: 0 0 auto;
     }
 
-    .sidebar.collapsed {
-        width: 70px;
-        left: -70px;
+    .sidebar-nav {
+        padding: 0.5rem;
     }
 
-    .admin-layout.sidebar-open .sidebar {
-        left: 0;
+    .nav-list {
+        display: flex;
+        gap: 0.25rem;
+        overflow-x: auto;
+    }
+
+    .nav-item {
+        flex: 0 0 auto;
+        margin: 0;
+    }
+
+    .nav-link {
+        width: auto;
+        padding: 0.55rem 0.7rem;
+    }
+
+    .gruxi-version,
+    .sidebar-footer {
+        display: none;
     }
 
     .main-content {
-        width: 100%;
+        overflow: visible;
     }
 
     .top-header {
-        padding: 1rem;
+        align-items: flex-start;
+        padding: 0.9rem 1rem;
     }
 
     .header-left {
@@ -1042,20 +1181,44 @@ onUnmounted(() => {
     }
 
     .header-status-info {
-        flex-wrap: wrap;
-        gap: 0.75rem;
+        font-size: 0.75rem;
     }
 
     .content-area {
+        overflow: visible;
         padding: 1rem;
     }
 
-    .stats-row {
+    .server-kpis {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.7rem;
+    }
+
+    .server-kpi-card {
+        min-height: 100px;
+        padding: 0.8rem;
+    }
+
+    .listener-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+@media (max-width: 520px) {
+    .server-kpis {
         grid-template-columns: 1fr;
     }
 
-    .page-title {
-        font-size: 1.25rem;
+    .top-header {
+        flex-wrap: wrap;
+    }
+
+    .header-right {
+        align-self: flex-start;
+    }
+
+    .listener-title {
+        flex-wrap: wrap;
     }
 }
 </style>
