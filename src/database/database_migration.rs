@@ -17,6 +17,7 @@ const MIGRATIONS: &[Migration] = &[
     (11, 12, migrate_db_11_to_12),
     (12, 13, migrate_db_12_to_13),
     (13, 14, migrate_db_13_to_14),
+    (14, 15, migrate_db_14_to_15),
 ];
 
 pub fn migrate_database() -> i32 {
@@ -185,6 +186,14 @@ fn migrate_db_13_to_14(connection: &Connection) -> Result<(), sqlite::Error> {
         );"
     )
 }
+
+fn migrate_db_14_to_15(connection: &Connection) -> Result<(), sqlite::Error> {
+    connection.execute("ALTER TABLE sites ADD COLUMN access_log_path TEXT;")?;
+    connection.execute("UPDATE sites SET access_log_path = CASE WHEN access_log_enabled != 0 THEN access_log_file ELSE NULL END;")?;
+    connection.execute("ALTER TABLE sites DROP COLUMN access_log_enabled;")?;
+    connection.execute("ALTER TABLE sites DROP COLUMN access_log_file;")?;
+    connection.execute("ALTER TABLE sites RENAME COLUMN access_log_path TO access_log_file;")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,7 +209,7 @@ mod tests {
             .execute("CREATE TABLE php_processors (id TEXT); CREATE TABLE php_cgi_handlers (id TEXT, request_timeout INTEGER);")
             .unwrap();
         connection
-            .execute("CREATE TABLE sites (id TEXT PRIMARY KEY, tls_cert_path TEXT, tls_key_path TEXT); CREATE TABLE bindings (id TEXT, is_admin BOOLEAN);")
+            .execute("CREATE TABLE sites (id TEXT PRIMARY KEY, tls_cert_path TEXT, tls_key_path TEXT, access_log_enabled BOOLEAN NOT NULL DEFAULT 0, access_log_file TEXT NOT NULL DEFAULT ''); CREATE TABLE bindings (id TEXT, is_admin BOOLEAN);")
             .unwrap();
         connection
             .execute(
@@ -208,13 +217,13 @@ mod tests {
                 INSERT INTO server_settings VALUES ('max_connection_duration_seconds', '120'), ('max_body_size', '1024');",
             )
             .unwrap();
-        connection.execute("INSERT INTO sites VALUES ('site-1', './certs/site.pem', 'certs/key.pem');").unwrap();
+        connection.execute("INSERT INTO sites (id, tls_cert_path, tls_key_path) VALUES ('site-1', './certs/site.pem', 'certs/key.pem');").unwrap();
 
-        assert_eq!(apply_migrations(&connection, 2), 14);
+        assert_eq!(apply_migrations(&connection, 2), 15);
 
         let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
         assert_eq!(version.next().unwrap(), sqlite::State::Row);
-        assert_eq!(version.read::<String, _>(0).unwrap(), "14");
+        assert_eq!(version.read::<String, _>(0).unwrap(), "15");
         let mut settings = connection.prepare("SELECT setting_key, setting_value FROM server_settings").unwrap();
         assert_eq!(settings.next().unwrap(), sqlite::State::Row);
         assert_eq!(settings.read::<String, _>(0).unwrap(), "max_body_size");
@@ -237,8 +246,35 @@ mod tests {
     fn migrations_leave_unmatched_versions_unchanged() {
         let connection = sqlite::open(":memory:").unwrap();
         assert_eq!(apply_migrations(&connection, 1), 1);
-        assert_eq!(apply_migrations(&connection, 14), 14);
         assert_eq!(apply_migrations(&connection, 15), 15);
+        assert_eq!(apply_migrations(&connection, 16), 16);
+    }
+
+    #[test]
+    fn migration_converts_access_logs_to_nullable_paths() {
+        let connection = sqlite::open(":memory:").unwrap();
+        connection.execute(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE gruxi (gruxi_key TEXT, gruxi_value TEXT);
+             INSERT INTO gruxi VALUES ('schema_version', '14');
+             CREATE TABLE sites (id TEXT PRIMARY KEY, access_log_enabled BOOLEAN NOT NULL, access_log_file TEXT NOT NULL);
+             INSERT INTO sites VALUES ('enabled', 1, 'enabled.log'), ('disabled', 0, 'old.log');
+             CREATE TABLE binding_sites (site_id TEXT REFERENCES sites(id) ON DELETE CASCADE);
+             INSERT INTO binding_sites VALUES ('enabled');"
+        ).unwrap();
+        migrate_db_helper(&connection, 14, 15, migrate_db_14_to_15).unwrap();
+        assert!(connection.prepare("SELECT access_log_enabled FROM sites").is_err());
+        let mut rows = connection.prepare("SELECT id, access_log_file FROM sites ORDER BY id").unwrap();
+        assert_eq!(rows.next().unwrap(), sqlite::State::Row);
+        assert_eq!(rows.read::<String, _>(0).unwrap(), "disabled");
+        assert_eq!(rows.read::<Option<String>, _>(1).unwrap(), None);
+        assert_eq!(rows.next().unwrap(), sqlite::State::Row);
+        assert_eq!(rows.read::<String, _>(0).unwrap(), "enabled");
+        assert_eq!(rows.read::<Option<String>, _>(1).unwrap(), Some("enabled.log".to_string()));
+        assert_eq!(rows.next().unwrap(), sqlite::State::Done);
+        let mut relation = connection.prepare("SELECT site_id FROM binding_sites").unwrap();
+        assert_eq!(relation.next().unwrap(), sqlite::State::Row);
+        assert_eq!(relation.read::<String, _>(0).unwrap(), "enabled");
     }
 
     #[test]

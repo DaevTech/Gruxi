@@ -1,10 +1,12 @@
 use crate::config::binding::{DEFAULT_BINDING_ID, DEFAULT_TLS_BINDING_ID};
+use crate::config::access_log::AccessLogConfig;
 use std::sync::Arc;
 use crate::config::binding_site_relation::BindingSiteRelationship;
 use crate::config::file_cache::FileCache;
 use crate::config::gzip::Gzip;
 use crate::config::http_caching::HttpCaching;
 use crate::config::request_handler::{Processor, RequestHandler};
+use crate::config::short_caches::ShortCaches;
 use crate::core::database_connection::get_database_connection;
 use crate::database::data::site_db::{delete_site_handlers, load_sites_from_db, save_site_handlers, save_site_to_db};
 use crate::error;
@@ -47,17 +49,14 @@ pub struct Site {
     pub request_handlers: Vec<RequestHandler>,
     #[serde(default)]
     pub extra_headers: Vec<HeaderKV>,
-    // Logs
-    pub access_log_enabled: bool,
-    pub access_log_file: String,
     // Enforce TLS
     pub force_tls: bool,
     pub force_tls_port: u16,
     // Canonical host (for redirecting non-canonical hosts to the canonical one - Needs to be one of the hostnames in the hostnames list)
     pub canonical_host: String,
     // Configuration elements
-    #[serde(default)]
-    pub is_short_lived_caches_allowed: bool,
+    pub access_log_config: Option<AccessLogConfig>,
+    pub short_caches_config: Option<ShortCaches>,
     pub file_cache_config: Option<FileCache>,
     pub http_caching_config: Option<HttpCaching>,
     // Derived structures, started based on the configuration
@@ -89,12 +88,11 @@ impl Site {
             request_handlers: Vec::new(),
             rewrite_functions: Vec::new(),
             extra_headers: Vec::new(),
-            access_log_enabled: false,
-            access_log_file: String::new(),
+            access_log_config: None,
             force_tls: false,
             force_tls_port: 443,
             canonical_host: String::new(),
-            is_short_lived_caches_allowed: false,
+            short_caches_config: None,
             file_cache_config: None,
             http_caching_config: None,
             file_cache: Arc::new(FileReaderCache::new()),
@@ -105,7 +103,7 @@ impl Site {
         self.file_cache = Arc::new(FileReaderCache::from_settings(
             self.file_cache_config.as_ref(),
             self.http_caching_config.as_ref(),
-            self.is_short_lived_caches_allowed,
+            self.short_caches_config.is_some(),
             gzip,
         ));
     }
@@ -114,14 +112,20 @@ impl Site {
         self.sanitize();
 
         // Initialize the access logging (resolve path and notify the access log system)
-        if self.access_log_enabled && !self.access_log_file.is_empty() {
-            if let Err(err) = get_access_logging().update_site_log_path(&self.id, &self.access_log_file) {
+        if let Some(access_log) = &self.access_log_config {
+            if !access_log.file_path.is_empty() && let Err(err) = get_access_logging().update_site_log_path(&self.id, &access_log.file_path) {
                 error!("Failed to initialize access log for site {}: {:?}", self.id, err);
             }
         }
     }
 
     pub fn sanitize(&mut self) {
+        if let Some(access_log) = &mut self.access_log_config {
+            access_log.sanitize();
+        }
+        if let Some(short_caches) = &mut self.short_caches_config {
+            short_caches.sanitize();
+        }
         if let Some(file_cache) = &mut self.file_cache_config {
             file_cache.sanitize();
         }
@@ -147,9 +151,6 @@ impl Site {
             handler.sanitize();
         }
 
-        // Trim whitespace from access log file
-        self.access_log_file = self.access_log_file.trim().to_string();
-
         // Trim whitespace from extra headers
         for kv in &mut self.extra_headers {
             kv.key = kv.key.trim().to_string();
@@ -163,6 +164,16 @@ impl Site {
 
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        if let Some(access_log) = &self.access_log_config {
+            if let Err(log_errors) = access_log.validate() {
+                errors.extend(log_errors);
+            }
+        }
+        if let Some(short_caches) = &self.short_caches_config {
+            if let Err(caching_errors) = short_caches.validate() {
+                errors.extend(caching_errors.into_iter().map(|error| format!("Short caches: {}", error)));
+            }
+        }
         if let Some(file_cache) = &self.file_cache_config {
             if let Err(caching_errors) = file_cache.validate() {
                 errors.extend(caching_errors.into_iter().map(|error| format!("File cache: {}", error)));
@@ -232,36 +243,6 @@ impl Site {
         for func in &self.rewrite_functions {
             if !known_rewrite_functions.contains(&func.as_str()) {
                 errors.push(format!("Unknown rewrite function: '{}'", func));
-            }
-        }
-
-        // Validate access log configuration
-        if self.access_log_enabled {
-            if self.access_log_file.trim().is_empty() {
-                errors.push("Access log file cannot be empty when access logging is enabled".to_string());
-            } else {
-                // Check that the access_log_file points to a file, not a directory
-                let access_log_file = std::path::Path::new(&self.access_log_file);
-
-                // If the path exists, check if it's a directory
-                if access_log_file.exists() && access_log_file.is_dir() {
-                    errors.push(format!("Access log file '{}' points to a directory, not a file", self.access_log_file));
-                }
-
-                // Check if the path looks like a directory (ends with / or \)
-                let trimmed_path = self.access_log_file.trim();
-                if trimmed_path.ends_with('/') || trimmed_path.ends_with('\\') {
-                    errors.push(format!("Access log file '{}' appears to be a directory path. It needs to point to a file.", self.access_log_file));
-                }
-
-                // Check if parent directory is valid (if the file doesn't exist yet)
-                if let Some(parent) = access_log_file.parent()
-                    && !parent.as_os_str().is_empty()
-                    && parent.exists()
-                    && !parent.is_dir()
-                {
-                    errors.push(format!("Access log file parent path '{}' exists but is not a directory", parent.display()));
-                }
             }
         }
 
@@ -527,7 +508,7 @@ fn site_caching_round_trips_and_deletes_with_site() {
         connection.execute(sql).unwrap();
     }
     let mut site = Site::new();
-    site.is_short_lived_caches_allowed = true;
+    site.short_caches_config = Some(ShortCaches::new());
     let mut file_cache = FileCache::new();
     file_cache.cache_item_size = 27;
     site.file_cache_config = Some(file_cache);
@@ -538,7 +519,7 @@ fn site_caching_round_trips_and_deletes_with_site() {
 
     assert_eq!(loaded.file_cache_config.as_ref().unwrap().cache_item_size, 27);
     assert!(loaded.http_caching_config.is_some());
-    assert!(loaded.is_short_lived_caches_allowed);
+    assert!(loaded.short_caches_config.is_some());
     connection.execute("CREATE TRIGGER reject_cache_update BEFORE UPDATE ON sites BEGIN SELECT RAISE(FAIL, 'test failure'); END").unwrap();
     site.file_cache_config.as_mut().unwrap().cache_item_size = 100;
     assert!(site.save_in_connection(&connection, false).is_err());
@@ -546,12 +527,53 @@ fn site_caching_round_trips_and_deletes_with_site() {
     connection.execute("DROP TRIGGER reject_cache_update").unwrap();
     site.file_cache_config = None;
     site.http_caching_config = None;
+    site.short_caches_config = None;
     site.save_in_connection(&connection, false).unwrap();
     let disabled = load_sites_from_db(&connection).unwrap().remove(0);
     assert!(disabled.file_cache_config.is_none());
     assert!(disabled.http_caching_config.is_none());
+    assert!(disabled.short_caches_config.is_none());
     Site::delete(&connection, &site.id).unwrap();
     assert!(load_sites_from_db(&connection).unwrap().is_empty());
+}
+
+#[test]
+fn site_access_log_round_trips_when_enabled_and_disabled() {
+    let connection = sqlite::open(":memory:").unwrap();
+    for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
+        connection.execute(sql).unwrap();
+    }
+    let mut site = Site::new();
+    site.save_in_connection(&connection, true).unwrap();
+    assert!(load_sites_from_db(&connection).unwrap().remove(0).access_log_config.is_none());
+    site.access_log_config = Some(AccessLogConfig { file_path: "site.log".to_string() });
+    site.save_in_connection(&connection, false).unwrap();
+    assert_eq!(load_sites_from_db(&connection).unwrap().remove(0).access_log_config, site.access_log_config);
+    site.access_log_config = None;
+    site.save_in_connection(&connection, false).unwrap();
+    assert!(load_sites_from_db(&connection).unwrap().remove(0).access_log_config.is_none());
+}
+
+#[tokio::test]
+async fn site_init_sets_access_log_path_when_enabled() {
+    let directory = std::env::temp_dir().join(format!("gruxi-site-log-{}", Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let first = directory.join("first.log");
+    let second = directory.join("second.log");
+    let mut site = Site::new();
+    site.init();
+    assert!(!first.exists());
+    site.access_log_config = Some(AccessLogConfig { file_path: first.to_string_lossy().into_owned() });
+    site.init();
+    assert!(first.is_file());
+    site.access_log_config.as_mut().unwrap().file_path = second.to_string_lossy().into_owned();
+    site.init();
+    assert!(second.is_file());
+    site.access_log_config = None;
+    site.init();
+    std::fs::remove_file(first).unwrap();
+    std::fs::remove_file(second).unwrap();
+    std::fs::remove_dir(directory).unwrap();
 }
 
 #[test]
@@ -647,8 +669,7 @@ fn test_configuration_applies_site_storage_validation() {
 #[test]
 fn test_site_validation_access_log_enabled_empty_file() {
     let mut site = Site::new();
-    site.access_log_enabled = true;
-    site.access_log_file = "".to_string();
+    site.access_log_config = Some(AccessLogConfig::new());
 
     let result = site.validate();
     assert!(result.is_err());
@@ -659,8 +680,7 @@ fn test_site_validation_access_log_enabled_empty_file() {
 #[test]
 fn test_site_validation_access_log_enabled_directory_path() {
     let mut site = Site::new();
-    site.access_log_enabled = true;
-    site.access_log_file = "/logs/".to_string();
+    site.access_log_config = Some(AccessLogConfig { file_path: "/logs/".to_string() });
 
     let result = site.validate();
     assert!(result.is_err());
@@ -671,8 +691,7 @@ fn test_site_validation_access_log_enabled_directory_path() {
 #[test]
 fn test_site_validation_access_log_enabled_windows_directory_path() {
     let mut site = Site::new();
-    site.access_log_enabled = true;
-    site.access_log_file = "C:\\logs\\".to_string();
+    site.access_log_config = Some(AccessLogConfig { file_path: "C:\\logs\\".to_string() });
 
     let result = site.validate();
     assert!(result.is_err());
@@ -682,9 +701,7 @@ fn test_site_validation_access_log_enabled_windows_directory_path() {
 
 #[test]
 fn test_site_validation_access_log_disabled_empty_file() {
-    let mut site = Site::new();
-    site.access_log_enabled = false;
-    site.access_log_file = "".to_string();
+    let site = Site::new();
 
     let result = site.validate();
     assert!(result.is_ok(), "Access log validation should be skipped when disabled");
@@ -693,8 +710,7 @@ fn test_site_validation_access_log_disabled_empty_file() {
 #[test]
 fn test_site_validation_access_log_enabled_valid_file() {
     let mut site = Site::new();
-    site.access_log_enabled = true;
-    site.access_log_file = "/logs/access.log".to_string();
+    site.access_log_config = Some(AccessLogConfig { file_path: "/logs/access.log".to_string() });
 
     let result = site.validate();
     assert!(result.is_ok(), "Valid access log file should pass validation");
@@ -703,8 +719,7 @@ fn test_site_validation_access_log_enabled_valid_file() {
 #[test]
 fn test_site_validation_access_log_enabled_windows_valid_file() {
     let mut site = Site::new();
-    site.access_log_enabled = true;
-    site.access_log_file = "C:\\logs\\access.log".to_string();
+    site.access_log_config = Some(AccessLogConfig { file_path: "C:\\logs\\access.log".to_string() });
 
     let result = site.validate();
     assert!(result.is_ok(), "Valid Windows access log file should pass validation");

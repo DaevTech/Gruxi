@@ -11,5 +11,7 @@ pub mod load_configuration;
 pub mod admin_portal;
 pub mod tls_settings;
 pub mod http_caching;
+pub mod short_caches;
+pub mod access_log;
 pub mod logging;
 pub mod telemetry;

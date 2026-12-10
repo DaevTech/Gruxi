@@ -616,7 +616,7 @@ mod tests {
         file_cache.cache_max_size_per_file = 3;
         original.file_cache_config = Some(file_cache);
         original.http_caching_config = Some(crate::config::http_caching::HttpCaching::new());
-        original.is_short_lived_caches_allowed = true;
+        original.short_caches_config = Some(crate::config::short_caches::ShortCaches::new());
         manager.change_site_in_connection(&connection, &manager.sites, original.clone(), true).unwrap();
 
         let mut update = original.clone();
@@ -635,6 +635,11 @@ mod tests {
         assert_eq!(runtime.site.file_cache.get_file(file.to_str().unwrap()).await.content.raw.as_deref(), Some(&b"1234"[..]));
         disabled.rebuild_file_cache(&crate::config::gzip::Gzip::new());
         assert_eq!(disabled.file_cache.get_file(file.to_str().unwrap()).await.content.raw.as_deref(), Some(&b"1234"[..]));
+        disabled.short_caches_config = None;
+        manager.change_site_in_connection(&connection, &manager.sites, disabled, false).unwrap();
+        let runtime = manager.get_site_by_id(&original.id).unwrap();
+        assert!(runtime.site.file_cache.get_file(file.to_str().unwrap()).await.content.raw.is_none());
+        assert!(load_sites_from_db(&connection).unwrap().remove(0).short_caches_config.is_none());
         std::fs::remove_file(file).unwrap();
     }
 

@@ -1,5 +1,5 @@
 use crate::config::binding::Protocol;
-use crate::config::{file_cache::FileCache, http_caching::HttpCaching};
+use crate::config::{access_log::AccessLogConfig, file_cache::FileCache, http_caching::HttpCaching};
 use crate::error;
 use crate::http::request_handlers::processor_trait::ProcessorTrait;
 use crate::runtime::configuration_manager::get_configuration_manager;
@@ -118,8 +118,7 @@ pub fn get_admin_portal_site() -> Site {
                 value: "no-referrer".to_string(),
             },
         ],
-        access_log_enabled: true,
-        access_log_file: app_paths.logs_dir.to_string_lossy().to_string() + "/admin-portal-access.log",
+        access_log_config: Some(AccessLogConfig { file_path: app_paths.logs_dir.to_string_lossy().to_string() + "/admin-portal-access.log" }),
         force_tls: false, // No need to force TLS since this site is only served on the admin TLS port
         force_tls_port: 8000,
         canonical_host: "".to_string(),

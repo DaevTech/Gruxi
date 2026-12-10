@@ -1,6 +1,6 @@
 use crate::config::admin_portal::AdminPortal;
 use crate::config::binding::Protocol;
-use crate::config::{file_cache::FileCache, http_caching::HttpCaching};
+use crate::config::{access_log::AccessLogConfig, file_cache::FileCache, http_caching::HttpCaching};
 use crate::config::{binding::Binding, site::Site};
 use uuid::Uuid;
 
@@ -35,8 +35,7 @@ pub fn get_telemetry_site(admin_portal: &AdminPortal) -> Site {
         request_handlers: vec![],
         rewrite_functions: vec![],
         extra_headers: vec![],
-        access_log_enabled: true,
-        access_log_file: "telemetry_access.log".to_string(),
+        access_log_config: Some(AccessLogConfig { file_path: "telemetry_access.log".to_string() }),
         force_tls: false,
         force_tls_port: 8001,
         canonical_host: "".to_string(),

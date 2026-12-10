@@ -29,8 +29,6 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
         gruxi_request.get_headers()
     );
 
-
-
     // Get site manager
     let site_manager = get_site_manager();
     let hostname = gruxi_request.get_hostname();
@@ -59,7 +57,7 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
     if gruxi_request.get_http_method() == "HEAD" {
         response.omit_head_body();
     }
-    if site_runtime.site.access_log_enabled {
+    if site_runtime.site.access_log_config.is_some() {
         let entry = AccessLogEntry {
             site_id: site_runtime.site.id.clone(),
             log_time: chrono::Utc::now(),
@@ -171,7 +169,7 @@ async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: 
     // Consider gzipping content if not already gzipped
     let core_config = get_configuration_manager().get_core().load();
     if core_config.gzip.is_enabled {
-        maybe_compress_response(gruxi_request, &mut response, site.is_short_lived_caches_allowed, &site.file_cache).await;
+        maybe_compress_response(gruxi_request, &mut response, site.short_caches_config.is_some(), &site.file_cache).await;
     }
 
     if gruxi_request.get_http_method() == "OPTIONS" && !response.headers().contains_key(hyper::header::ALLOW) {

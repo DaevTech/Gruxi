@@ -44,16 +44,18 @@ async fn site_crud_and_round_trip() {
     let mut without_caching = updated.clone();
     without_caching.as_object_mut().unwrap().remove("file_cache_config");
     without_caching.as_object_mut().unwrap().remove("http_caching_config");
-    without_caching.as_object_mut().unwrap().remove("is_short_lived_caches_allowed");
+    without_caching.as_object_mut().unwrap().remove("short_caches_config");
     let response = client.put(SITES, Some(&without_caching)).await;
     assert_eq!(response.status, 200, "{}", response.body);
     updated["file_cache_config"] = serde_json::Value::Null;
     updated["http_caching_config"] = serde_json::Value::Null;
-    updated["is_short_lived_caches_allowed"] = json!(false);
+    updated["short_caches_config"] = serde_json::Value::Null;
     assert_eq!(response.json, updated);
     assert_eq!(client.get(created.path()).await.json, updated);
 
     updated["http_caching_config"] = json!({});
+    updated["short_caches_config"] = json!({});
+    updated["access_log_config"] = json!({"file_path": format!("{}-access.log", created.id)});
     let response = client.put(SITES, Some(&updated)).await;
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(client.get(created.path()).await.json, updated);
@@ -124,6 +126,12 @@ async fn sites_reject_invalid_requests_and_unknown_ids() {
         assert_eq!(client.request(method, SITES, Some(&invalid)).await.status, 400);
         invalid = created.payload.clone();
         invalid["file_cache_config"]["cache_item_size"] = json!(0);
+        assert_eq!(client.request(method, SITES, Some(&invalid)).await.status, 400);
+        invalid = created.payload.clone();
+        invalid["short_caches_config"] = json!({"unknown": true});
+        assert_eq!(client.request(method, SITES, Some(&invalid)).await.status, 400);
+        invalid = created.payload.clone();
+        invalid["access_log_config"] = json!({"file_path": ""});
         assert_eq!(client.request(method, SITES, Some(&invalid)).await.status, 400);
         invalid = created.payload.clone();
         invalid["id"] = json!("bad/id");

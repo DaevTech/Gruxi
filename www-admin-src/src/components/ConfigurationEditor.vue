@@ -376,12 +376,11 @@ const addSite = () => {
         rewrite_functions: [],
         request_handlers: [],
         extra_headers: [],
-        access_log_enabled: false,
-        access_log_file: '',
+        access_log_config: null,
         force_tls: false,
         force_tls_port: 443,
         canonical_host: '',
-        is_short_lived_caches_allowed: false,
+        short_caches_config: null,
         file_cache_config: null,
         http_caching_config: null,
     });
@@ -399,10 +398,22 @@ const addSiteFileCache = (site) => {
     expandedItems.siteSubsections[`${site.id}-file-cache`] = true;
 };
 
+const addSiteAccessLog = (site) => {
+    site.access_log_config = { file_path: `${site.id}-access.log` };
+    expandedItems.siteSubsections[`${site.id}-configuration`] = true;
+    expandedItems.siteSubsections[`${site.id}-access-log`] = true;
+};
+
 const addSiteHttpCaching = (site) => {
     site.http_caching_config = {};
     expandedItems.siteSubsections[`${site.id}-configuration`] = true;
     expandedItems.siteSubsections[`${site.id}-http-caching`] = true;
+};
+
+const addSiteShortCaches = (site) => {
+    site.short_caches_config = {};
+    expandedItems.siteSubsections[`${site.id}-configuration`] = true;
+    expandedItems.siteSubsections[`${site.id}-short-caches`] = true;
 };
 
 // Remove site
@@ -1234,39 +1245,6 @@ onMounted(() => {
                                 </div>
                             </div>
 
-                            <!-- Logging Settings -->
-                            <div class="logging-settings-section">
-                                <div class="subsection-header compact" @click="toggleSiteSubsection(siteIndex, 'logging')">
-                                    <div class="header-left">
-                                        <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(siteIndex, 'logging') }">▶</span>
-                                        <h5 class="subsection-title">Logging Settings</h5>
-                                    </div>
-                                </div>
-
-                                <div v-if="isSiteSubsectionExpanded(siteIndex, 'logging')">
-                                    <div class="form-grid compact">
-                                        <div class="form-field checkbox-grid compact">
-                                            <label>
-                                                <input v-model="site.access_log_enabled" type="checkbox" />
-                                                Enable Access Logging
-                                                <span class="help-icon" data-tooltip="If enabled, Gruxi will log all access requests for this site.">?</span>
-                                            </label>
-                                        </div>
-                                    </div>
-
-                                    <div class="form-grid compact">
-                                        <div class="form-field">
-                                            <label>
-                                                Access Log File
-                                                <span class="help-icon" data-tooltip="Access log file name. If you want it in the default log location, use it like this 'mysite-access.log'. You can also have a full absolute path like '/var/logs/mylog.log' or 'C:/logs/mylog.log'.">?</span>
-                                                <span class="admin-badge">BASE PATH: {{ appPaths.logs_dir }}</span>
-                                            </label>
-                                            <input v-model="site.access_log_file" type="text" placeholder="Path to log file" />
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-
                             <div class="configuration-sections">
                                 <div class="subsection-header compact" @click="toggleSiteSubsection(site.id, 'configuration')">
                                     <div class="header-left">
@@ -1274,19 +1252,35 @@ onMounted(() => {
                                         <h5 class="subsection-title">Configuration Sections</h5>
                                     </div>
                                     <div class="processors-toolbar">
+                                        <button v-if="!site.access_log_config" @click.stop="addSiteAccessLog(site)" class="add-button small">+ Access Log</button>
                                         <button v-if="!site.file_cache_config" @click.stop="addSiteFileCache(site)" class="add-button small">+ File Cache</button>
                                         <button v-if="!site.http_caching_config" @click.stop="addSiteHttpCaching(site)" class="add-button small">+ HTTP Caching</button>
+                                        <button v-if="!site.short_caches_config" @click.stop="addSiteShortCaches(site)" class="add-button small">+ Short Caches</button>
                                     </div>
                                 </div>
 
                                 <div v-if="isSiteSubsectionExpanded(site.id, 'configuration')">
-                                    <div class="form-grid compact">
-                                        <div class="form-field full-width">
-                                            <label>
-                                                <input v-model="site.is_short_lived_caches_allowed" type="checkbox" />
-                                                Allow Short-Lived Caches
-                                                <span class="help-icon" data-tooltip="Allow short-lived caches for frequently accessed files when the file cache is disabled, and for compressed responses.">?</span>
-                                            </label>
+                                    <div v-if="site.access_log_config" class="processor-item">
+                                        <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'access-log')">
+                                            <div class="header-left">
+                                                <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'access-log') }">▶</span>
+                                                <span class="hierarchy-indicator">⚡</span>
+                                                <h6>Access Log</h6>
+                                                <span class="default-badge">ENABLED</span>
+                                            </div>
+                                            <button @click.stop="site.access_log_config = null" class="remove-button compact small">Remove</button>
+                                        </div>
+                                        <div v-if="isSiteSubsectionExpanded(site.id, 'access-log')" class="item-content">
+                                            <div class="form-grid compact">
+                                                <div class="form-field">
+                                                    <label>
+                                                        Access Log File
+                                                        <span class="help-icon" data-tooltip="Log file name relative to the default log location, or a full absolute path.">?</span>
+                                                        <span class="admin-badge">BASE PATH: {{ appPaths.logs_dir }}</span>
+                                                    </label>
+                                                    <input v-model="site.access_log_config.file_path" type="text" placeholder="Path to log file" />
+                                                </div>
+                                            </div>
                                         </div>
                                     </div>
                                     <div v-if="site.file_cache_config" class="processor-item">
@@ -1334,6 +1328,20 @@ onMounted(() => {
                                         </div>
                                         <div v-if="isSiteSubsectionExpanded(site.id, 'http-caching')" class="item-content">
                                             <p>Enables ETag, Last-Modified, Expires and Cache-Control headers for static files.</p>
+                                        </div>
+                                    </div>
+                                    <div v-if="site.short_caches_config" class="processor-item">
+                                        <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'short-caches')">
+                                            <div class="header-left">
+                                                <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'short-caches') }">▶</span>
+                                                <span class="hierarchy-indicator">⚡</span>
+                                                <h6>Short Caches</h6>
+                                                <span class="default-badge">ENABLED</span>
+                                            </div>
+                                            <button @click.stop="site.short_caches_config = null" class="remove-button compact small">Remove</button>
+                                        </div>
+                                        <div v-if="isSiteSubsectionExpanded(site.id, 'short-caches')" class="item-content">
+                                            <p>Allows short-lived caches for frequently accessed files when the file cache is disabled, and for compressed responses.</p>
                                         </div>
                                     </div>
                                 </div>

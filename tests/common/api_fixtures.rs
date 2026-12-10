@@ -104,7 +104,7 @@ pub fn binding_payload() -> Value {
 pub fn site_payload() -> Value {
     serde_json::json!({
         "id": uuid::Uuid::new_v4().to_string(),
-        "is_short_lived_caches_allowed": true,
+        "short_caches_config": {},
         "file_cache_config": {
             "cache_item_size": 1000,
             "cache_max_size_per_file": 1048576,
@@ -122,8 +122,7 @@ pub fn site_payload() -> Value {
         "rewrite_functions": [],
         "request_handlers": [],
         "extra_headers": [],
-        "access_log_enabled": false,
-        "access_log_file": "",
+        "access_log_config": null,
         "force_tls": false,
         "force_tls_port": 443,
         "canonical_host": ""

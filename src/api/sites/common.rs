@@ -50,17 +50,31 @@ mod tests {
         let mut value = serde_json::to_value(site).unwrap();
         value.as_object_mut().unwrap().remove("file_cache_config");
         value.as_object_mut().unwrap().remove("http_caching_config");
-        value.as_object_mut().unwrap().remove("is_short_lived_caches_allowed");
+        value.as_object_mut().unwrap().remove("short_caches_config");
+        value.as_object_mut().unwrap().remove("access_log_config");
         let defaulted = read_site(&mut request(&value)).await.ok().unwrap();
         assert!(defaulted.file_cache_config.is_none());
         assert!(defaulted.http_caching_config.is_none());
-        assert!(!defaulted.is_short_lived_caches_allowed);
+        assert!(defaulted.short_caches_config.is_none());
+        assert!(defaulted.access_log_config.is_none());
         value["file_cache_config"] = serde_json::to_value(crate::config::file_cache::FileCache::new()).unwrap();
         value["http_caching_config"] = serde_json::json!({});
+        value["short_caches_config"] = serde_json::json!({});
+        value["access_log_config"] = serde_json::json!({"file_path": "  site.log  "});
         let enabled = read_site(&mut request(&value)).await.ok().unwrap();
         assert!(enabled.file_cache_config.is_some());
         assert!(enabled.http_caching_config.is_some());
+        assert!(enabled.short_caches_config.is_some());
+        assert_eq!(enabled.access_log_config.as_ref().unwrap().file_path, "site.log");
         assert_eq!(serde_json::to_value(&enabled).unwrap()["http_caching_config"], serde_json::json!({}));
+        assert_eq!(serde_json::to_value(&enabled).unwrap()["short_caches_config"], serde_json::json!({}));
+        assert_eq!(serde_json::to_value(&enabled).unwrap()["access_log_config"], serde_json::json!({"file_path": "site.log"}));
+        value["access_log_config"] = serde_json::json!({"file_path": ""});
+        assert!(read_site(&mut request(&value)).await.is_err());
+        value["access_log_config"] = serde_json::json!({"file_path": "site.log"});
+        value["short_caches_config"]["unknown"] = true.into();
+        assert!(read_site(&mut request(&value)).await.is_err());
+        value["short_caches_config"] = serde_json::json!({});
         value["http_caching_config"]["enable_header_etag"] = true.into();
         assert!(read_site(&mut request(&value)).await.is_err());
         value["http_caching_config"] = serde_json::json!({});
@@ -68,8 +82,12 @@ mod tests {
         assert!(read_site(&mut request(&value)).await.is_err());
         value["file_cache_config"] = serde_json::Value::Null;
         value["http_caching_config"] = serde_json::Value::Null;
+        value["short_caches_config"] = serde_json::Value::Null;
+        value["access_log_config"] = serde_json::Value::Null;
         let disabled = read_site(&mut request(&value)).await.ok().unwrap();
         assert!(disabled.file_cache_config.is_none());
         assert!(disabled.http_caching_config.is_none());
+        assert!(disabled.short_caches_config.is_none());
+        assert!(disabled.access_log_config.is_none());
     }
 }

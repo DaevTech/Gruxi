@@ -1,7 +1,7 @@
 use sqlite::{Connection, State};
 
 use crate::{
-    config::{file_cache::FileCache, http_caching::HttpCaching, request_handler::{Processor, RequestHandler}, site::{HeaderKV, Site}},
+    config::{access_log::AccessLogConfig, file_cache::FileCache, http_caching::HttpCaching, request_handler::{Processor, RequestHandler}, short_caches::ShortCaches, site::{HeaderKV, Site}},
     file::file_reader_cache::FileReaderCache,
     http::request_handlers::processors::{
         php_processor::PHPProcessor,
@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub fn load_sites_from_db(connection: &sqlite::Connection) -> Result<Vec<Site>, sqlite::Error> {
     let mut statement = connection.prepare(
         "SELECT id, is_default, is_enabled, hostnames, tls_cert_path, tls_cert_content, tls_key_path, \
-             tls_key_content, request_handlers, rewrite_functions, access_log_enabled, access_log_file, \
+             tls_key_content, request_handlers, rewrite_functions, access_log_file, \
              extra_headers, tls_automatic_enabled, force_tls, force_tls_port, canonical_host, \
              is_short_lived_caches_allowed, file_cache_is_enabled, file_cache_cache_item_size, \
              file_cache_max_size_per_file, file_cache_max_item_lifetime, http_caching_is_enabled FROM sites",
@@ -50,34 +50,33 @@ pub fn load_sites_from_db(connection: &sqlite::Connection) -> Result<Vec<Site>, 
         let rewrite_functions: Vec<String> = parse_comma_separated_list(&rewrite_functions_str, false);
 
         // Access log
-        let access_log_enabled: i64 = statement.read(10)?;
-        let access_log_file: String = statement.read(11)?;
+        let access_log_file: Option<String> = statement.read(10)?;
 
         // Optional extra_headers column (comma separated key=value)
-        let extra_headers_str: String = statement.read(12).ok().unwrap_or_default();
+        let extra_headers_str: String = statement.read(11).ok().unwrap_or_default();
         let extra_headers_pairs = parse_key_value_pairs(&extra_headers_str);
         let extra_headers: Vec<HeaderKV> = extra_headers_pairs.into_iter().map(|(k, v)| HeaderKV { key: k, value: v }).collect();
 
         // TLS Automatic Enabled (added in schema version 4)
-        let tls_automatic_enabled: i64 = statement.read(13)?;
+        let tls_automatic_enabled: i64 = statement.read(12)?;
 
         // Force TLS and Canonical host (added in schema version 7)
-        let force_tls: i64 = statement.read(14)?;
-        let force_tls_port: i64 = statement.read(15)?;
-        let canonical_host: String = statement.read(16)?;
+        let force_tls: i64 = statement.read(13)?;
+        let force_tls_port: i64 = statement.read(14)?;
+        let canonical_host: String = statement.read(15)?;
 
-        let is_short_lived_caches_allowed = statement.read::<i64, _>(17)? != 0;
-        let file_cache_enabled = statement.read::<i64, _>(18)? != 0;
+        let is_short_lived_caches_allowed = statement.read::<i64, _>(16)? != 0;
+        let file_cache_enabled = statement.read::<i64, _>(17)? != 0;
         let file_cache_settings = FileCache {
-            cache_item_size: u64::try_from(statement.read::<i64, _>(19)?).map_err(|e| load_error(e.to_string()))?,
-            cache_max_size_per_file: u64::try_from(statement.read::<i64, _>(20)?).map_err(|e| load_error(e.to_string()))?,
-            max_item_lifetime: u64::try_from(statement.read::<i64, _>(21)?).map_err(|e| load_error(e.to_string()))?,
+            cache_item_size: u64::try_from(statement.read::<i64, _>(18)?).map_err(|e| load_error(e.to_string()))?,
+            cache_max_size_per_file: u64::try_from(statement.read::<i64, _>(19)?).map_err(|e| load_error(e.to_string()))?,
+            max_item_lifetime: u64::try_from(statement.read::<i64, _>(20)?).map_err(|e| load_error(e.to_string()))?,
         };
-        let http_caching_enabled = statement.read::<i64, _>(22)? != 0;
+        let http_caching_enabled = statement.read::<i64, _>(21)? != 0;
 
         sites.push(Site {
             id: site_id,
-            is_short_lived_caches_allowed,
+            short_caches_config: is_short_lived_caches_allowed.then(ShortCaches::new),
             file_cache_config: file_cache_enabled.then_some(file_cache_settings),
             http_caching_config: http_caching_enabled.then(HttpCaching::new),
             file_cache: Arc::new(FileReaderCache::new()),
@@ -91,8 +90,7 @@ pub fn load_sites_from_db(connection: &sqlite::Connection) -> Result<Vec<Site>, 
             tls_key_content,
             request_handlers,
             rewrite_functions,
-            access_log_enabled: access_log_enabled != 0,
-            access_log_file,
+            access_log_config: access_log_file.map(|file_path| AccessLogConfig { file_path }),
             extra_headers,
             force_tls: force_tls != 0,
             force_tls_port: force_tls_port as u16,
@@ -213,17 +211,17 @@ pub fn save_site_to_db(site: &Site, connection: &Connection) -> Result<(), sqlit
     // An update must not delete the row, since that would cascade to binding_sites.
     let mut statement = connection.prepare(
         "INSERT INTO sites (id, is_default, is_enabled, hostnames, tls_cert_path, tls_cert_content, \
-             tls_key_path, tls_key_content, request_handlers, rewrite_functions, access_log_enabled, \
-             access_log_file, extra_headers, tls_automatic_enabled, force_tls, force_tls_port, canonical_host, \
+             tls_key_path, tls_key_content, request_handlers, rewrite_functions, access_log_file, \
+             extra_headers, tls_automatic_enabled, force_tls, force_tls_port, canonical_host, \
              is_short_lived_caches_allowed, file_cache_is_enabled, file_cache_cache_item_size, \
              file_cache_max_size_per_file, file_cache_max_item_lifetime, http_caching_is_enabled) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(id) DO UPDATE SET \
              is_default=excluded.is_default, is_enabled=excluded.is_enabled, hostnames=excluded.hostnames, \
              tls_cert_path=excluded.tls_cert_path, tls_cert_content=excluded.tls_cert_content, \
              tls_key_path=excluded.tls_key_path, tls_key_content=excluded.tls_key_content, \
              request_handlers=excluded.request_handlers, rewrite_functions=excluded.rewrite_functions, \
-             access_log_enabled=excluded.access_log_enabled, access_log_file=excluded.access_log_file, \
+             access_log_file=excluded.access_log_file, \
              extra_headers=excluded.extra_headers, tls_automatic_enabled=excluded.tls_automatic_enabled, \
              force_tls=excluded.force_tls, force_tls_port=excluded.force_tls_port, canonical_host=excluded.canonical_host, \
              is_short_lived_caches_allowed=excluded.is_short_lived_caches_allowed, file_cache_is_enabled=excluded.file_cache_is_enabled, \
@@ -242,22 +240,21 @@ pub fn save_site_to_db(site: &Site, connection: &Connection) -> Result<(), sqlit
     statement.bind((8, site.tls_key_content.as_str()))?;
     statement.bind((9, handlers.as_str()))?;
     statement.bind((10, rewrites.as_str()))?;
-    statement.bind((11, site.access_log_enabled as i64))?;
-    statement.bind((12, site.access_log_file.as_str()))?;
-    statement.bind((13, headers.as_str()))?;
-    statement.bind((14, site.tls_automatic_enabled as i64))?;
-    statement.bind((15, site.force_tls as i64))?;
-    statement.bind((16, site.force_tls_port as i64))?;
-    statement.bind((17, site.canonical_host.as_str()))?;
+    statement.bind((11, site.access_log_config.as_ref().map(|config| config.file_path.as_str())))?;
+    statement.bind((12, headers.as_str()))?;
+    statement.bind((13, site.tls_automatic_enabled as i64))?;
+    statement.bind((14, site.force_tls as i64))?;
+    statement.bind((15, site.force_tls_port as i64))?;
+    statement.bind((16, site.canonical_host.as_str()))?;
     let default_file_cache = FileCache::new();
     let file_cache = site.file_cache_config.as_ref().unwrap_or(&default_file_cache);
     let sqlite_integer = |value: u64| i64::try_from(value).map_err(|e| load_error(e.to_string()));
-    statement.bind((18, site.is_short_lived_caches_allowed as i64))?;
-    statement.bind((19, site.file_cache_config.is_some() as i64))?;
-    statement.bind((20, sqlite_integer(file_cache.cache_item_size)?))?;
-    statement.bind((21, sqlite_integer(file_cache.cache_max_size_per_file)?))?;
-    statement.bind((22, sqlite_integer(file_cache.max_item_lifetime)?))?;
-    statement.bind((23, site.http_caching_config.is_some() as i64))?;
+    statement.bind((17, site.short_caches_config.is_some() as i64))?;
+    statement.bind((18, site.file_cache_config.is_some() as i64))?;
+    statement.bind((19, sqlite_integer(file_cache.cache_item_size)?))?;
+    statement.bind((20, sqlite_integer(file_cache.cache_max_size_per_file)?))?;
+    statement.bind((21, sqlite_integer(file_cache.max_item_lifetime)?))?;
+    statement.bind((22, site.http_caching_config.is_some() as i64))?;
     statement.next()?;
     Ok(())
 }
