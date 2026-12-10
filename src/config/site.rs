@@ -33,6 +33,7 @@ pub struct HeaderKV {
 pub struct Site {
     pub id: String,
     pub hostnames: Vec<String>,
+    pub canonical_host: String,
     pub is_default: bool,
     pub is_enabled: bool,
     // Automatic TLS
@@ -52,8 +53,7 @@ pub struct Site {
     // Enforce TLS
     pub force_tls: bool,
     pub force_tls_port: u16,
-    // Canonical host (for redirecting non-canonical hosts to the canonical one - Needs to be one of the hostnames in the hostnames list)
-    pub canonical_host: String,
+
     // Configuration elements
     pub access_log_config: Option<AccessLogConfig>,
     pub short_caches_config: Option<ShortCaches>,

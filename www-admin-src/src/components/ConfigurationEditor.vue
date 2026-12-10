@@ -109,12 +109,18 @@ const saveConfiguration = async () => {
             addresses.add(address);
         }
         await saveEditorResources({
-            bindingApi, siteApi, relationshipApi,
+            bindingApi,
+            siteApi,
+            relationshipApi,
             managedSystemApi,
-            originalBindings: originalBindings.value, bindings: bindings.value,
-            originalManagedSystems: originalConfig.value.php_cgi_handlers, managedSystems: config.value.php_cgi_handlers,
-            originalSites: originalConfig.value.sites, sites: config.value.sites,
-            originalRelationships: originalConfig.value.binding_sites, relationships: config.value.binding_sites,
+            originalBindings: originalBindings.value,
+            bindings: bindings.value,
+            originalManagedSystems: originalConfig.value.php_cgi_handlers,
+            managedSystems: config.value.php_cgi_handlers,
+            originalSites: originalConfig.value.sites,
+            sites: config.value.sites,
+            originalRelationships: originalConfig.value.binding_sites,
+            relationships: config.value.binding_sites,
             onBindingSaved: (operation, binding) => {
                 if (operation === 'remove') {
                     originalBindings.value = originalBindings.value.filter((item) => item.id !== binding.id);
@@ -159,7 +165,9 @@ const saveConfiguration = async () => {
 
         if (JSON.stringify(originalConfig.value.core) === JSON.stringify(config.value.core)) {
             successMessage.value = 'Configuration saved and applied.';
-            setTimeout(() => { successMessage.value = ''; }, 10000);
+            setTimeout(() => {
+                successMessage.value = '';
+            }, 10000);
             return;
         }
 
@@ -168,7 +176,9 @@ const saveConfiguration = async () => {
         originalConfig.value.core = copy(saved);
         config.value.core = saved;
         successMessage.value = 'Configuration saved and applied.';
-        setTimeout(() => { successMessage.value = ''; }, 10000);
+        setTimeout(() => {
+            successMessage.value = '';
+        }, 10000);
     } catch (err) {
         console.error('Config saving error:', err);
         successMessage.value = ''; // Clear success message if there's an error
@@ -500,12 +510,10 @@ const removeRewriteFunction = (siteIndex, functionIndex) => {
 
 // Get available bindings for site association
 const getAvailableBindings = () => {
-    return (
-        bindings.value.map((b) => ({
-            id: b.id,
-            label: `${b.ip}:${b.port}${b.is_admin ? ' (Admin)' : ''}${b.is_tls ? ' (TLS)' : ''}`,
-        }))
-    );
+    return bindings.value.map((b) => ({
+        id: b.id,
+        label: `${b.ip}:${b.port}${b.is_admin ? ' (Admin)' : ''}${b.is_tls ? ' (TLS)' : ''}`,
+    }));
 };
 
 // Get bindings associated with a site
@@ -729,946 +737,952 @@ onMounted(() => {
             </div>
 
             <div :inert="isSaving">
-            <!-- Network Bindings Section -->
-            <div class="config-section">
-                <div class="section-header" @click="toggleSection('bindings')">
-                    <span class="section-icon" :class="{ expanded: expandedSections.bindings }">▶</span>
-                    <span class="section-title-icon">🔌</span>
-                    <h3>Network Bindings</h3>
-                    <button @click.stop="addBinding" class="add-button">+ Add Binding</button>
-                </div>
-
-                <div v-if="expandedSections.bindings" class="section-content">
-                    <div v-if="bindings.length === 0" class="empty-state-section">
-                        <div class="empty-icon">�</div>
-                        <p>No network bindings configured</p>
-                        <button @click="addBinding" class="add-button">+ Add First Binding</button>
+                <!-- Network Bindings Section -->
+                <div class="config-section">
+                    <div class="section-header" @click="toggleSection('bindings')">
+                        <span class="section-icon" :class="{ expanded: expandedSections.bindings }">▶</span>
+                        <span class="section-title-icon">🔌</span>
+                        <h3>Network Bindings</h3>
+                        <button @click.stop="addBinding" class="add-button">+ Add Binding</button>
                     </div>
 
-                    <!-- Bindings List -->
-                    <div v-for="(binding, bindingIndex) in bindings" :key="binding.id" class="server-item">
-                        <div class="item-header compact" @click="toggleBinding(bindingIndex)">
-                            <div class="header-left">
-                                <span class="section-icon" :class="{ expanded: isBindingExpanded(bindingIndex) }">▶</span>
-                                <span class="hierarchy-indicator binding-indicator">🔌</span>
-                                <h4>{{ binding.ip }}:{{ binding.port }}</h4>
-                                <span v-if="binding.is_admin" class="admin-badge">ADMIN</span>
-                                <span v-if="binding.is_tls" class="tls-badge">TLS</span>
-                            </div>
-                            <button @click.stop="removeBinding(bindingIndex)" class="remove-button compact" :disabled="bindings.length === 1">Remove</button>
+                    <div v-if="expandedSections.bindings" class="section-content">
+                        <div v-if="bindings.length === 0" class="empty-state-section">
+                            <div class="empty-icon">�</div>
+                            <p>No network bindings configured</p>
+                            <button @click="addBinding" class="add-button">+ Add First Binding</button>
                         </div>
 
-                        <!-- Binding Content -->
-                        <div v-if="isBindingExpanded(bindingIndex)" class="item-content">
-                            <div class="form-grid compact">
-                                <div class="form-field checkbox-grid">
-                                    <label>
-                                        <input v-model="binding.is_tls" type="checkbox" />
-                                        Enable TLS (https://)
-                                        <span class="help-icon" data-tooltip="Enable this if you want to secure the connection using TLS. If you do, you should also specify the paths to the TLS certificate and key files on the sites attached. If no certificates are referenced, Gruxi will generate self-signed certificates.">?</span>
-                                    </label>
+                        <!-- Bindings List -->
+                        <div v-for="(binding, bindingIndex) in bindings" :key="binding.id" class="server-item">
+                            <div class="item-header compact" @click="toggleBinding(bindingIndex)">
+                                <div class="header-left">
+                                    <span class="section-icon" :class="{ expanded: isBindingExpanded(bindingIndex) }">▶</span>
+                                    <span class="hierarchy-indicator binding-indicator">🔌</span>
+                                    <h4>{{ binding.ip }}:{{ binding.port }}</h4>
+                                    <span v-if="binding.is_admin" class="admin-badge">ADMIN</span>
+                                    <span v-if="binding.is_tls" class="tls-badge">TLS</span>
                                 </div>
+                                <button @click.stop="removeBinding(bindingIndex)" class="remove-button compact" :disabled="bindings.length === 1">Remove</button>
                             </div>
 
-                            <div class="form-grid max500 compact">
-                                <div class="compact half-width">
-                                    <div class="form-field small-field">
-                                        <label>IP Address</label>
-                                        <input v-model="binding.ip" type="text" />
+                            <!-- Binding Content -->
+                            <div v-if="isBindingExpanded(bindingIndex)" class="item-content">
+                                <div class="form-grid compact">
+                                    <div class="form-field checkbox-grid">
+                                        <label>
+                                            <input v-model="binding.is_tls" type="checkbox" />
+                                            Enable TLS (https://)
+                                            <span class="help-icon" data-tooltip="Enable this if you want to secure the connection using TLS. If you do, you should also specify the paths to the TLS certificate and key files on the sites attached. If no certificates are referenced, Gruxi will generate self-signed certificates.">?</span>
+                                        </label>
                                     </div>
                                 </div>
-                                <div class="compact half-width">
-                                    <div class="form-field small-field">
-                                        <label>Port</label>
-                                        <input v-model.number="binding.port" type="number" min="1" max="65535" />
+
+                                <div class="form-grid max500 compact">
+                                    <div class="compact half-width">
+                                        <div class="form-field small-field">
+                                            <label>IP Address</label>
+                                            <input v-model="binding.ip" type="text" />
+                                        </div>
+                                    </div>
+                                    <div class="compact half-width">
+                                        <div class="form-field small-field">
+                                            <label>Port</label>
+                                            <input v-model.number="binding.port" type="number" min="1" max="65535" />
+                                        </div>
                                     </div>
                                 </div>
                             </div>
                         </div>
                     </div>
                 </div>
-            </div>
 
-            <!-- Sites Section -->
-            <div class="config-section">
-                <div class="section-header" @click="toggleSection('sites')">
-                    <span class="section-icon" :class="{ expanded: expandedSections.sites }">▶</span>
-                    <span class="section-title-icon">🌐</span>
-                    <h3>Sites</h3>
-                    <button @click.stop="addSite" class="add-button">+ Add Site</button>
-                </div>
-
-                <div v-if="expandedSections.sites" class="section-content">
-                    <div v-if="!config.sites || config.sites.length === 0" class="empty-state-section">
-                        <div class="empty-icon">🌐</div>
-                        <p>No sites configured</p>
-                        <button @click="addSite" class="add-button">+ Add First Site</button>
+                <!-- Sites Section -->
+                <div class="config-section">
+                    <div class="section-header" @click="toggleSection('sites')">
+                        <span class="section-icon" :class="{ expanded: expandedSections.sites }">▶</span>
+                        <span class="section-title-icon">🌐</span>
+                        <h3>Sites</h3>
+                        <button @click.stop="addSite" class="add-button">+ Add Site</button>
                     </div>
 
-                    <!-- Sites List -->
-                    <div v-for="(site, siteIndex) in config.sites" :key="site.id" class="server-item">
-                        <div class="item-header compact" @click="toggleSite(site.id)">
-                            <div class="header-left">
-                                <span class="section-icon" :class="{ expanded: isSiteExpanded(site.id) }">▶</span>
-                                <span class="hierarchy-indicator site-indicator">🌐</span>
-                                <h4 class="site-hostname-title">{{ site.hostnames.join(' - ') || 'No hostnames' }}</h4>
-                                <span v-if="site.is_default" class="default-badge">DEFAULT</span>
-                                <span v-if="!site.is_enabled" class="admin-badge">DISABLED</span>
-                            </div>
-                            <button @click.stop="removeSite(site.id)" class="remove-button compact" :disabled="config.sites.length === 1">Remove</button>
+                    <div v-if="expandedSections.sites" class="section-content">
+                        <div v-if="!config.sites || config.sites.length === 0" class="empty-state-section">
+                            <div class="empty-icon">🌐</div>
+                            <p>No sites configured</p>
+                            <button @click="addSite" class="add-button">+ Add First Site</button>
                         </div>
 
-                        <!-- Site Content -->
-                        <div v-if="isSiteExpanded(site.id)" class="item-content">
-                            <div class="form-grid compact">
-                                <div class="form-field checkbox-grid compact">
-                                    <label>
-                                        <input v-model="site.is_enabled" type="checkbox" />
-                                        Enabled
-                                        <span class="help-icon" data-tooltip="If enabled, this site will be active and accessible.">?</span>
-                                    </label>
-                                    <label>
-                                        <input v-model="site.is_default" type="checkbox" />
-                                        Default Site
-                                        <span class="help-icon" data-tooltip="If enabled, this site will be the default site for requests that do not match any other site.">?</span>
-                                    </label>
+                        <!-- Sites List -->
+                        <div v-for="(site, siteIndex) in config.sites" :key="site.id" class="server-item">
+                            <div class="item-header compact" @click="toggleSite(site.id)">
+                                <div class="header-left">
+                                    <span class="section-icon" :class="{ expanded: isSiteExpanded(site.id) }">▶</span>
+                                    <span class="hierarchy-indicator site-indicator">🌐</span>
+                                    <h4 class="site-hostname-title">{{ site.hostnames.join(' - ') || 'No hostnames' }}</h4>
+                                    <span v-if="site.is_default" class="default-badge">DEFAULT</span>
+                                    <span v-if="!site.is_enabled" class="admin-badge">DISABLED</span>
                                 </div>
+                                <button @click.stop="removeSite(site.id)" class="remove-button compact" :disabled="config.sites.length === 1">Remove</button>
                             </div>
 
-                            <!-- Associated Network Bindings -->
-                            <div v-if="siteBindingStates[site.id]?.loading" class="form-grid compact">Loading site bindings...</div>
-                            <div v-else-if="siteBindingStates[site.id]?.error" class="form-error-message">
-                                {{ siteBindingStates[site.id].error }}
-                                <button @click="loadSiteBindings(site.id)" class="retry-button">Retry</button>
-                            </div>
-                            <div v-else-if="siteBindingStates[site.id]?.loaded" class="form-grid compact">
-                                <div class="form-field checkbox-grid compact">
-                                    <span>Listen on:</span>
-                                    <label v-for="binding in getAvailableBindings()" :key="binding.id">
-                                        <input type="checkbox" :checked="getSiteBindings(site.id).includes(binding.id)" @change="(e) => (e.target.checked ? associateSiteWithBinding(site.id, binding.id) : disassociateSiteFromBinding(site.id, binding.id))" />
-                                        {{ binding.label }}
-                                    </label>
-                                </div>
-                            </div>
-
-                            <div v-if="siteBindingStates[site.id]?.loaded && getSiteBindings(site.id).length === 0" class="form-grid compact">
-                                <div class="form-field">
-                                    <div class="empty-association-warning-inline">⚠️ This site is not associated with any bindings and will not be accessible.</div>
-                                </div>
-                            </div>
-
-                            <!-- Request Processing Section -->
-                            <div class="request-processing-section">
-                                <div class="subsection-header compact" @click="toggleSiteSubsection(siteIndex, 'requestProcessing')">
-                                    <div class="header-left">
-                                        <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(siteIndex, 'requestProcessing') }">▶</span>
-                                        <h5 class="subsection-title">Hostnames, Headers & Rewrites</h5>
+                            <!-- Site Content -->
+                            <div v-if="isSiteExpanded(site.id)" class="item-content">
+                                <div class="form-grid compact">
+                                    <div class="form-field checkbox-grid compact">
+                                        <label>
+                                            <input v-model="site.is_enabled" type="checkbox" />
+                                            Enabled
+                                            <span class="help-icon" data-tooltip="If enabled, this site will be active and accessible.">?</span>
+                                        </label>
+                                        <label>
+                                            <input v-model="site.is_default" type="checkbox" />
+                                            Default Site
+                                            <span class="help-icon" data-tooltip="If enabled, this site will be the default site for requests that do not match any other site.">?</span>
+                                        </label>
                                     </div>
                                 </div>
 
-                                <div v-if="isSiteSubsectionExpanded(siteIndex, 'requestProcessing')" class="section-top-margin">
-                                    <div class="form-grid compact">
-                                        <!-- Hostnames -->
-                                        <div class="form-field">
-                                            <label>
-                                                Hostnames (use * to match all hostnames)
-                                                <span class="help-icon" data-tooltip="Select all the hostnames that the site should respond to. Use * to match all hostnames.">?</span>
-                                            </label>
-                                            <TagInput v-model="site.hostnames" placeholder="Add hostname and press Enter..." />
-                                        </div>
+                                <!-- Associated Network Bindings -->
+                                <div v-if="siteBindingStates[site.id]?.loading" class="form-grid compact">Loading site bindings...</div>
+                                <div v-else-if="siteBindingStates[site.id]?.error" class="form-error-message">
+                                    {{ siteBindingStates[site.id].error }}
+                                    <button @click="loadSiteBindings(site.id)" class="retry-button">Retry</button>
+                                </div>
+                                <div v-else-if="siteBindingStates[site.id]?.loaded" class="form-grid compact">
+                                    <div class="form-field checkbox-grid compact">
+                                        <span>Listen on:</span>
+                                        <label v-for="binding in getAvailableBindings()" :key="binding.id">
+                                            <input type="checkbox" :checked="getSiteBindings(site.id).includes(binding.id)" @change="(e) => (e.target.checked ? associateSiteWithBinding(site.id, binding.id) : disassociateSiteFromBinding(site.id, binding.id))" />
+                                            {{ binding.label }}
+                                        </label>
+                                    </div>
+                                </div>
 
-                                        <!-- Canonical Hostname -->
-                                        <div class="form-field">
-                                            <label>
-                                                Canonical Hostname
-                                                <span class="help-icon" data-tooltip="Optionally specify a canonical hostname for this site. If set, requests that come in with a different hostname will be redirected to the canonical hostname.">?</span>
-                                            </label>
-                                            <input v-model="site.canonical_host" type="text" placeholder="e.g. www.example.com" class="max500" />
-                                        </div>
+                                <div v-if="siteBindingStates[site.id]?.loaded && getSiteBindings(site.id).length === 0" class="form-grid compact">
+                                    <div class="form-field">
+                                        <div class="empty-association-warning-inline">⚠️ This site is not associated with any bindings and will not be accessible.</div>
+                                    </div>
+                                </div>
 
-                                        <div class="two-column-layout">
-                                            <div class="list-field compact half-width">
-                                                <!-- Rewrite Functions -->
-                                                <div class="form-field">
-                                                    <label>
-                                                        Rewrite Functions - Pre-defined request rewrites
-                                                        <span class="help-icon" data-tooltip="Select a pre-defined function to rewrite requests. See documentation for more details and which to choose.">?</span>
-                                                    </label>
-                                                    <div class="doc-link">
-                                                        <a href="https://gruxi.org/docs/configuration/sites/#rewrite-functions" target="_blank">Documentation on rewrite functions</a>
-                                                    </div>
-                                                    <div class="list-items">
-                                                        <div v-for="(func, funcIndex) in site.rewrite_functions" :key="funcIndex" class="list-item">
-                                                            <select v-model="site.rewrite_functions[funcIndex]" class="rewrite-select">
-                                                                <option value="">-- Select Function --</option>
-                                                                <option v-for="option in rewriteFunctionOptions" :key="option" :value="option">
-                                                                    {{ option }}
-                                                                </option>
-                                                            </select>
-                                                            <button @click="removeRewriteFunction(siteIndex, funcIndex)" class="remove-item-button">×</button>
-                                                        </div>
-                                                        <button @click="addRewriteFunction(siteIndex)" class="add-item-button">+ Add Function</button>
-                                                    </div>
-                                                </div>
+                                <!-- Request Processing Section -->
+                                <div class="request-processing-section">
+                                    <div class="subsection-header compact" @click="toggleSiteSubsection(siteIndex, 'requestProcessing')">
+                                        <div class="header-left">
+                                            <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(siteIndex, 'requestProcessing') }">▶</span>
+                                            <h5 class="subsection-title">Hostnames, Headers & Rewrites</h5>
+                                        </div>
+                                    </div>
+
+                                    <div v-if="isSiteSubsectionExpanded(siteIndex, 'requestProcessing')" class="section-top-margin">
+                                        <div class="form-grid compact">
+                                            <!-- Hostnames -->
+                                            <div class="form-field">
+                                                <label>
+                                                    Hostnames (use * to match all hostnames)
+                                                    <span class="help-icon" data-tooltip="Select all the hostnames that the site should respond to. Use * to match all hostnames.">?</span>
+                                                </label>
+                                                <TagInput v-model="site.hostnames" placeholder="Add hostname and press Enter..." />
                                             </div>
-                                            <div class="list-field compact half-width">
-                                                <!-- Extra Headers -->
-                                                <div class="form-field">
-                                                    <label>Extra HTTP Headers</label>
-                                                    <div class="list-items">
-                                                        <div v-for="(hdr, hdrIndex) in site.extra_headers || []" :key="hdrIndex" class="list-item key-value">
-                                                            <input v-model="site.extra_headers[hdrIndex].key" type="text" placeholder="Header Key" class="key-input" />
-                                                            <input v-model="site.extra_headers[hdrIndex].value" type="text" placeholder="Header Value" class="value-input" />
-                                                            <button @click="removeExtraHeader(siteIndex, hdrIndex)" class="remove-item-button">×</button>
-                                                        </div>
-                                                        <button @click="addExtraHeader(siteIndex)" class="add-item-button">+ Add Header</button>
-                                                    </div>
-                                                </div>
+
+                                            <!-- Canonical Hostname -->
+                                            <div class="form-field">
+                                                <label>
+                                                    Canonical Hostname
+                                                    <span class="help-icon" data-tooltip="Optionally specify a canonical hostname for this site. If set, requests that come in with a different hostname will be redirected to the canonical hostname.">?</span>
+                                                </label>
+                                                <input v-model="site.canonical_host" type="text" placeholder="e.g. www.example.com" class="max500" />
                                             </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
 
-                            <!-- Processors Section -->
-                            <div class="processors-section">
-                                <div class="subsection-header compact" @click="toggleSiteSubsection(siteIndex, 'processors')">
-                                    <div class="header-left">
-                                        <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(siteIndex, 'processors') }">▶</span>
-                                        <h5 class="subsection-title">Processors ({{ getSiteProcessors(siteIndex).length }})</h5>
-                                    </div>
-                                    <div class="processors-toolbar">
-                                        <button @click.stop="addProcessorToSite(siteIndex, 'static')" class="add-button small">+ Static Files</button>
-                                        <button @click.stop="addProcessorToSite(siteIndex, 'php')" class="add-button small">+ PHP</button>
-                                        <button @click.stop="addProcessorToSite(siteIndex, 'proxy')" class="add-button small">+ Proxy</button>
-                                    </div>
-                                </div>
-
-                                <div v-if="isSiteSubsectionExpanded(siteIndex, 'processors')">
-                                    <div v-if="getSiteProcessors(siteIndex).length === 0" class="empty-state-section small">
-                                        <div class="empty-icon">⚙️</div>
-                                        <p>No processors configured. This site will be unreachable.</p>
-                                    </div>
-
-                                    <!-- Processors List -->
-                                    <div v-for="(processor, processorIndex) in getSiteProcessorModels(siteIndex)" :key="processor.handler.id" class="processor-item">
-                                        <div class="item-header compact" @click="toggleSiteProcessor(siteIndex, processorIndex)">
-                                            <div class="header-left">
-                                                <span class="section-icon" :class="{ expanded: isSiteProcessorExpanded(siteIndex, processorIndex) }">▶</span>
-                                                <span v-if="processor.handler.processor.type === 'static'" class="hierarchy-indicator">📄</span>
-                                                <span v-else-if="processor.handler.processor.type === 'php'" class="hierarchy-indicator">🐘</span>
-                                                <span v-else-if="processor.handler.processor.type === 'proxy'" class="hierarchy-indicator">🔀</span>
-                                                <h6>{{ processor.handler.name || processor.handler.processor.type?.toUpperCase() + ' Processor' }}</h6>
-                                                <span class="priority-badge">Priority: {{ processorIndex + 1 }}</span>
-                                                <div class="priority-controls">
-                                                    <button @click.stop="moveProcessorOrder(siteIndex, processor.handler.id, 'up')" class="priority-adjust-button" title="Move up">▲</button>
-                                                    <button @click.stop="moveProcessorOrder(siteIndex, processor.handler.id, 'down')" class="priority-adjust-button" title="Move down">▼</button>
-                                                </div>
-                                                <span v-if="!processor.handler.is_enabled" class="admin-badge">DISABLED</span>
-                                            </div>
-                                            <button @click.stop="removeProcessorFromSite(siteIndex, processorIndex)" class="remove-button compact small">Remove</button>
-                                        </div>
-
-                                        <!-- Processor Content -->
-                                        <div v-if="isSiteProcessorExpanded(siteIndex, processorIndex)" class="item-content">
-                                            <div class="processor-config">
-                                                <div class="form-grid compact">
-                                                    <div class="form-field checkbox-grid compact">
+                                            <div class="two-column-layout">
+                                                <div class="list-field compact half-width">
+                                                    <!-- Rewrite Functions -->
+                                                    <div class="form-field">
                                                         <label>
-                                                            <input v-model="processor.handler.is_enabled" type="checkbox" />
-                                                            Enabled
+                                                            Rewrite Functions - Pre-defined request rewrites
+                                                            <span class="help-icon" data-tooltip="Select a pre-defined function to rewrite requests. See documentation for more details and which to choose.">?</span>
                                                         </label>
-
-                                                        <label v-if="processor.handler.processor.type === 'proxy'">
-                                                            <input v-model="processor.proxy_config.verify_tls_certificates" type="checkbox" />
-                                                            Verify TLS Certificates
-                                                            <span class="help-icon" data-tooltip="If enabled, TLS certificates of the upstream server will be verified when proxying. For self-signed certificates, this should likely be disabled.">?</span>
-                                                        </label>
+                                                        <div class="doc-link">
+                                                            <a href="https://gruxi.org/docs/configuration/sites/#rewrite-functions" target="_blank">Documentation on rewrite functions</a>
+                                                        </div>
+                                                        <div class="list-items">
+                                                            <div v-for="(func, funcIndex) in site.rewrite_functions" :key="funcIndex" class="list-item">
+                                                                <select v-model="site.rewrite_functions[funcIndex]" class="rewrite-select">
+                                                                    <option value="">-- Select Function --</option>
+                                                                    <option v-for="option in rewriteFunctionOptions" :key="option" :value="option">
+                                                                        {{ option }}
+                                                                    </option>
+                                                                </select>
+                                                                <button @click="removeRewriteFunction(siteIndex, funcIndex)" class="remove-item-button">×</button>
+                                                            </div>
+                                                            <button @click="addRewriteFunction(siteIndex)" class="add-item-button">+ Add Function</button>
+                                                        </div>
                                                     </div>
                                                 </div>
-
-                                                <div class="form-grid compact">
+                                                <div class="list-field compact half-width">
+                                                    <!-- Extra Headers -->
                                                     <div class="form-field">
-                                                        <label>Name <span class="help-icon" data-tooltip="The name of the processor, used for identification purposes only.">?</span></label>
-                                                        <input v-model="processor.handler.name" type="text" placeholder="Processor name" />
+                                                        <label>Extra HTTP Headers</label>
+                                                        <div class="list-items">
+                                                            <div v-for="(hdr, hdrIndex) in site.extra_headers || []" :key="hdrIndex" class="list-item key-value">
+                                                                <input v-model="site.extra_headers[hdrIndex].key" type="text" placeholder="Header Key" class="key-input" />
+                                                                <input v-model="site.extra_headers[hdrIndex].value" type="text" placeholder="Header Value" class="value-input" />
+                                                                <button @click="removeExtraHeader(siteIndex, hdrIndex)" class="remove-item-button">×</button>
+                                                            </div>
+                                                            <button @click="addExtraHeader(siteIndex)" class="add-item-button">+ Add Header</button>
+                                                        </div>
                                                     </div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
 
-                                                    <div class="form-field">
-                                                        <label>URL Match Patterns <span class="help-icon" data-tooltip="'*' alone is used to match on all urls and means that this processor will try to serve all urls, if possible. You can add multiple patterns to match for this processor, such as '/assets/*' and '/static*'. If no * is present in start or end for a pattern, the pattern will match exactly.">?</span></label>
-                                                        <TagInput v-model="processor.handler.url_match" placeholder="Enter pattern and press Enter" />
+                                <!-- Processors Section -->
+                                <div class="processors-section">
+                                    <div class="subsection-header compact" @click="toggleSiteSubsection(siteIndex, 'processors')">
+                                        <div class="header-left">
+                                            <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(siteIndex, 'processors') }">▶</span>
+                                            <h5 class="subsection-title">Processors ({{ getSiteProcessors(siteIndex).length }})</h5>
+                                        </div>
+                                        <div class="processors-toolbar">
+                                            <button @click.stop="addProcessorToSite(siteIndex, 'static')" class="add-button small">+ Static Files</button>
+                                            <button @click.stop="addProcessorToSite(siteIndex, 'php')" class="add-button small">+ PHP</button>
+                                            <button @click.stop="addProcessorToSite(siteIndex, 'proxy')" class="add-button small">+ Proxy</button>
+                                        </div>
+                                    </div>
+
+                                    <div v-if="isSiteSubsectionExpanded(siteIndex, 'processors')">
+                                        <div v-if="getSiteProcessors(siteIndex).length === 0" class="empty-state-section small">
+                                            <div class="empty-icon">⚙️</div>
+                                            <p>No processors configured. This site will be unreachable.</p>
+                                        </div>
+
+                                        <!-- Processors List -->
+                                        <div v-for="(processor, processorIndex) in getSiteProcessorModels(siteIndex)" :key="processor.handler.id" class="processor-item">
+                                            <div class="item-header compact" @click="toggleSiteProcessor(siteIndex, processorIndex)">
+                                                <div class="header-left">
+                                                    <span class="section-icon" :class="{ expanded: isSiteProcessorExpanded(siteIndex, processorIndex) }">▶</span>
+                                                    <span v-if="processor.handler.processor.type === 'static'" class="hierarchy-indicator">📄</span>
+                                                    <span v-else-if="processor.handler.processor.type === 'php'" class="hierarchy-indicator">🐘</span>
+                                                    <span v-else-if="processor.handler.processor.type === 'proxy'" class="hierarchy-indicator">🔀</span>
+                                                    <h6>{{ processor.handler.name || processor.handler.processor.type?.toUpperCase() + ' Processor' }}</h6>
+                                                    <span class="priority-badge">Priority: {{ processorIndex + 1 }}</span>
+                                                    <div class="priority-controls">
+                                                        <button @click.stop="moveProcessorOrder(siteIndex, processor.handler.id, 'up')" class="priority-adjust-button" title="Move up">▲</button>
+                                                        <button @click.stop="moveProcessorOrder(siteIndex, processor.handler.id, 'down')" class="priority-adjust-button" title="Move down">▼</button>
                                                     </div>
+                                                    <span v-if="!processor.handler.is_enabled" class="admin-badge">DISABLED</span>
+                                                </div>
+                                                <button @click.stop="removeProcessorFromSite(siteIndex, processorIndex)" class="remove-button compact small">Remove</button>
+                                            </div>
 
-                                                    <!-- Processor type-specific configuration -->
-                                                    <div v-if="processor.handler.processor.type === 'static'" class="form-field">
-                                                        <div v-if="processor.static_config" class="processor-type-config form-grid">
+                                            <!-- Processor Content -->
+                                            <div v-if="isSiteProcessorExpanded(siteIndex, processorIndex)" class="item-content">
+                                                <div class="processor-config">
+                                                    <div class="form-grid compact">
+                                                        <div class="form-field checkbox-grid compact">
                                                             <label>
-                                                                Web Root
-                                                                <span class="help-icon" data-tooltip="Directory to serve static files from, relative (./www-default) or absolute.">?</span>
+                                                                <input v-model="processor.handler.is_enabled" type="checkbox" />
+                                                                Enabled
                                                             </label>
-                                                            <input v-model="processor.static_config.web_root" type="text" placeholder="./www-default" />
 
-                                                            <div class="list-field compact">
-                                                                <label>Index Files <span class="help-icon" data-tooltip="If a users requests a directory, Gruxi looks after these files to be served, such as 'index.html'.">?</span></label>
-                                                                <div class="list-items">
-                                                                    <div v-for="(file, fileIndex) in processor.static_config.web_root_index_file_list" :key="fileIndex" class="list-item">
-                                                                        <input v-model="processor.static_config.web_root_index_file_list[fileIndex]" type="text" placeholder="index.html" />
-                                                                        <button @click="processor.static_config.web_root_index_file_list.splice(fileIndex, 1)" class="remove-item-button">×</button>
-                                                                    </div>
-                                                                    <button @click="processor.static_config.web_root_index_file_list.push('index.html')" class="add-item-button">+ Add Index File</button>
-                                                                </div>
-                                                            </div>
+                                                            <label v-if="processor.handler.processor.type === 'proxy'">
+                                                                <input v-model="processor.proxy_config.verify_tls_certificates" type="checkbox" />
+                                                                Verify TLS Certificates
+                                                                <span class="help-icon" data-tooltip="If enabled, TLS certificates of the upstream server will be verified when proxying. For self-signed certificates, this should likely be disabled.">?</span>
+                                                            </label>
                                                         </div>
-
-                                                        <div v-else class="empty-association-warning-inline">⚠️ Static processor config not found</div>
                                                     </div>
 
-                                                    <div v-else-if="processor.handler.processor.type === 'php'" class="form-field">
-                                                        <div v-if="processor.php_config" class="processor-type-config">
-                                                            <label>Served By <span class="help-icon" data-tooltip="Select the PHP handler type used to serve PHP files. The Windows PHP-CGI option is mostly on Windows platforms and refers to a managed instance of PHP-CGI controlled by Gruxi. On Linux systems, PHP-FPM (FastCGI Process Manager) should be used.">?</span></label>
-                                                            <select v-model="processor.php_config.served_by_type">
-                                                                <option value="php-fpm">PHP-FPM (FastCGI)</option>
-                                                                <option value="win-php-cgi">Windows PHP-CGI (managed)</option>
-                                                            </select>
-
-                                                            <div class="two-column-layout">
-                                                                <div class="half-width">
-                                                                    <label>
-                                                                        Local Web Root
-                                                                        <span class="help-icon" data-tooltip="Local web root Gruxi uses to resolve PHP files (Used by the local managed PHP-CGI mode as the web root).">?</span>
-                                                                    </label>
-                                                                    <input v-model="processor.php_config.local_web_root" type="text" placeholder="./www-default" />
-                                                                </div>
-                                                                <div class="half-width">
-                                                                    <label>Request Timeout (seconds) <span class="help-icon" data-tooltip="Request timeout in seconds for PHP requests. This supersedes the request timeout defined in php.ini file and this should be set equal or a bit higher than the max_execution_time setting in php.ini.">?</span></label>
-                                                                    <input v-model.number="processor.php_config.request_timeout" type="number" min="1" max="3600" />
-                                                                </div>
-                                                            </div>
-
-                                                            <div v-if="processor.php_config.served_by_type === 'php-fpm'" class="two-column-layout">
-                                                                <div class="half-width">
-                                                                    <label>FastCGI IP:Port <span class="help-icon" data-tooltip="IP address and port of the FastCGI server, if using the PHP-FPM mode (e.g., 127.0.0.1:9000)">?</span></label>
-                                                                    <input v-model="processor.php_config.fastcgi_ip_and_port" type="text" placeholder="127.0.0.1:9000" />
-                                                                </div>
-                                                                <div class="half-width">
-                                                                    <label>FastCGI Web Root <span class="help-icon" data-tooltip="Web root directory used by the FastCGI server, if using the PHP-FPM mode (e.g., /var/www/html). File request paths will be rewritten to match this root.">?</span></label>
-                                                                    <input v-model="processor.php_config.fastcgi_web_root" type="text" placeholder="/var/www/html" />
-                                                                </div>
-                                                            </div>
-
-                                                            <div v-else-if="processor.php_config.served_by_type === 'win-php-cgi'" class="form-field">
-                                                                <label>PHP-CGI Handler <span class="help-icon" data-tooltip="Select the PHP-CGI handler to use for processing PHP requests in the Windows PHP-CGI mode.">?</span></label>
-                                                                <select v-if="config.php_cgi_handlers && config.php_cgi_handlers.length" v-model="processor.php_config.php_cgi_handler_id">
-                                                                    <option value="">-- Select Handler --</option>
-                                                                    <option v-for="h in config.php_cgi_handlers" :key="h.id" :value="h.id">{{ (h.name && String(h.name).trim().length ? h.name : 'PHP-CGI') + ' (' + h.id + ')' }}</option>
-                                                                </select>
-                                                                <input v-else v-model="processor.php_config.php_cgi_handler_id" type="text" placeholder="PHP-CGI handler UUID" />
-                                                            </div>
-
-                                                            <div class="form-field">
-                                                                <label>Server software FastCGI spoof <span class="help-icon" data-tooltip="Gruxi will send 'Gruxi' as the server software string in the FastCGI headers to PHP interpreter. Some systems may check this string for compatibility or security reasons. For WordPress, setting this to 'nginx' can help avoid issues with permalinks.">?</span></label>
-                                                                <input v-model="processor.php_config.server_software_spoof" type="text" placeholder="For WordPress, set this to: nginx" />
-                                                            </div>
+                                                    <div class="form-grid compact">
+                                                        <div class="form-field">
+                                                            <label>Name <span class="help-icon" data-tooltip="The name of the processor, used for identification purposes only.">?</span></label>
+                                                            <input v-model="processor.handler.name" type="text" placeholder="Processor name" />
                                                         </div>
-                                                        <div v-else class="empty-association-warning-inline">⚠️ PHP processor config not found</div>
-                                                    </div>
 
-                                                    <div v-else-if="processor.handler.processor.type === 'proxy'" class="form-field">
-                                                        <div v-if="processor.proxy_config" class="processor-type-config">
-                                                            <div class="two-column-layout">
-                                                                <div class="half-width">
-                                                                    <label>Proxy Type <span class="help-icon" data-tooltip="Select the type of proxy to use for this processor. Currently only HTTP is supported.">?</span></label>
-                                                                    <select v-model="processor.proxy_config.proxy_type">
-                                                                        <option value="http">HTTP</option>
-                                                                    </select>
-                                                                </div>
-                                                                <div class="half-width">
-                                                                    <label>Load Balancing Strategy <span class="help-icon" data-tooltip="Select the strategy used to distribute requests among upstream servers. Currently only Round Robin is supported.">?</span></label>
-                                                                    <select v-model="processor.proxy_config.load_balancing_strategy">
-                                                                        <option value="round_robin">Round Robin</option>
-                                                                    </select>
-                                                                </div>
-                                                            </div>
+                                                        <div class="form-field">
+                                                            <label>URL Match Patterns <span class="help-icon" data-tooltip="'*' alone is used to match on all urls and means that this processor will try to serve all urls, if possible. You can add multiple patterns to match for this processor, such as '/assets/*' and '/static*'. If no * is present in start or end for a pattern, the pattern will match exactly.">?</span></label>
+                                                            <TagInput v-model="processor.handler.url_match" placeholder="Enter pattern and press Enter" />
+                                                        </div>
 
-                                                            <div class="form-field">
-                                                                <label>Upstream Servers <span class="help-icon" data-tooltip="List of upstream servers to which requests will be proxied, in the form: 'http://hostname:port' or 'https://hostname:port'.">?</span></label>
-                                                                <div class="list-items">
-                                                                    <div v-for="(server, serverIndex) in processor.proxy_config.upstream_servers" :key="serverIndex" class="list-item">
-                                                                        <input v-model="processor.proxy_config.upstream_servers[serverIndex]" type="text" placeholder="http://localhost:8080" />
-                                                                        <button @click="processor.proxy_config.upstream_servers.splice(serverIndex, 1)" class="remove-item-button">×</button>
-                                                                    </div>
-                                                                    <button @click="processor.proxy_config.upstream_servers.push('http://localhost:8080')" class="add-item-button">+ Add Upstream</button>
-                                                                </div>
-                                                            </div>
+                                                        <!-- Processor type-specific configuration -->
+                                                        <div v-if="processor.handler.processor.type === 'static'" class="form-field">
+                                                            <div v-if="processor.static_config" class="processor-type-config form-grid">
+                                                                <label>
+                                                                    Web Root
+                                                                    <span class="help-icon" data-tooltip="Directory to serve static files from, relative (./www-default) or absolute.">?</span>
+                                                                </label>
+                                                                <input v-model="processor.static_config.web_root" type="text" placeholder="./www-default" />
 
-                                                            <div class="two-column-layout">
-                                                                <div class="half-width">
-                                                                    <label>Timeout (seconds) <span class="help-icon" data-tooltip="Timeout, in seconds, for proxy requests to upstream server before connection is considered failed.">?</span></label>
-                                                                    <input v-model.number="processor.proxy_config.timeout_seconds" type="number" min="1" max="3600" />
-                                                                </div>
-                                                                <div class="half-width"></div>
-                                                            </div>
-
-                                                            <div class="two-column-layout">
-                                                                <div class="half-width">
-                                                                    <label>
-                                                                        Health Check Path (empty = disabled)
-                                                                        <span class="help-icon" data-tooltip="Path to check on upstream server for health status. Only checks for HTTP 200 OK response and content is ignored. Example: '/health' or '/' or '/health?key=123'. To disable, leave the field empty.">?</span>
-                                                                    </label>
-                                                                    <input v-model="processor.proxy_config.health_check_path" type="text" placeholder="/health" />
-                                                                </div>
-                                                                <div class="half-width">
-                                                                    <label>Health Check Interval (seconds) <span class="help-icon" data-tooltip="Interval, in seconds, between health checks to upstream server.">?</span></label>
-                                                                    <input v-model.number="processor.proxy_config.health_check_interval_seconds" type="number" min="1" max="86400" />
-                                                                </div>
-                                                            </div>
-                                                            <div class="two-column-layout">
-                                                                <div class="half-width">
-                                                                    <label>Health Check Timeout (seconds) <span class="help-icon" data-tooltip="Timeout, in seconds, for each health check request to upstream server. Should be kept relatively low, like 5 seconds.">?</span></label>
-                                                                    <input v-model.number="processor.proxy_config.health_check_timeout_seconds" type="number" min="1" max="3600" />
-                                                                </div>
-                                                                <div class="half-width"></div>
-                                                            </div>
-
-                                                            <div class="list-field compact">
-                                                                <label>URL Rewrites <span class="help-icon" data-tooltip="Define rules to rewrite URLs before they are sent to the upstream server, which is done as a search/replace in the full url, considering whether it should be case sensitive or not.">?</span></label>
-                                                                <div class="list-items">
-                                                                    <div v-for="(rw, rwIndex) in processor.proxy_config.url_rewrites" :key="rwIndex" class="list-item url-rewrite-item">
-                                                                        <div class="rewrite-row">
-                                                                            <div class="rewrite-field">
-                                                                                <label class="rewrite-label">From:</label>
-                                                                                <input v-model="rw.from" type="text" placeholder="/path" class="key-input" />
-                                                                            </div>
-                                                                            <div class="rewrite-field">
-                                                                                <label class="rewrite-label">To:</label>
-                                                                                <input v-model="rw.to" type="text" placeholder="/new-path" class="value-input" />
-                                                                            </div>
-                                                                            <button @click="processor.proxy_config.url_rewrites.splice(rwIndex, 1)" class="remove-item-button rewrite-remove-button">×</button>
+                                                                <div class="list-field compact">
+                                                                    <label>Index Files <span class="help-icon" data-tooltip="If a users requests a directory, Gruxi looks after these files to be served, such as 'index.html'.">?</span></label>
+                                                                    <div class="list-items">
+                                                                        <div v-for="(file, fileIndex) in processor.static_config.web_root_index_file_list" :key="fileIndex" class="list-item">
+                                                                            <input v-model="processor.static_config.web_root_index_file_list[fileIndex]" type="text" placeholder="index.html" />
+                                                                            <button @click="processor.static_config.web_root_index_file_list.splice(fileIndex, 1)" class="remove-item-button">×</button>
                                                                         </div>
-                                                                        <label class="inline-checkbox">
-                                                                            <input v-model="rw.is_case_insensitive" type="checkbox" />
-                                                                            Is case insensitive? <span class="help-icon" data-tooltip="If enabled, the URL rewrite rule will be applied in a case-insensitive manner. Eg. if enabled, the rewrite '/API' to '/my-site-api' will also be applied to '/api', '/Api' and changed to '/my-site-api'. If not enabled, only the exact case will be matched.">?</span>
+                                                                        <button @click="processor.static_config.web_root_index_file_list.push('index.html')" class="add-item-button">+ Add Index File</button>
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+
+                                                            <div v-else class="empty-association-warning-inline">⚠️ Static processor config not found</div>
+                                                        </div>
+
+                                                        <div v-else-if="processor.handler.processor.type === 'php'" class="form-field">
+                                                            <div v-if="processor.php_config" class="processor-type-config">
+                                                                <label>Served By <span class="help-icon" data-tooltip="Select the PHP handler type used to serve PHP files. The Windows PHP-CGI option is mostly on Windows platforms and refers to a managed instance of PHP-CGI controlled by Gruxi. On Linux systems, PHP-FPM (FastCGI Process Manager) should be used.">?</span></label>
+                                                                <select v-model="processor.php_config.served_by_type">
+                                                                    <option value="php-fpm">PHP-FPM (FastCGI)</option>
+                                                                    <option value="win-php-cgi">Windows PHP-CGI (managed)</option>
+                                                                </select>
+
+                                                                <div class="two-column-layout">
+                                                                    <div class="half-width">
+                                                                        <label>
+                                                                            Local Web Root
+                                                                            <span class="help-icon" data-tooltip="Local web root Gruxi uses to resolve PHP files (Used by the local managed PHP-CGI mode as the web root).">?</span>
+                                                                        </label>
+                                                                        <input v-model="processor.php_config.local_web_root" type="text" placeholder="./www-default" />
+                                                                    </div>
+                                                                    <div class="half-width">
+                                                                        <label>Request Timeout (seconds) <span class="help-icon" data-tooltip="Request timeout in seconds for PHP requests. This supersedes the request timeout defined in php.ini file and this should be set equal or a bit higher than the max_execution_time setting in php.ini.">?</span></label>
+                                                                        <input v-model.number="processor.php_config.request_timeout" type="number" min="1" max="3600" />
+                                                                    </div>
+                                                                </div>
+
+                                                                <div v-if="processor.php_config.served_by_type === 'php-fpm'" class="two-column-layout">
+                                                                    <div class="half-width">
+                                                                        <label>FastCGI IP:Port <span class="help-icon" data-tooltip="IP address and port of the FastCGI server, if using the PHP-FPM mode (e.g., 127.0.0.1:9000)">?</span></label>
+                                                                        <input v-model="processor.php_config.fastcgi_ip_and_port" type="text" placeholder="127.0.0.1:9000" />
+                                                                    </div>
+                                                                    <div class="half-width">
+                                                                        <label>FastCGI Web Root <span class="help-icon" data-tooltip="Web root directory used by the FastCGI server, if using the PHP-FPM mode (e.g., /var/www/html). File request paths will be rewritten to match this root.">?</span></label>
+                                                                        <input v-model="processor.php_config.fastcgi_web_root" type="text" placeholder="/var/www/html" />
+                                                                    </div>
+                                                                </div>
+
+                                                                <div v-else-if="processor.php_config.served_by_type === 'win-php-cgi'" class="form-field">
+                                                                    <label>PHP-CGI Handler <span class="help-icon" data-tooltip="Select the PHP-CGI handler to use for processing PHP requests in the Windows PHP-CGI mode.">?</span></label>
+                                                                    <select v-if="config.php_cgi_handlers && config.php_cgi_handlers.length" v-model="processor.php_config.php_cgi_handler_id">
+                                                                        <option value="">-- Select Handler --</option>
+                                                                        <option v-for="h in config.php_cgi_handlers" :key="h.id" :value="h.id">{{ (h.name && String(h.name).trim().length ? h.name : 'PHP-CGI') + ' (' + h.id + ')' }}</option>
+                                                                    </select>
+                                                                    <input v-else v-model="processor.php_config.php_cgi_handler_id" type="text" placeholder="PHP-CGI handler UUID" />
+                                                                </div>
+
+                                                                <div class="form-field">
+                                                                    <label>Server software FastCGI spoof <span class="help-icon" data-tooltip="Gruxi will send 'Gruxi' as the server software string in the FastCGI headers to PHP interpreter. Some systems may check this string for compatibility or security reasons. For WordPress, setting this to 'nginx' can help avoid issues with permalinks.">?</span></label>
+                                                                    <input v-model="processor.php_config.server_software_spoof" type="text" placeholder="For WordPress, set this to: nginx" />
+                                                                </div>
+                                                            </div>
+                                                            <div v-else class="empty-association-warning-inline">⚠️ PHP processor config not found</div>
+                                                        </div>
+
+                                                        <div v-else-if="processor.handler.processor.type === 'proxy'" class="form-field">
+                                                            <div v-if="processor.proxy_config" class="processor-type-config">
+                                                                <div class="two-column-layout">
+                                                                    <div class="half-width">
+                                                                        <label>Proxy Type <span class="help-icon" data-tooltip="Select the type of proxy to use for this processor. Currently only HTTP is supported.">?</span></label>
+                                                                        <select v-model="processor.proxy_config.proxy_type">
+                                                                            <option value="http">HTTP</option>
+                                                                        </select>
+                                                                    </div>
+                                                                    <div class="half-width">
+                                                                        <label>Load Balancing Strategy <span class="help-icon" data-tooltip="Select the strategy used to distribute requests among upstream servers. Currently only Round Robin is supported.">?</span></label>
+                                                                        <select v-model="processor.proxy_config.load_balancing_strategy">
+                                                                            <option value="round_robin">Round Robin</option>
+                                                                        </select>
+                                                                    </div>
+                                                                </div>
+
+                                                                <div class="form-field">
+                                                                    <label>Upstream Servers <span class="help-icon" data-tooltip="List of upstream servers to which requests will be proxied, in the form: 'http://hostname:port' or 'https://hostname:port'.">?</span></label>
+                                                                    <div class="list-items">
+                                                                        <div v-for="(server, serverIndex) in processor.proxy_config.upstream_servers" :key="serverIndex" class="list-item">
+                                                                            <input v-model="processor.proxy_config.upstream_servers[serverIndex]" type="text" placeholder="http://localhost:8080" />
+                                                                            <button @click="processor.proxy_config.upstream_servers.splice(serverIndex, 1)" class="remove-item-button">×</button>
+                                                                        </div>
+                                                                        <button @click="processor.proxy_config.upstream_servers.push('http://localhost:8080')" class="add-item-button">+ Add Upstream</button>
+                                                                    </div>
+                                                                </div>
+
+                                                                <div class="two-column-layout">
+                                                                    <div class="half-width">
+                                                                        <label>Timeout (seconds) <span class="help-icon" data-tooltip="Timeout, in seconds, for proxy requests to upstream server before connection is considered failed.">?</span></label>
+                                                                        <input v-model.number="processor.proxy_config.timeout_seconds" type="number" min="1" max="3600" />
+                                                                    </div>
+                                                                    <div class="half-width"></div>
+                                                                </div>
+
+                                                                <div class="two-column-layout">
+                                                                    <div class="half-width">
+                                                                        <label>
+                                                                            Health Check Path (empty = disabled)
+                                                                            <span class="help-icon" data-tooltip="Path to check on upstream server for health status. Only checks for HTTP 200 OK response and content is ignored. Example: '/health' or '/' or '/health?key=123'. To disable, leave the field empty.">?</span>
+                                                                        </label>
+                                                                        <input v-model="processor.proxy_config.health_check_path" type="text" placeholder="/health" />
+                                                                    </div>
+                                                                    <div class="half-width">
+                                                                        <label>Health Check Interval (seconds) <span class="help-icon" data-tooltip="Interval, in seconds, between health checks to upstream server.">?</span></label>
+                                                                        <input v-model.number="processor.proxy_config.health_check_interval_seconds" type="number" min="1" max="86400" />
+                                                                    </div>
+                                                                </div>
+                                                                <div class="two-column-layout">
+                                                                    <div class="half-width">
+                                                                        <label>Health Check Timeout (seconds) <span class="help-icon" data-tooltip="Timeout, in seconds, for each health check request to upstream server. Should be kept relatively low, like 5 seconds.">?</span></label>
+                                                                        <input v-model.number="processor.proxy_config.health_check_timeout_seconds" type="number" min="1" max="3600" />
+                                                                    </div>
+                                                                    <div class="half-width"></div>
+                                                                </div>
+
+                                                                <div class="list-field compact">
+                                                                    <label>URL Rewrites <span class="help-icon" data-tooltip="Define rules to rewrite URLs before they are sent to the upstream server, which is done as a search/replace in the full url, considering whether it should be case sensitive or not.">?</span></label>
+                                                                    <div class="list-items">
+                                                                        <div v-for="(rw, rwIndex) in processor.proxy_config.url_rewrites" :key="rwIndex" class="list-item url-rewrite-item">
+                                                                            <div class="rewrite-row">
+                                                                                <div class="rewrite-field">
+                                                                                    <label class="rewrite-label">From:</label>
+                                                                                    <input v-model="rw.from" type="text" placeholder="/path" class="key-input" />
+                                                                                </div>
+                                                                                <div class="rewrite-field">
+                                                                                    <label class="rewrite-label">To:</label>
+                                                                                    <input v-model="rw.to" type="text" placeholder="/new-path" class="value-input" />
+                                                                                </div>
+                                                                                <button @click="processor.proxy_config.url_rewrites.splice(rwIndex, 1)" class="remove-item-button rewrite-remove-button">×</button>
+                                                                            </div>
+                                                                            <label class="inline-checkbox">
+                                                                                <input v-model="rw.is_case_insensitive" type="checkbox" />
+                                                                                Is case insensitive? <span class="help-icon" data-tooltip="If enabled, the URL rewrite rule will be applied in a case-insensitive manner. Eg. if enabled, the rewrite '/API' to '/my-site-api' will also be applied to '/api', '/Api' and changed to '/my-site-api'. If not enabled, only the exact case will be matched.">?</span>
+                                                                            </label>
+                                                                        </div>
+                                                                        <button @click="processor.proxy_config.url_rewrites.push({ from: '', to: '', is_case_insensitive: false })" class="add-item-button">+ Add Rewrite</button>
+                                                                    </div>
+                                                                </div>
+
+                                                                <div class="form-grid compact">
+                                                                    <div class="form-field checkbox-grid compact">
+                                                                        <label>
+                                                                            <input v-model="processor.proxy_config.preserve_host_header" type="checkbox" />
+                                                                            Preserve Host Header
+                                                                            <span class="help-icon" data-tooltip="If enabled, the original Host header from the client request will be preserved when proxying to the upstream server.">?</span>
                                                                         </label>
                                                                     </div>
-                                                                    <button @click="processor.proxy_config.url_rewrites.push({ from: '', to: '', is_case_insensitive: false })" class="add-item-button">+ Add Rewrite</button>
+                                                                    <div class="form-field">
+                                                                        <label>Forced Host Header (optional) <span class="help-icon" data-tooltip="If set, this value will be used as the Host header when proxying to the upstream server, overriding the original Host header from the client request. Will break HTTP2 requests and should probably in most cases not be used.">?</span></label>
+                                                                        <input v-model="processor.proxy_config.forced_host_header" type="text" placeholder="example.com" />
+                                                                    </div>
                                                                 </div>
                                                             </div>
-
-                                                            <div class="form-grid compact">
-                                                                <div class="form-field checkbox-grid compact">
-                                                                    <label>
-                                                                        <input v-model="processor.proxy_config.preserve_host_header" type="checkbox" />
-                                                                        Preserve Host Header
-                                                                        <span class="help-icon" data-tooltip="If enabled, the original Host header from the client request will be preserved when proxying to the upstream server.">?</span>
-                                                                    </label>
-                                                                </div>
-                                                                <div class="form-field">
-                                                                    <label>Forced Host Header (optional) <span class="help-icon" data-tooltip="If set, this value will be used as the Host header when proxying to the upstream server, overriding the original Host header from the client request. Will break HTTP2 requests and should probably in most cases not be used.">?</span></label>
-                                                                    <input v-model="processor.proxy_config.forced_host_header" type="text" placeholder="example.com" />
-                                                                </div>
-                                                            </div>
+                                                            <div v-else class="empty-association-warning-inline">⚠️ Proxy processor config not found</div>
                                                         </div>
-                                                        <div v-else class="empty-association-warning-inline">⚠️ Proxy processor config not found</div>
                                                     </div>
                                                 </div>
                                             </div>
                                         </div>
                                     </div>
                                 </div>
-                            </div>
 
-                            <!-- TLS Settings -->
-                            <div class="tls-settings-section">
-                                <div class="subsection-header compact" @click="toggleSiteSubsection(siteIndex, 'tls')">
-                                    <div class="header-left">
-                                        <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(siteIndex, 'tls') }">▶</span>
-                                        <h5 class="subsection-title">TLS Settings</h5>
-                                    </div>
-                                </div>
-
-                                <div v-if="isSiteSubsectionExpanded(siteIndex, 'tls')">
-                                    <div class="form-grid compact">
-                                        <div class="form-field checkbox-grid compact">
-                                            <label>
-                                                <input v-model="site.tls_automatic_enabled" type="checkbox" />
-                                                Enable Automatic TLS Certificates
-                                                <span class="help-icon" data-tooltip="If enabled, Gruxi will automatically obtain and renew TLS certificates for this site. Requires listening on port 443, Core Settings → TLS Settings (account email), and hostnames must be publicly reachable.">?</span>
-                                            </label>
-
-                                            <label>
-                                                <input v-model="site.force_tls" type="checkbox" />
-                                                Force TLS
-                                                <span class="help-icon" data-tooltip="If enabled, all HTTP requests will be redirected to TLS on the selected port.">?</span>
-                                            </label>
+                                <!-- TLS Settings -->
+                                <div class="tls-settings-section">
+                                    <div class="subsection-header compact" @click="toggleSiteSubsection(siteIndex, 'tls')">
+                                        <div class="header-left">
+                                            <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(siteIndex, 'tls') }">▶</span>
+                                            <h5 class="subsection-title">TLS Settings</h5>
                                         </div>
                                     </div>
 
-                                    <div class="form-grid compact" v-if="site.force_tls">
-                                        <div class="form-field compact">
-                                            <label>
-                                                Force TLS Port
-                                                <span class="help-icon" data-tooltip="Select which port to redirect HTTP requests to TLS. By default, this will be 443. If not, specify the desired port. The port needs to be one of the ports the site is listening on.">?</span>
-                                            </label>
-                                            <input v-model="site.force_tls_port" type="number" min="1" max="65535" />
-                                        </div>
-                                    </div>
-
-                                    <div class="tls-grid-full" v-if="!site.tls_automatic_enabled">
-                                        <div class="tls-paths-row">
-                                            <div class="form-field">
-                                                <label
-                                                    >Certificate File Path
-                                                    <span class="help-icon" data-tooltip="TLS certificate file. You can specify an absolute path or a filename inside the certificates directory Such as 'mycert.pem' or '/etc/ssl/certs/mycert.pem'.">?</span>
-                                                    <span class="admin-badge">BASE PATH: {{ appPaths.certificates_dir }}</span>
+                                    <div v-if="isSiteSubsectionExpanded(siteIndex, 'tls')">
+                                        <div class="form-grid compact">
+                                            <div class="form-field checkbox-grid compact">
+                                                <label>
+                                                    <input v-model="site.tls_automatic_enabled" type="checkbox" />
+                                                    Enable Automatic TLS Certificates
+                                                    <span class="help-icon" data-tooltip="If enabled, Gruxi will automatically obtain and renew TLS certificates for this site. Requires listening on port 443, Core Settings → TLS Settings (account email), and hostnames must be publicly reachable.">?</span>
                                                 </label>
-                                                <input v-model="site.tls_cert_path" type="text" placeholder="Path to certificate file" :disabled="site.tls_automatic_enabled" />
-                                            </div>
-                                            <div class="form-field">
-                                                <label
-                                                    >Private Key File Path
-                                                    <span class="help-icon" data-tooltip="TLS private key file. You can specify an absolute path or a filename inside the certificates directory Such as 'mykey.pem' or '/etc/ssl/private/mykey.pem'.">?</span>
-                                                    <span class="admin-badge">BASE PATH: {{ appPaths.certificates_dir }}</span>
+
+                                                <label>
+                                                    <input v-model="site.force_tls" type="checkbox" />
+                                                    Force TLS
+                                                    <span class="help-icon" data-tooltip="If enabled, all HTTP requests will be redirected to TLS on the selected port.">?</span>
                                                 </label>
-                                                <input v-model="site.tls_key_path" type="text" placeholder="Path to private key file" :disabled="site.tls_automatic_enabled" />
                                             </div>
                                         </div>
-                                        <div class="tls-content-row">
-                                            <div class="form-field">
-                                                <label>Certificate Content (PEM format)</label>
-                                                <textarea v-model="site.tls_cert_content" placeholder="Paste your certificate content here in PEM format (-----BEGIN CERTIFICATE-----...)" rows="6" class="tls-content-textarea"></textarea>
-                                            </div>
-                                            <div class="form-field">
-                                                <label>Private Key Content (PEM format)</label>
-                                                <textarea v-model="site.tls_key_content" placeholder="Paste your private key content here in PEM format (-----BEGIN PRIVATE KEY-----...)" rows="6" class="tls-content-textarea"></textarea>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
 
-                            <div class="configuration-sections">
-                                <div class="subsection-header compact" @click="toggleSiteSubsection(site.id, 'configuration')">
-                                    <div class="header-left">
-                                        <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'configuration') }">▶</span>
-                                        <h5 class="subsection-title">Configuration Sections</h5>
-                                    </div>
-                                    <div class="processors-toolbar">
-                                        <button v-if="!site.access_log_config" @click.stop="addSiteAccessLog(site)" class="add-button small">+ Access Log</button>
-                                        <button v-if="!site.file_cache_config" @click.stop="addSiteFileCache(site)" class="add-button small">+ File Cache</button>
-                                        <button v-if="!site.http_caching_config" @click.stop="addSiteHttpCaching(site)" class="add-button small">+ HTTP Caching</button>
-                                        <button v-if="!site.short_caches_config" @click.stop="addSiteShortCaches(site)" class="add-button small">+ Short Caches</button>
-                                    </div>
-                                </div>
-
-                                <div v-if="isSiteSubsectionExpanded(site.id, 'configuration')">
-                                    <div v-if="site.access_log_config" class="processor-item">
-                                        <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'access-log')">
-                                            <div class="header-left">
-                                                <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'access-log') }">▶</span>
-                                                <span class="hierarchy-indicator">⚡</span>
-                                                <h6>Access Log</h6>
-                                                <span class="default-badge">ENABLED</span>
+                                        <div class="form-grid compact" v-if="site.force_tls">
+                                            <div class="form-field compact">
+                                                <label>
+                                                    Force TLS Port
+                                                    <span class="help-icon" data-tooltip="Select which port to redirect HTTP requests to TLS. By default, this will be 443. If not, specify the desired port. The port needs to be one of the ports the site is listening on.">?</span>
+                                                </label>
+                                                <input v-model="site.force_tls_port" type="number" min="1" max="65535" />
                                             </div>
-                                            <button @click.stop="site.access_log_config = null" class="remove-button compact small">Remove</button>
                                         </div>
-                                        <div v-if="isSiteSubsectionExpanded(site.id, 'access-log')" class="item-content">
-                                            <div class="form-grid compact">
+
+                                        <div class="tls-grid-full" v-if="!site.tls_automatic_enabled">
+                                            <div class="tls-paths-row">
                                                 <div class="form-field">
-                                                    <label>
-                                                        Access Log File
-                                                        <span class="help-icon" data-tooltip="Log file name relative to the default log location, or a full absolute path.">?</span>
-                                                        <span class="admin-badge">BASE PATH: {{ appPaths.logs_dir }}</span>
+                                                    <label
+                                                        >Certificate File Path
+                                                        <span class="help-icon" data-tooltip="TLS certificate file. You can specify an absolute path or a filename inside the certificates directory Such as 'mycert.pem' or '/etc/ssl/certs/mycert.pem'.">?</span>
+                                                        <span class="admin-badge">BASE PATH: {{ appPaths.certificates_dir }}</span>
                                                     </label>
-                                                    <input v-model="site.access_log_config.file_path" type="text" placeholder="Path to log file" />
+                                                    <input v-model="site.tls_cert_path" type="text" placeholder="Path to certificate file" :disabled="site.tls_automatic_enabled" />
+                                                </div>
+                                                <div class="form-field">
+                                                    <label
+                                                        >Private Key File Path
+                                                        <span class="help-icon" data-tooltip="TLS private key file. You can specify an absolute path or a filename inside the certificates directory Such as 'mykey.pem' or '/etc/ssl/private/mykey.pem'.">?</span>
+                                                        <span class="admin-badge">BASE PATH: {{ appPaths.certificates_dir }}</span>
+                                                    </label>
+                                                    <input v-model="site.tls_key_path" type="text" placeholder="Path to private key file" :disabled="site.tls_automatic_enabled" />
+                                                </div>
+                                            </div>
+                                            <div class="tls-content-row">
+                                                <div class="form-field">
+                                                    <label>Certificate Content (PEM format)</label>
+                                                    <textarea v-model="site.tls_cert_content" placeholder="Paste your certificate content here in PEM format (-----BEGIN CERTIFICATE-----...)" rows="6" class="tls-content-textarea"></textarea>
+                                                </div>
+                                                <div class="form-field">
+                                                    <label>Private Key Content (PEM format)</label>
+                                                    <textarea v-model="site.tls_key_content" placeholder="Paste your private key content here in PEM format (-----BEGIN PRIVATE KEY-----...)" rows="6" class="tls-content-textarea"></textarea>
                                                 </div>
                                             </div>
                                         </div>
                                     </div>
-                                    <div v-if="site.file_cache_config" class="processor-item">
-                                        <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'file-cache')">
-                                            <div class="header-left">
-                                                <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'file-cache') }">▶</span>
-                                                <span class="hierarchy-indicator">⚡</span>
-                                                <h6>File Cache</h6>
-                                                <span class="default-badge">ENABLED</span>
-                                            </div>
-                                            <button @click.stop="site.file_cache_config = null" class="remove-button compact small">Remove</button>
+                                </div>
+
+                                <div class="features-section">
+                                    <div class="subsection-header compact" @click="toggleSiteSubsection(site.id, 'features')">
+                                        <div class="header-left">
+                                            <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'features') }">▶</span>
+                                            <h5 class="subsection-title">Features</h5>
                                         </div>
-                                        <div v-if="isSiteSubsectionExpanded(site.id, 'file-cache')" class="item-content">
-                                            <div class="form-grid compact">
-                                                <div class="form-grid">
+                                        <div class="processors-toolbar features-toolbar">
+                                            <span v-if="site.access_log_config" class="feature-badge"><span aria-hidden="true">📝</span> Access Log <span class="visually-hidden">enabled</span></span>
+                                            <span v-if="site.file_cache_config" class="feature-badge"><span aria-hidden="true">📁</span> File Cache <span class="visually-hidden">enabled</span></span>
+                                            <span v-if="site.http_caching_config" class="feature-badge"><span aria-hidden="true">🌐</span> HTTP Caching <span class="visually-hidden">enabled</span></span>
+                                            <span v-if="site.short_caches_config" class="feature-badge"><span aria-hidden="true">⏱️</span> Short Caches <span class="visually-hidden">enabled</span></span>
+                                            <button v-if="!site.access_log_config" @click.stop="addSiteAccessLog(site)" class="add-button small">+ Access Log</button>
+                                            <button v-if="!site.file_cache_config" @click.stop="addSiteFileCache(site)" class="add-button small">+ File Cache</button>
+                                            <button v-if="!site.http_caching_config" @click.stop="addSiteHttpCaching(site)" class="add-button small">+ HTTP Caching</button>
+                                            <button v-if="!site.short_caches_config" @click.stop="addSiteShortCaches(site)" class="add-button small">+ Short Caches</button>
+                                        </div>
+                                    </div>
+
+                                    <div v-if="isSiteSubsectionExpanded(site.id, 'features')">
+                                        <div v-if="site.access_log_config" class="processor-item">
+                                            <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'access-log')">
+                                                <div class="header-left">
+                                                    <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'access-log') }">▶</span>
+                                                    <span class="hierarchy-indicator" aria-hidden="true">📝</span>
+                                                    <h6>Access Log</h6>
+                                                    <span class="default-badge">ENABLED</span>
+                                                </div>
+                                                <button @click.stop="site.access_log_config = null" class="remove-button compact small">Remove</button>
+                                            </div>
+                                            <div v-if="isSiteSubsectionExpanded(site.id, 'access-log')" class="item-content">
+                                                <div class="form-grid compact">
                                                     <div class="form-field">
-                                                        <label>Max Cached Files/Directories <span class="help-icon" data-tooltip="Target number of files and directories to cache for this site.">?</span></label>
-                                                        <input v-model.number="site.file_cache_config.cache_item_size" type="number" min="1" />
+                                                        <label>
+                                                            Access Log File
+                                                            <span class="help-icon" data-tooltip="Log file name relative to the default log location, or a full absolute path.">?</span>
+                                                            <span class="admin-badge">BASE PATH: {{ appPaths.logs_dir }}</span>
+                                                        </label>
+                                                        <input v-model="site.access_log_config.file_path" type="text" placeholder="Path to log file" />
                                                     </div>
-                                                    <div class="form-field">
-                                                        <label>Max Size Per File (MB) <span class="help-icon" data-tooltip="Files larger than this size are not cached.">?</span></label>
-                                                        <input
-                                                            :value="site.file_cache_config.cache_max_size_per_file / (1024 * 1024)"
-                                                            @change="site.file_cache_config.cache_max_size_per_file = $event.target.value === '' ? '' : mbToBytes(Number($event.target.value))"
-                                                            type="number" min="0.00000095367431640625" step="any"
-                                                        />
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div v-if="site.file_cache_config" class="processor-item">
+                                            <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'file-cache')">
+                                                <div class="header-left">
+                                                    <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'file-cache') }">▶</span>
+                                                    <span class="hierarchy-indicator" aria-hidden="true">📁</span>
+                                                    <h6>File Cache</h6>
+                                                    <span class="default-badge">ENABLED</span>
+                                                </div>
+                                                <button @click.stop="site.file_cache_config = null" class="remove-button compact small">Remove</button>
+                                            </div>
+                                            <div v-if="isSiteSubsectionExpanded(site.id, 'file-cache')" class="item-content">
+                                                <div class="form-grid compact">
+                                                    <div class="form-grid">
+                                                        <div class="form-field">
+                                                            <label>Max Cached Files/Directories <span class="help-icon" data-tooltip="Target number of files and directories to cache for this site.">?</span></label>
+                                                            <input v-model.number="site.file_cache_config.cache_item_size" type="number" min="1" />
+                                                        </div>
+                                                        <div class="form-field">
+                                                            <label>Max Size Per File (MB) <span class="help-icon" data-tooltip="Files larger than this size are not cached.">?</span></label>
+                                                            <input :value="site.file_cache_config.cache_max_size_per_file / (1024 * 1024)" @change="site.file_cache_config.cache_max_size_per_file = $event.target.value === '' ? '' : mbToBytes(Number($event.target.value))" type="number" min="0.00000095367431640625" step="any" />
+                                                        </div>
+                                                        <div class="form-field">
+                                                            <label>Max Time To Keep a File Cached (seconds) <span class="help-icon" data-tooltip="Longer durations can delay the visibility of file changes.">?</span></label>
+                                                            <input v-model.number="site.file_cache_config.max_item_lifetime" type="number" min="1" />
+                                                        </div>
                                                     </div>
-                                                    <div class="form-field">
-                                                        <label>Max Time To Keep a File Cached (seconds) <span class="help-icon" data-tooltip="Longer durations can delay the visibility of file changes.">?</span></label>
-                                                        <input v-model.number="site.file_cache_config.max_item_lifetime" type="number" min="1" />
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div v-if="site.http_caching_config" class="processor-item">
+                                            <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'http-caching')">
+                                                <div class="header-left">
+                                                    <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'http-caching') }">▶</span>
+                                                    <span class="hierarchy-indicator" aria-hidden="true">🌐</span>
+                                                    <h6>HTTP Caching</h6>
+                                                    <span class="default-badge">ENABLED</span>
+                                                </div>
+                                                <button @click.stop="site.http_caching_config = null" class="remove-button compact small">Remove</button>
+                                            </div>
+                                            <div v-if="isSiteSubsectionExpanded(site.id, 'http-caching')" class="item-content">
+                                                <div class="form-grid compact">
+                                                    <div class="form-grid">
+                                                        <p>Enables ETag, Last-Modified, Expires and Cache-Control headers for static files.</p>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div v-if="site.short_caches_config" class="processor-item">
+                                            <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'short-caches')">
+                                                <div class="header-left">
+                                                    <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'short-caches') }">▶</span>
+                                                    <span class="hierarchy-indicator" aria-hidden="true">⏱️</span>
+                                                    <h6>Short Caches</h6>
+                                                    <span class="default-badge">ENABLED</span>
+                                                </div>
+                                                <button @click.stop="site.short_caches_config = null" class="remove-button compact small">Remove</button>
+                                            </div>
+                                            <div v-if="isSiteSubsectionExpanded(site.id, 'short-caches')" class="item-content">
+                                                <div class="form-grid compact">
+                                                    <div class="form-grid">
+                                                        <p>Allows short-lived caches for frequently accessed files when the file cache is disabled, and for compressed responses.</p>
                                                     </div>
                                                 </div>
                                             </div>
                                         </div>
                                     </div>
-                                    <div v-if="site.http_caching_config" class="processor-item">
-                                        <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'http-caching')">
-                                            <div class="header-left">
-                                                <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'http-caching') }">▶</span>
-                                                <span class="hierarchy-indicator">⚡</span>
-                                                <h6>HTTP Caching</h6>
-                                                <span class="default-badge">ENABLED</span>
-                                            </div>
-                                            <button @click.stop="site.http_caching_config = null" class="remove-button compact small">Remove</button>
-                                        </div>
-                                        <div v-if="isSiteSubsectionExpanded(site.id, 'http-caching')" class="item-content">
-                                            <p>Enables ETag, Last-Modified, Expires and Cache-Control headers for static files.</p>
-                                        </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Managed External Systems Section -->
+                <div class="config-section">
+                    <div class="section-header" @click="toggleSection('managedExternalSystems')">
+                        <span class="section-icon" :class="{ expanded: expandedSections.managedExternalSystems }">▶</span>
+                        <span class="section-title-icon">🔌</span>
+                        <h3>Managed External Systems</h3>
+                        <button @click.stop="addPhpCgiHandler" class="add-button">+ Add System</button>
+                    </div>
+
+                    <div v-if="expandedSections.managedExternalSystems" class="section-content">
+                        <div v-if="!config.php_cgi_handlers || config.php_cgi_handlers.length === 0" class="empty-state-section">
+                            <div class="empty-icon">🔌</div>
+                            <p>No managed external systems configured</p>
+                            <button @click="addPhpCgiHandler" class="add-button">+ Add First System</button>
+                        </div>
+
+                        <!-- Managed External Systems List (PHP-CGI only for now) -->
+                        <div v-for="(handler, handlerIndex) in config.php_cgi_handlers" :key="handler.id" class="server-item">
+                            <div class="item-header compact" @click="togglePhpCgiHandler(handlerIndex)">
+                                <div class="header-left">
+                                    <span class="section-icon" :class="{ expanded: isPhpCgiHandlerExpanded(handlerIndex) }">▶</span>
+                                    <span class="hierarchy-indicator handler-indicator">🔌</span>
+                                    <h4>{{ handler.name || 'PHP-CGI' }}</h4>
+                                    <span class="handler-type-badge">PHP-CGI</span>
+                                    <span class="item-summary">{{ handler.id }}</span>
+                                </div>
+                                <button @click.stop="removePhpCgiHandler(handlerIndex)" class="remove-button compact">Remove</button>
+                            </div>
+
+                            <!-- Managed External System Content -->
+                            <div v-if="isPhpCgiHandlerExpanded(handlerIndex)" class="item-content">
+                                <div class="form-grid compact">
+                                    <div class="form-field">
+                                        <label>Name</label>
+                                        <input v-model="handler.name" type="text" placeholder="e.g., PHP-CGI Pool" />
                                     </div>
-                                    <div v-if="site.short_caches_config" class="processor-item">
-                                        <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'short-caches')">
-                                            <div class="header-left">
-                                                <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'short-caches') }">▶</span>
-                                                <span class="hierarchy-indicator">⚡</span>
-                                                <h6>Short Caches</h6>
-                                                <span class="default-badge">ENABLED</span>
-                                            </div>
-                                            <button @click.stop="site.short_caches_config = null" class="remove-button compact small">Remove</button>
-                                        </div>
-                                        <div v-if="isSiteSubsectionExpanded(site.id, 'short-caches')" class="item-content">
-                                            <p>Allows short-lived caches for frequently accessed files when the file cache is disabled, and for compressed responses.</p>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Managed External Systems Section -->
-            <div class="config-section">
-                <div class="section-header" @click="toggleSection('managedExternalSystems')">
-                    <span class="section-icon" :class="{ expanded: expandedSections.managedExternalSystems }">▶</span>
-                    <span class="section-title-icon">🔌</span>
-                    <h3>Managed External Systems</h3>
-                    <button @click.stop="addPhpCgiHandler" class="add-button">+ Add System</button>
-                </div>
-
-                <div v-if="expandedSections.managedExternalSystems" class="section-content">
-                    <div v-if="!config.php_cgi_handlers || config.php_cgi_handlers.length === 0" class="empty-state-section">
-                        <div class="empty-icon">🔌</div>
-                        <p>No managed external systems configured</p>
-                        <button @click="addPhpCgiHandler" class="add-button">+ Add First System</button>
-                    </div>
-
-                    <!-- Managed External Systems List (PHP-CGI only for now) -->
-                    <div v-for="(handler, handlerIndex) in config.php_cgi_handlers" :key="handler.id" class="server-item">
-                        <div class="item-header compact" @click="togglePhpCgiHandler(handlerIndex)">
-                            <div class="header-left">
-                                <span class="section-icon" :class="{ expanded: isPhpCgiHandlerExpanded(handlerIndex) }">▶</span>
-                                <span class="hierarchy-indicator handler-indicator">🔌</span>
-                                <h4>{{ handler.name || 'PHP-CGI' }}</h4>
-                                <span class="handler-type-badge">PHP-CGI</span>
-                                <span class="item-summary">{{ handler.id }}</span>
-                            </div>
-                            <button @click.stop="removePhpCgiHandler(handlerIndex)" class="remove-button compact">Remove</button>
-                        </div>
-
-                        <!-- Managed External System Content -->
-                        <div v-if="isPhpCgiHandlerExpanded(handlerIndex)" class="item-content">
-                            <div class="form-grid compact">
-                                <div class="form-field">
-                                    <label>Name</label>
-                                    <input v-model="handler.name" type="text" placeholder="e.g., PHP-CGI Pool" />
-                                </div>
-                                <div class="form-field">
-                                    <label>
-                                        Executable Path
-                                        <span class="help-icon" data-tooltip="Full path to php-cgi.exe. This must exist on the server running Gruxi.">?</span>
-                                    </label>
-                                    <input v-model="handler.executable" type="text" placeholder="C:/path/to/php-cgi.exe" />
-                                </div>
-                                <div class="form-field">
-                                    <label>Concurrent Threads (0 = auto)</label>
-                                    <input v-model.number="handler.concurrent_threads" type="number" min="0" max="1000" />
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Core Settings Section -->
-            <div class="config-section">
-                <div class="section-header" @click="toggleSection('core')">
-                    <span class="section-icon" :class="{ expanded: expandedSections.core }">▶</span>
-                    <span class="section-title-icon">⚡</span>
-                    <h3>Core Settings</h3>
-                </div>
-
-                <div v-if="expandedSections.core" class="section-content">
-                    <!-- Base settings -->
-                    <div class="binding-item">
-                        <div class="item-header compact" @click="toggleCoreSubsection('baseSettings')">
-                            <div class="header-left">
-                                <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('baseSettings') }">▶</span>
-                                <span class="hierarchy-indicator">⚙️</span>
-                                <h4>Base Settings</h4>
-                            </div>
-                        </div>
-
-                        <div v-if="isCoreSubsectionExpanded('baseSettings')" class="item-content">
-                            <div class="form-grid compact">
-                                <div class="form-field">
-                                    <label>
-                                        Max Body Size (MB)
-                                        <span class="help-icon" data-tooltip="Maximum allowed HTTP request body size, in megabytes. This is applied server-wide.">?</span>
-                                    </label>
-                                    <input v-model.number="serverMaxBodySizeMb" type="number" min="0.01" step="0.01" />
-                                </div>
-
-                                <div class="form-field full-width">
-                                    <div class="compact">
+                                    <div class="form-field">
                                         <label>
-                                            Blocked File Patterns
-                                            <span class="help-icon" data-tooltip="File extensions to block from being served by static file handlers (e.g. .php, .sql). Each value must start with a dot. When a client requests a blocked file they will see a HTTP 404 error, so it just seems like it is not found.">?</span>
+                                            Executable Path
+                                            <span class="help-icon" data-tooltip="Full path to php-cgi.exe. This must exist on the server running Gruxi.">?</span>
                                         </label>
-                                        <TagInput v-model="config.core.server_settings.blocked_file_patterns" placeholder="Add pattern and press Enter... (e.g. .bak)" />
+                                        <input v-model="handler.executable" type="text" placeholder="C:/path/to/php-cgi.exe" />
+                                    </div>
+                                    <div class="form-field">
+                                        <label>Concurrent Threads (0 = auto)</label>
+                                        <input v-model.number="handler.concurrent_threads" type="number" min="0" max="1000" />
                                     </div>
                                 </div>
                             </div>
                         </div>
                     </div>
+                </div>
 
-                    <!-- Admin portal Settings -->
-                    <div class="binding-item">
-                        <div class="item-header compact" @click="toggleCoreSubsection('adminPortal')">
-                            <div class="header-left">
-                                <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('adminPortal') }">▶</span>
-                                <span class="hierarchy-indicator">🛡️</span>
-                                <h4>Admin Portal</h4>
-                            </div>
-                        </div>
-
-                        <div v-if="isCoreSubsectionExpanded('adminPortal')" class="item-content">
-                            <div class="form-grid compact">
-                                <h5>General</h5>
-                                <div class="form-field">
-                                    <label>Domain Name <span class="help-icon" data-tooltip="The domain name for the admin portal. Required when using automatic TLS. Example: admin.example.com">?</span></label>
-                                    <input v-model="config.core.admin_portal.domain_name" type="text" placeholder="admin.example.com" />
-                                </div>
-
-                                <hr />
-
-                                <h5>TLS Settings for Admin Portal</h5>
-
-                                <div class="form-field full-width">
-                                    <label>
-                                        <input v-model="config.core.admin_portal.tls_automatic_enabled" type="checkbox" />
-                                        Enable Automatic TLS (Let's Encrypt)
-                                        <span class="help-icon" data-tooltip="When enabled, Gruxi will automatically obtain and renew TLS certificates from Let's Encrypt for the admin portal. Requires a valid public domain name and proper DNS configuration. Also requires the TLS settings (email) to be configured in the TLS Settings section below.">?</span>
-                                    </label>
-                                </div>
-
-                                <div v-if="!config.core.admin_portal.tls_automatic_enabled" class="form-field">
-                                    <label
-                                        >TLS Certificate Path <span class="help-icon" data-tooltip="Absolute or relative path (relative to base path for certificates) to the TLS certificate file for the admin portal. Only used when automatic TLS is disabled.">?</span> <span class="admin-badge">Base Path: {{ appPaths.certificates_dir }}</span></label
-                                    >
-                                    <input v-model="config.core.admin_portal.tls_certificate_path" type="text" />
-                                </div>
-                                <div v-if="!config.core.admin_portal.tls_automatic_enabled" class="form-field">
-                                    <label
-                                        >TLS Key Path <span class="help-icon" data-tooltip="Absolute or relative path (relative to base path for certificates) to the TLS key file for the admin portal. Only used when automatic TLS is disabled.">?</span> <span class="admin-badge">Base Path: {{ appPaths.certificates_dir }}</span></label
-                                    >
-                                    <input v-model="config.core.admin_portal.tls_key_path" type="text" />
-                                </div>
-
-                                <hr />
-
-                                <h5>Unauthenticated Access to Admin Portal</h5>
-
-                                <div class="form-field full-width">
-                                    <label>
-                                        <input v-model="config.core.admin_portal.allow_unauthenticated_access" type="checkbox" />
-                                        Allow Unauthenticated Access to Admin Portal &#9888;
-                                        <span class="help-icon" data-tooltip="When enabled, users can access the admin portal without authentication, which can be nice in local development environments. This is not recommended for production environments unless secured by other means.">?</span>
-                                    </label>
-                                </div>
-                            </div>
-                        </div>
+                <!-- Core Settings Section -->
+                <div class="config-section">
+                    <div class="section-header" @click="toggleSection('core')">
+                        <span class="section-icon" :class="{ expanded: expandedSections.core }">▶</span>
+                        <span class="section-title-icon">⚡</span>
+                        <h3>Core Settings</h3>
                     </div>
 
-                    <!-- Telemetry Settings -->
-                    <div class="binding-item">
-                        <div class="item-header compact" @click="toggleCoreSubsection('telemetry')">
-                            <div class="header-left">
-                                <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('telemetry') }">▶</span>
-                                <span class="hierarchy-indicator">📊</span>
-                                <h4>Telemetry</h4>
+                    <div v-if="expandedSections.core" class="section-content">
+                        <!-- Base settings -->
+                        <div class="binding-item">
+                            <div class="item-header compact" @click="toggleCoreSubsection('baseSettings')">
+                                <div class="header-left">
+                                    <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('baseSettings') }">▶</span>
+                                    <span class="hierarchy-indicator">⚙️</span>
+                                    <h4>Base Settings</h4>
+                                </div>
+                            </div>
+
+                            <div v-if="isCoreSubsectionExpanded('baseSettings')" class="item-content">
+                                <div class="form-grid compact">
+                                    <div class="form-field">
+                                        <label>
+                                            Max Body Size (MB)
+                                            <span class="help-icon" data-tooltip="Maximum allowed HTTP request body size, in megabytes. This is applied server-wide.">?</span>
+                                        </label>
+                                        <input v-model.number="serverMaxBodySizeMb" type="number" min="0.01" step="0.01" />
+                                    </div>
+
+                                    <div class="form-field full-width">
+                                        <div class="compact">
+                                            <label>
+                                                Blocked File Patterns
+                                                <span class="help-icon" data-tooltip="File extensions to block from being served by static file handlers (e.g. .php, .sql). Each value must start with a dot. When a client requests a blocked file they will see a HTTP 404 error, so it just seems like it is not found.">?</span>
+                                            </label>
+                                            <TagInput v-model="config.core.server_settings.blocked_file_patterns" placeholder="Add pattern and press Enter... (e.g. .bak)" />
+                                        </div>
+                                    </div>
+                                </div>
                             </div>
                         </div>
 
-                        <div v-if="isCoreSubsectionExpanded('telemetry')" class="item-content">
-                            <div class="form-grid compact">
-                                <div class="form-field full-width">
-                                    <label
-                                        >Bearer Token <span class="help-icon" data-tooltip="The bearer token required to access the telemetry endpoints on the telemetry binding (port 8001). When set, a dedicated TLS binding is created automatically. Leave empty to disable the telemetry endpoints.">?</span> <span class="admin-badge admin-badge-no-upper">RANDOM SUGGESTION: {{ suggestedTelemetryToken }}</span></label
-                                    >
-                                    <input v-model="config.core.telemetry.bearer_token" type="text" placeholder="Enter bearer token for telemetry endpoints" />
+                        <!-- Admin portal Settings -->
+                        <div class="binding-item">
+                            <div class="item-header compact" @click="toggleCoreSubsection('adminPortal')">
+                                <div class="header-left">
+                                    <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('adminPortal') }">▶</span>
+                                    <span class="hierarchy-indicator">🛡️</span>
+                                    <h4>Admin Portal</h4>
+                                </div>
+                            </div>
+
+                            <div v-if="isCoreSubsectionExpanded('adminPortal')" class="item-content">
+                                <div class="form-grid compact">
+                                    <h5>General</h5>
+                                    <div class="form-field">
+                                        <label>Domain Name <span class="help-icon" data-tooltip="The domain name for the admin portal. Required when using automatic TLS. Example: admin.example.com">?</span></label>
+                                        <input v-model="config.core.admin_portal.domain_name" type="text" placeholder="admin.example.com" />
+                                    </div>
+
+                                    <hr />
+
+                                    <h5>TLS Settings for Admin Portal</h5>
+
+                                    <div class="form-field full-width">
+                                        <label>
+                                            <input v-model="config.core.admin_portal.tls_automatic_enabled" type="checkbox" />
+                                            Enable Automatic TLS (Let's Encrypt)
+                                            <span class="help-icon" data-tooltip="When enabled, Gruxi will automatically obtain and renew TLS certificates from Let's Encrypt for the admin portal. Requires a valid public domain name and proper DNS configuration. Also requires the TLS settings (email) to be configured in the TLS Settings section below.">?</span>
+                                        </label>
+                                    </div>
+
+                                    <div v-if="!config.core.admin_portal.tls_automatic_enabled" class="form-field">
+                                        <label
+                                            >TLS Certificate Path <span class="help-icon" data-tooltip="Absolute or relative path (relative to base path for certificates) to the TLS certificate file for the admin portal. Only used when automatic TLS is disabled.">?</span> <span class="admin-badge">Base Path: {{ appPaths.certificates_dir }}</span></label
+                                        >
+                                        <input v-model="config.core.admin_portal.tls_certificate_path" type="text" />
+                                    </div>
+                                    <div v-if="!config.core.admin_portal.tls_automatic_enabled" class="form-field">
+                                        <label
+                                            >TLS Key Path <span class="help-icon" data-tooltip="Absolute or relative path (relative to base path for certificates) to the TLS key file for the admin portal. Only used when automatic TLS is disabled.">?</span> <span class="admin-badge">Base Path: {{ appPaths.certificates_dir }}</span></label
+                                        >
+                                        <input v-model="config.core.admin_portal.tls_key_path" type="text" />
+                                    </div>
+
+                                    <hr />
+
+                                    <h5>Unauthenticated Access to Admin Portal</h5>
+
+                                    <div class="form-field full-width">
+                                        <label>
+                                            <input v-model="config.core.admin_portal.allow_unauthenticated_access" type="checkbox" />
+                                            Allow Unauthenticated Access to Admin Portal &#9888;
+                                            <span class="help-icon" data-tooltip="When enabled, users can access the admin portal without authentication, which can be nice in local development environments. This is not recommended for production environments unless secured by other means.">?</span>
+                                        </label>
+                                    </div>
                                 </div>
                             </div>
                         </div>
-                    </div>
 
-                    <!-- Gzip Settings -->
-                    <div class="binding-item">
-                        <div class="item-header compact" @click="toggleCoreSubsection('gzip')">
-                            <div class="header-left">
-                                <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('gzip') }">▶</span>
-                                <span class="hierarchy-indicator">📦</span>
-                                <h4>Gzip Compression</h4>
-                                <span v-if="config.core.gzip.is_enabled" class="default-badge">ENABLED</span>
-                                <span v-else class="admin-badge">DISABLED</span>
-                                <span class="item-summary">({{ config.core.gzip.compressible_content_types?.length || 0 }} content types)</span>
+                        <!-- Telemetry Settings -->
+                        <div class="binding-item">
+                            <div class="item-header compact" @click="toggleCoreSubsection('telemetry')">
+                                <div class="header-left">
+                                    <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('telemetry') }">▶</span>
+                                    <span class="hierarchy-indicator">📊</span>
+                                    <h4>Telemetry</h4>
+                                </div>
+                            </div>
+
+                            <div v-if="isCoreSubsectionExpanded('telemetry')" class="item-content">
+                                <div class="form-grid compact">
+                                    <div class="form-field full-width">
+                                        <label
+                                            >Bearer Token <span class="help-icon" data-tooltip="The bearer token required to access the telemetry endpoints on the telemetry binding (port 8001). When set, a dedicated TLS binding is created automatically. Leave empty to disable the telemetry endpoints.">?</span> <span class="admin-badge admin-badge-no-upper">RANDOM SUGGESTION: {{ suggestedTelemetryToken }}</span></label
+                                        >
+                                        <input v-model="config.core.telemetry.bearer_token" type="text" placeholder="Enter bearer token for telemetry endpoints" />
+                                    </div>
+                                </div>
                             </div>
                         </div>
 
-                        <div v-if="isCoreSubsectionExpanded('gzip')" class="item-content">
-                            <div class="form-grid compact">
-                                <div class="form-field full-width">
-                                    <label>
-                                        <input v-model="config.core.gzip.is_enabled" type="checkbox" />
-                                        Enable Gzip Compression
-                                    </label>
+                        <!-- Gzip Settings -->
+                        <div class="binding-item">
+                            <div class="item-header compact" @click="toggleCoreSubsection('gzip')">
+                                <div class="header-left">
+                                    <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('gzip') }">▶</span>
+                                    <span class="hierarchy-indicator">📦</span>
+                                    <h4>Gzip Compression</h4>
+                                    <span v-if="config.core.gzip.is_enabled" class="default-badge">ENABLED</span>
+                                    <span v-else class="admin-badge">DISABLED</span>
+                                    <span class="item-summary">({{ config.core.gzip.compressible_content_types?.length || 0 }} content types)</span>
                                 </div>
-                                <div class="form-field full-width">
-                                    <label>Compressible Content Types</label>
-                                    <TagInput v-model="config.core.gzip.compressible_content_types" placeholder="Add content type and press Enter... (e.g. text/html)" />
+                            </div>
+
+                            <div v-if="isCoreSubsectionExpanded('gzip')" class="item-content">
+                                <div class="form-grid compact">
+                                    <div class="form-field full-width">
+                                        <label>
+                                            <input v-model="config.core.gzip.is_enabled" type="checkbox" />
+                                            Enable Gzip Compression
+                                        </label>
+                                    </div>
+                                    <div class="form-field full-width">
+                                        <label>Compressible Content Types</label>
+                                        <TagInput v-model="config.core.gzip.compressible_content_types" placeholder="Add content type and press Enter... (e.g. text/html)" />
+                                    </div>
                                 </div>
                             </div>
                         </div>
-                    </div>
 
-                    <!-- TLS Settings -->
-                    <div class="binding-item">
-                        <div class="item-header compact" @click="toggleCoreSubsection('tlsSettings')">
-                            <div class="header-left">
-                                <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('tlsSettings') }">▶</span>
-                                <span class="hierarchy-indicator">🔒</span>
-                                <h4>TLS Settings</h4>
-                                <span class="admin-badge" v-if="config.core.tls_settings?.account_email">Account: {{ config.core.tls_settings.account_email }}</span>
-                                <span class="admin-badge" v-if="config.core.tls_settings?.use_staging_server">Staging</span>
-                                <span class="admin-badge" v-if="!config.core.tls_settings?.use_staging_server">Production</span>
+                        <!-- TLS Settings -->
+                        <div class="binding-item">
+                            <div class="item-header compact" @click="toggleCoreSubsection('tlsSettings')">
+                                <div class="header-left">
+                                    <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('tlsSettings') }">▶</span>
+                                    <span class="hierarchy-indicator">🔒</span>
+                                    <h4>TLS Settings</h4>
+                                    <span class="admin-badge" v-if="config.core.tls_settings?.account_email">Account: {{ config.core.tls_settings.account_email }}</span>
+                                    <span class="admin-badge" v-if="config.core.tls_settings?.use_staging_server">Staging</span>
+                                    <span class="admin-badge" v-if="!config.core.tls_settings?.use_staging_server">Production</span>
+                                </div>
+                            </div>
+
+                            <div v-if="isCoreSubsectionExpanded('tlsSettings')" class="item-content">
+                                <div class="form-grid compact">
+                                    <div class="form-field">
+                                        <label>
+                                            LetsEncrypt Account Email
+                                            <span class="help-icon" data-tooltip="Email address used for automatic certificate issuance and renewal (e.g. Let's Encrypt). Required if any site has Automatic TLS enabled.">?</span>
+                                        </label>
+                                        <input v-model="config.core.tls_settings.account_email" type="text" placeholder="admin@example.com" />
+                                    </div>
+
+                                    <div class="form-field full-width">
+                                        <label>
+                                            <input v-model="config.core.tls_settings.use_staging_server" type="checkbox" />
+                                            Use LetsEncrypt Staging Server
+                                            <span class="help-icon" data-tooltip="Enable to use the LetsEncrypt staging environment for testing (avoids production rate limits). Do not use for real traffic.">?</span>
+                                        </label>
+                                    </div>
+                                </div>
                             </div>
                         </div>
 
-                        <div v-if="isCoreSubsectionExpanded('tlsSettings')" class="item-content">
-                            <div class="form-grid compact">
-                                <div class="form-field">
-                                    <label>
-                                        LetsEncrypt Account Email
-                                        <span class="help-icon" data-tooltip="Email address used for automatic certificate issuance and renewal (e.g. Let's Encrypt). Required if any site has Automatic TLS enabled.">?</span>
-                                    </label>
-                                    <input v-model="config.core.tls_settings.account_email" type="text" placeholder="admin@example.com" />
-                                </div>
-
-                                <div class="form-field full-width">
-                                    <label>
-                                        <input v-model="config.core.tls_settings.use_staging_server" type="checkbox" />
-                                        Use LetsEncrypt Staging Server
-                                        <span class="help-icon" data-tooltip="Enable to use the LetsEncrypt staging environment for testing (avoids production rate limits). Do not use for real traffic.">?</span>
-                                    </label>
+                        <!-- Logging Settings -->
+                        <div class="binding-item">
+                            <div class="item-header compact" @click="toggleCoreSubsection('logging')">
+                                <div class="header-left">
+                                    <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('logging') }">▶</span>
+                                    <span class="hierarchy-indicator">🧾</span>
+                                    <h4>Logging</h4>
+                                    <span v-if="config.core.logging?.log_rotation_enabled" class="default-badge">ROTATION ENABLED</span>
+                                    <span v-else class="admin-badge">ROTATION DISABLED</span>
+                                    <span class="admin-badge" v-if="config.core.logging?.rotate_by_time && config.core.logging?.log_time_rotation_type">(TIME INTERVAL: {{ config.core.logging.log_time_rotation_type }})</span>
+                                    <span class="admin-badge" v-if="config.core.logging?.rotate_by_size && config.core.logging?.max_log_file_size_mb">(ROTATE BY SIZE: {{ config.core.logging.max_log_file_size_mb }} MB)</span>
+                                    <span class="admin-badge" v-if="config.core.logging?.delete_old_logs && config.core.logging?.max_log_age_days">(DELETE AFTER: {{ config.core.logging.max_log_age_days }} DAYS)</span>
+                                    <span class="admin-badge" v-if="appPaths?.logs_dir">LOG PATH: {{ appPaths.logs_dir }}</span>
                                 </div>
                             </div>
-                        </div>
-                    </div>
 
+                            <div v-if="isCoreSubsectionExpanded('logging')" class="item-content">
+                                <div class="form-grid compact">
+                                    <div class="form-field full-width">
+                                        <label>
+                                            <input v-model="config.core.logging.log_rotation_enabled" type="checkbox" />
+                                            Enable Log Rotation
+                                            <span class="help-icon" data-tooltip="Master toggle for log rotation settings. When disabled, logs will grow indefinitely.">?</span>
+                                        </label>
+                                    </div>
 
-                    <!-- Logging Settings -->
-                    <div class="binding-item">
-                        <div class="item-header compact" @click="toggleCoreSubsection('logging')">
-                            <div class="header-left">
-                                <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('logging') }">▶</span>
-                                <span class="hierarchy-indicator">🧾</span>
-                                <h4>Logging</h4>
-                                <span v-if="config.core.logging?.log_rotation_enabled" class="default-badge">ROTATION ENABLED</span>
-                                <span v-else class="admin-badge">ROTATION DISABLED</span>
-                                <span class="admin-badge" v-if="config.core.logging?.rotate_by_time && config.core.logging?.log_time_rotation_type">(TIME INTERVAL: {{ config.core.logging.log_time_rotation_type }})</span>
-                                <span class="admin-badge" v-if="config.core.logging?.rotate_by_size && config.core.logging?.max_log_file_size_mb">(ROTATE BY SIZE: {{ config.core.logging.max_log_file_size_mb }} MB)</span>
-                                <span class="admin-badge" v-if="config.core.logging?.delete_old_logs && config.core.logging?.max_log_age_days">(DELETE AFTER: {{ config.core.logging.max_log_age_days }} DAYS)</span>
-                                <span class="admin-badge" v-if="appPaths?.logs_dir">LOG PATH: {{ appPaths.logs_dir }}</span>
-                            </div>
-                        </div>
+                                    <hr />
 
-                        <div v-if="isCoreSubsectionExpanded('logging')" class="item-content">
-                            <div class="form-grid compact">
-                                <div class="form-field full-width">
-                                    <label>
-                                        <input v-model="config.core.logging.log_rotation_enabled" type="checkbox" />
-                                        Enable Log Rotation
-                                        <span class="help-icon" data-tooltip="Master toggle for log rotation settings. When disabled, logs will grow indefinitely.">?</span>
-                                    </label>
-                                </div>
+                                    <div class="form-field">
+                                        <label>
+                                            <input v-model="config.core.logging.rotate_by_size" type="checkbox" />
+                                            Rotate By Size
+                                            <span class="help-icon" data-tooltip="Rotate logs when they reach the maximum size.">?</span>
+                                        </label>
+                                    </div>
+                                    <div class="form-field">
+                                        <label>Max Log File Size (MB) <span class="help-icon" data-tooltip="Maximum log file size before rotation occurs (in MB).">?</span></label>
+                                        <input v-model.number="config.core.logging.max_log_file_size_mb" type="number" min="1" />
+                                    </div>
 
-                                <hr />
+                                    <hr />
 
-                                <div class="form-field">
-                                    <label>
-                                        <input v-model="config.core.logging.rotate_by_size" type="checkbox" />
-                                        Rotate By Size
-                                        <span class="help-icon" data-tooltip="Rotate logs when they reach the maximum size.">?</span>
-                                    </label>
-                                </div>
-                                <div class="form-field">
-                                    <label>Max Log File Size (MB) <span class="help-icon" data-tooltip="Maximum log file size before rotation occurs (in MB).">?</span></label>
-                                    <input v-model.number="config.core.logging.max_log_file_size_mb" type="number" min="1" />
-                                </div>
+                                    <div class="form-field">
+                                        <label>
+                                            <input v-model="config.core.logging.rotate_by_time" type="checkbox" />
+                                            Rotate By Time
+                                            <span class="help-icon" data-tooltip="Rotate logs on a fixed time schedule.">?</span>
+                                        </label>
+                                    </div>
+                                    <div class="form-field">
+                                        <label>Rotation Interval <span class="help-icon" data-tooltip="Frequency for time-based log rotation.">?</span></label>
+                                        <select v-model="config.core.logging.log_time_rotation_type">
+                                            <option value="daily">Daily</option>
+                                            <option value="weekly">Weekly</option>
+                                            <option value="monthly">Monthly</option>
+                                        </select>
+                                    </div>
 
-                                <hr />
+                                    <hr />
 
-                                <div class="form-field">
-                                    <label>
-                                        <input v-model="config.core.logging.rotate_by_time" type="checkbox" />
-                                        Rotate By Time
-                                        <span class="help-icon" data-tooltip="Rotate logs on a fixed time schedule.">?</span>
-                                    </label>
-                                </div>
-                                <div class="form-field">
-                                    <label>Rotation Interval <span class="help-icon" data-tooltip="Frequency for time-based log rotation.">?</span></label>
-                                    <select v-model="config.core.logging.log_time_rotation_type">
-                                        <option value="daily">Daily</option>
-                                        <option value="weekly">Weekly</option>
-                                        <option value="monthly">Monthly</option>
-                                    </select>
-                                </div>
-
-                                <hr />
-
-                                <div class="form-field">
-                                    <label>
-                                        <input v-model="config.core.logging.delete_old_logs" type="checkbox" />
-                                        Delete Old Logs
-                                        <span class="help-icon" data-tooltip="Automatically delete logs older than the configured maximum age.">?</span>
-                                    </label>
-                                </div>
-                                <div class="form-field">
-                                    <label>Max Log Age (days) <span class="help-icon" data-tooltip="Maximum age of logs before deletion (in days).">?</span></label>
-                                    <input v-model.number="config.core.logging.max_log_age_days" type="number" min="1" />
+                                    <div class="form-field">
+                                        <label>
+                                            <input v-model="config.core.logging.delete_old_logs" type="checkbox" />
+                                            Delete Old Logs
+                                            <span class="help-icon" data-tooltip="Automatically delete logs older than the configured maximum age.">?</span>
+                                        </label>
+                                    </div>
+                                    <div class="form-field">
+                                        <label>Max Log Age (days) <span class="help-icon" data-tooltip="Maximum age of logs before deletion (in days).">?</span></label>
+                                        <input v-model.number="config.core.logging.max_log_age_days" type="number" min="1" />
+                                    </div>
                                 </div>
                             </div>
                         </div>
                     </div>
                 </div>
-            </div>
             </div>
         </div>
-
     </div>
 </template>
 
@@ -1964,7 +1978,6 @@ hr {
     transform: translateY(-1px);
     box-shadow: 0 4px 8px rgba(245, 158, 11, 0.3);
 }
-
 
 .close-button {
     padding: 0.75rem 1.5rem;
@@ -2745,7 +2758,7 @@ hr {
 .processors-section,
 .tls-settings-section,
 .logging-settings-section,
-.configuration-sections {
+.features-section {
     margin: 1rem 1rem;
     padding: 5px;
     background: #f8fafc;
@@ -2758,6 +2771,37 @@ hr {
     gap: 0.5rem;
     margin: 0 0 0 20px;
     flex-wrap: wrap;
+}
+
+.features-section > .subsection-header {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.features-toolbar {
+    align-items: center;
+    min-width: 0;
+}
+
+.feature-badge {
+    padding: 0.275rem 0.55rem;
+    border-radius: 6px;
+    background: #d1fae5;
+    color: #065f46;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
 }
 
 .processor-item {
