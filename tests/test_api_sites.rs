@@ -31,7 +31,8 @@ async fn site_crud_and_round_trip() {
     let mut updated = created.payload.clone();
     updated["hostnames"] = json!([" EXAMPLE.ORG "]);
     updated["canonical_host"] = json!("EXAMPLE.ORG");
-    updated["extra_headers"] = json!([{"key":"X-Example", "value":"O'Reilly=ok"}]);
+    updated["header_config"] = json!({"extra_headers": [{"key":"X-Example", "value":"O'Reilly=ok"}]});
+    updated["rewrite_config"] = json!({"rewrite_functions": ["OnlyWebRootIndexForSubdirs"]});
     updated["tls_cert_content"] = json!("certificate's content");
     updated["file_cache_config"]["cache_item_size"] = json!(37);
     updated["http_caching_config"] = serde_json::Value::Null;
@@ -116,13 +117,13 @@ async fn sites_reject_invalid_requests_and_unknown_ids() {
         invalid["hostnames"] = json!(["one.example,two.example"]);
         assert_eq!(client.request(method, SITES, Some(&invalid)).await.status, 400);
         invalid = created.payload.clone();
-        invalid["extra_headers"] = json!([{"key":"X-Test", "value":"one,two"}]);
+        invalid["header_config"] = json!({"extra_headers": [{"key":"X-Test", "value":"one,two"}]});
         assert_eq!(client.request(method, SITES, Some(&invalid)).await.status, 400);
         invalid = created.payload.clone();
         invalid["request_handlers"] = json!([" "]);
         assert_eq!(client.request(method, SITES, Some(&invalid)).await.status, 400);
         invalid = created.payload.clone();
-        invalid["extra_headers"] = json!([{"key":"Bad=Key", "value":"value"}]);
+        invalid["header_config"] = json!({"extra_headers": [{"key":"Bad=Key", "value":"value"}]});
         assert_eq!(client.request(method, SITES, Some(&invalid)).await.status, 400);
         invalid = created.payload.clone();
         invalid["file_cache_config"]["cache_item_size"] = json!(0);

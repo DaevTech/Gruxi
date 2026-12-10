@@ -90,4 +90,23 @@ mod tests {
         assert!(disabled.short_caches_config.is_none());
         assert!(disabled.access_log_config.is_none());
     }
+
+    #[tokio::test]
+    async fn site_payload_handles_rewrite_and_header_features() {
+        let mut value = serde_json::to_value(Site::new()).unwrap();
+        value.as_object_mut().unwrap().remove("rewrite_config");
+        value.as_object_mut().unwrap().remove("header_config");
+        let site = read_site(&mut request(&value)).await.ok().unwrap();
+        assert!(site.rewrite_config.is_none());
+        assert!(site.header_config.is_none());
+
+        value["rewrite_config"] = serde_json::json!({"rewrite_functions": [" OnlyWebRootIndexForSubdirs "]});
+        value["header_config"] = serde_json::json!({"extra_headers": [{"key": " X-Test ", "value": " value "}]});
+        let site = read_site(&mut request(&value)).await.ok().unwrap();
+        let saved = serde_json::to_value(&site).unwrap();
+        assert_eq!(saved["rewrite_config"], serde_json::json!({"rewrite_functions": ["OnlyWebRootIndexForSubdirs"]}));
+        assert_eq!(saved["header_config"], serde_json::json!({"extra_headers": [{"key": "X-Test", "value": "value"}]}));
+        value["rewrite_config"]["rewrite_functions"] = serde_json::json!(["unknown"]);
+        assert!(read_site(&mut request(&value)).await.is_err());
+    }
 }

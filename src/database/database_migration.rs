@@ -18,6 +18,7 @@ const MIGRATIONS: &[Migration] = &[
     (12, 13, migrate_db_12_to_13),
     (13, 14, migrate_db_13_to_14),
     (14, 15, migrate_db_14_to_15),
+    (15, 16, migrate_db_15_to_16),
 ];
 
 pub fn migrate_database() -> i32 {
@@ -194,6 +195,12 @@ fn migrate_db_14_to_15(connection: &Connection) -> Result<(), sqlite::Error> {
     connection.execute("ALTER TABLE sites DROP COLUMN access_log_file;")?;
     connection.execute("ALTER TABLE sites RENAME COLUMN access_log_path TO access_log_file;")
 }
+
+fn migrate_db_15_to_16(connection: &Connection) -> Result<(), sqlite::Error> {
+    connection.execute("ALTER TABLE sites ADD COLUMN rewrite_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(rewrite_is_enabled IN (0, 1));")?;
+    connection.execute("ALTER TABLE sites ADD COLUMN header_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(header_is_enabled IN (0, 1));")?;
+    connection.execute("UPDATE sites SET rewrite_is_enabled = (rewrite_functions != ''), header_is_enabled = (extra_headers != '');")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,7 +216,7 @@ mod tests {
             .execute("CREATE TABLE php_processors (id TEXT); CREATE TABLE php_cgi_handlers (id TEXT, request_timeout INTEGER);")
             .unwrap();
         connection
-            .execute("CREATE TABLE sites (id TEXT PRIMARY KEY, tls_cert_path TEXT, tls_key_path TEXT, access_log_enabled BOOLEAN NOT NULL DEFAULT 0, access_log_file TEXT NOT NULL DEFAULT ''); CREATE TABLE bindings (id TEXT, is_admin BOOLEAN);")
+            .execute("CREATE TABLE sites (id TEXT PRIMARY KEY, tls_cert_path TEXT, tls_key_path TEXT, rewrite_functions TEXT NOT NULL DEFAULT '', extra_headers TEXT NOT NULL DEFAULT '', access_log_enabled BOOLEAN NOT NULL DEFAULT 0, access_log_file TEXT NOT NULL DEFAULT ''); CREATE TABLE bindings (id TEXT, is_admin BOOLEAN);")
             .unwrap();
         connection
             .execute(
@@ -219,11 +226,11 @@ mod tests {
             .unwrap();
         connection.execute("INSERT INTO sites (id, tls_cert_path, tls_key_path) VALUES ('site-1', './certs/site.pem', 'certs/key.pem');").unwrap();
 
-        assert_eq!(apply_migrations(&connection, 2), 15);
+        assert_eq!(apply_migrations(&connection, 2), 16);
 
         let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
         assert_eq!(version.next().unwrap(), sqlite::State::Row);
-        assert_eq!(version.read::<String, _>(0).unwrap(), "15");
+        assert_eq!(version.read::<String, _>(0).unwrap(), "16");
         let mut settings = connection.prepare("SELECT setting_key, setting_value FROM server_settings").unwrap();
         assert_eq!(settings.next().unwrap(), sqlite::State::Row);
         assert_eq!(settings.read::<String, _>(0).unwrap(), "max_body_size");
@@ -246,8 +253,34 @@ mod tests {
     fn migrations_leave_unmatched_versions_unchanged() {
         let connection = sqlite::open(":memory:").unwrap();
         assert_eq!(apply_migrations(&connection, 1), 1);
-        assert_eq!(apply_migrations(&connection, 15), 15);
         assert_eq!(apply_migrations(&connection, 16), 16);
+        assert_eq!(apply_migrations(&connection, 17), 17);
+    }
+
+    #[test]
+    fn migration_enables_features_with_existing_data() {
+        let connection = sqlite::open(":memory:").unwrap();
+        connection.execute(
+            "CREATE TABLE gruxi (gruxi_key TEXT, gruxi_value TEXT);
+             INSERT INTO gruxi VALUES ('schema_version', '15');
+             CREATE TABLE sites (id TEXT PRIMARY KEY, rewrite_functions TEXT NOT NULL, extra_headers TEXT NOT NULL);
+             INSERT INTO sites VALUES ('both', 'OnlyWebRootIndexForSubdirs', 'X-Test=value'), ('empty', '', ''), ('header', '', 'X-Test=value');"
+        ).unwrap();
+        migrate_db_helper(&connection, 15, 16, migrate_db_15_to_16).unwrap();
+        let mut rows = connection.prepare("SELECT id, rewrite_functions, extra_headers, rewrite_is_enabled, header_is_enabled FROM sites ORDER BY id").unwrap();
+        for (id, rewrite, header, rewrite_enabled, header_enabled) in [
+            ("both", "OnlyWebRootIndexForSubdirs", "X-Test=value", 1, 1),
+            ("empty", "", "", 0, 0),
+            ("header", "", "X-Test=value", 0, 1),
+        ] {
+            assert_eq!(rows.next().unwrap(), sqlite::State::Row);
+            assert_eq!(rows.read::<String, _>(0).unwrap(), id);
+            assert_eq!(rows.read::<String, _>(1).unwrap(), rewrite);
+            assert_eq!(rows.read::<String, _>(2).unwrap(), header);
+            assert_eq!(rows.read::<i64, _>(3).unwrap(), rewrite_enabled);
+            assert_eq!(rows.read::<i64, _>(4).unwrap(), header_enabled);
+        }
+        assert_eq!(rows.next().unwrap(), sqlite::State::Done);
     }
 
     #[test]

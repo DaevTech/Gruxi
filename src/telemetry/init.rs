@@ -33,8 +33,6 @@ pub fn get_telemetry_site(admin_portal: &AdminPortal) -> Site {
         tls_key_path,
         tls_key_content: "".to_string(),
         request_handlers: vec![],
-        rewrite_functions: vec![],
-        extra_headers: vec![],
         access_log_config: Some(AccessLogConfig { file_path: "telemetry_access.log".to_string() }),
         force_tls: false,
         force_tls_port: 8001,

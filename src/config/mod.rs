@@ -15,3 +15,5 @@ pub mod short_caches;
 pub mod access_log;
 pub mod logging;
 pub mod telemetry;
+pub mod rewrite;
+pub mod header;

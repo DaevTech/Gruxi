@@ -23,9 +23,6 @@ const props = defineProps({
 // Define emits
 const emit = defineEmits(['close']);
 
-// Available rewrite function options
-const rewriteFunctionOptions = ['OnlyWebRootIndexForSubdirs'];
-
 // State
 const isLoading = ref(false);
 const isSaving = ref(false);
@@ -383,9 +380,9 @@ const addSite = () => {
         tls_key_path: '',
         tls_key_content: '',
         tls_automatic_enabled: false,
-        rewrite_functions: [],
         request_handlers: [],
-        extra_headers: [],
+        rewrite_config: null,
+        header_config: null,
         access_log_config: null,
         force_tls: false,
         force_tls_port: 443,
@@ -418,6 +415,18 @@ const addSiteHttpCaching = (site) => {
     site.http_caching_config = {};
     expandedItems.siteSubsections[`${site.id}-configuration`] = true;
     expandedItems.siteSubsections[`${site.id}-http-caching`] = true;
+};
+
+const addSiteRewrite = (site) => {
+    site.rewrite_config = { rewrite_functions: [] };
+    expandedItems.siteSubsections[`${site.id}-features`] = true;
+    expandedItems.siteSubsections[`${site.id}-rewrite`] = true;
+};
+
+const addSiteHeaders = (site) => {
+    site.header_config = { extra_headers: [] };
+    expandedItems.siteSubsections[`${site.id}-features`] = true;
+    expandedItems.siteSubsections[`${site.id}-headers`] = true;
 };
 
 const addSiteShortCaches = (site) => {
@@ -479,33 +488,12 @@ const removePhpCgiHandler = (index) => {
 // ========== Core -> Server Settings ==========
 
 // Extra headers helpers
-const addExtraHeader = (siteIndex) => {
-    if (config.value.sites && config.value.sites[siteIndex]) {
-        if (!config.value.sites[siteIndex].extra_headers) {
-            config.value.sites[siteIndex].extra_headers = [];
-        }
-        config.value.sites[siteIndex].extra_headers.push({ key: 'X-Header', value: 'value' });
-    }
+const addExtraHeader = (site) => {
+    site.header_config.extra_headers.push({ key: 'X-Header', value: 'value' });
 };
 
-const removeExtraHeader = (siteIndex, headerIndex) => {
-    if (config.value.sites && config.value.sites[siteIndex] && config.value.sites[siteIndex].extra_headers && config.value.sites[siteIndex].extra_headers.length > headerIndex) {
-        config.value.sites[siteIndex].extra_headers.splice(headerIndex, 1);
-    }
-};
-
-// Add rewrite function to site
-const addRewriteFunction = (siteIndex) => {
-    if (config.value.sites && config.value.sites[siteIndex]) {
-        config.value.sites[siteIndex].rewrite_functions.push('OnlyWebRootIndexForSubdirs');
-    }
-};
-
-// Remove rewrite function from site
-const removeRewriteFunction = (siteIndex, functionIndex) => {
-    if (config.value.sites && config.value.sites[siteIndex] && config.value.sites[siteIndex].rewrite_functions.length > functionIndex) {
-        config.value.sites[siteIndex].rewrite_functions.splice(functionIndex, 1);
-    }
+const removeExtraHeader = (site, headerIndex) => {
+    site.header_config.extra_headers.splice(headerIndex, 1);
 };
 
 // Get available bindings for site association
@@ -870,7 +858,7 @@ onMounted(() => {
                                     <div class="subsection-header compact" @click="toggleSiteSubsection(siteIndex, 'requestProcessing')">
                                         <div class="header-left">
                                             <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(siteIndex, 'requestProcessing') }">▶</span>
-                                            <h5 class="subsection-title">Hostnames, Headers & Rewrites</h5>
+                                            <h5 class="subsection-title">Hostnames</h5>
                                         </div>
                                     </div>
 
@@ -894,46 +882,6 @@ onMounted(() => {
                                                 <input v-model="site.canonical_host" type="text" placeholder="e.g. www.example.com" class="max500" />
                                             </div>
 
-                                            <div class="two-column-layout">
-                                                <div class="list-field compact half-width">
-                                                    <!-- Rewrite Functions -->
-                                                    <div class="form-field">
-                                                        <label>
-                                                            Rewrite Functions - Pre-defined request rewrites
-                                                            <span class="help-icon" data-tooltip="Select a pre-defined function to rewrite requests. See documentation for more details and which to choose.">?</span>
-                                                        </label>
-                                                        <div class="doc-link">
-                                                            <a href="https://gruxi.org/docs/configuration/sites/#rewrite-functions" target="_blank">Documentation on rewrite functions</a>
-                                                        </div>
-                                                        <div class="list-items">
-                                                            <div v-for="(func, funcIndex) in site.rewrite_functions" :key="funcIndex" class="list-item">
-                                                                <select v-model="site.rewrite_functions[funcIndex]" class="rewrite-select">
-                                                                    <option value="">-- Select Function --</option>
-                                                                    <option v-for="option in rewriteFunctionOptions" :key="option" :value="option">
-                                                                        {{ option }}
-                                                                    </option>
-                                                                </select>
-                                                                <button @click="removeRewriteFunction(siteIndex, funcIndex)" class="remove-item-button">×</button>
-                                                            </div>
-                                                            <button @click="addRewriteFunction(siteIndex)" class="add-item-button">+ Add Function</button>
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                                <div class="list-field compact half-width">
-                                                    <!-- Extra Headers -->
-                                                    <div class="form-field">
-                                                        <label>Extra HTTP Headers</label>
-                                                        <div class="list-items">
-                                                            <div v-for="(hdr, hdrIndex) in site.extra_headers || []" :key="hdrIndex" class="list-item key-value">
-                                                                <input v-model="site.extra_headers[hdrIndex].key" type="text" placeholder="Header Key" class="key-input" />
-                                                                <input v-model="site.extra_headers[hdrIndex].value" type="text" placeholder="Header Value" class="value-input" />
-                                                                <button @click="removeExtraHeader(siteIndex, hdrIndex)" class="remove-item-button">×</button>
-                                                            </div>
-                                                            <button @click="addExtraHeader(siteIndex)" class="add-item-button">+ Add Header</button>
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                            </div>
                                         </div>
                                     </div>
                                 </div>
@@ -1264,14 +1212,66 @@ onMounted(() => {
                                             <span v-if="site.file_cache_config" class="feature-badge"><span aria-hidden="true">📁</span> File Cache <span class="visually-hidden">enabled</span></span>
                                             <span v-if="site.http_caching_config" class="feature-badge"><span aria-hidden="true">🌐</span> HTTP Caching <span class="visually-hidden">enabled</span></span>
                                             <span v-if="site.short_caches_config" class="feature-badge"><span aria-hidden="true">⏱️</span> Short Caches <span class="visually-hidden">enabled</span></span>
+                                            <span v-if="site.rewrite_config" class="feature-badge">Rewrite <span class="visually-hidden">enabled</span></span>
+                                            <span v-if="site.header_config" class="feature-badge">Headers <span class="visually-hidden">enabled</span></span>
                                             <button v-if="!site.access_log_config" @click.stop="addSiteAccessLog(site)" class="add-button small">+ Access Log</button>
                                             <button v-if="!site.file_cache_config" @click.stop="addSiteFileCache(site)" class="add-button small">+ File Cache</button>
                                             <button v-if="!site.http_caching_config" @click.stop="addSiteHttpCaching(site)" class="add-button small">+ HTTP Caching</button>
                                             <button v-if="!site.short_caches_config" @click.stop="addSiteShortCaches(site)" class="add-button small">+ Short Caches</button>
+                                            <button v-if="!site.rewrite_config" @click.stop="addSiteRewrite(site)" class="add-button small">+ Rewrite</button>
+                                            <button v-if="!site.header_config" @click.stop="addSiteHeaders(site)" class="add-button small">+ Headers</button>
                                         </div>
                                     </div>
 
                                     <div v-if="isSiteSubsectionExpanded(site.id, 'features')">
+                                        <div v-if="site.rewrite_config" class="processor-item">
+                                            <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'rewrite')">
+                                                <div class="header-left">
+                                                    <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'rewrite') }">▶</span>
+                                                    <h6>Rewrite</h6>
+                                                    <span class="default-badge">ENABLED</span>
+                                                </div>
+                                                <button @click.stop="site.rewrite_config = null" class="remove-button compact small">Remove</button>
+                                            </div>
+                                            <div v-if="isSiteSubsectionExpanded(site.id, 'rewrite')" class="item-content">
+                                                <div class="form-field feature-list">
+                                                    <label>Rewrite Requests
+                                                        <span class="help-icon" data-tooltip="Choose how to rewrite requests. See documentation for more details.">?</span>
+                                                    </label>
+                                                    <div class="doc-link">
+                                                        <a href="https://gruxi.org/docs/configuration/sites/rewrites/" target="_blank">Documentation on rewrite requests</a>
+                                                    </div>
+                                                    <label>
+                                                        <input v-model="site.rewrite_config.rewrite_functions" type="checkbox" value="OnlyWebRootIndexForSubdirs" />
+                                                        Rewrite requests to the index file in the web root
+                                                    </label>
+                                                    <small>Checks whether the request targets an existing file. If it does, Gruxi serves the file. Otherwise, it rewrites the request to the index file in the web root. Required for many CMS, like WordPress, Laravel, and others.</small>
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div v-if="site.header_config" class="processor-item">
+                                            <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'headers')">
+                                                <div class="header-left">
+                                                    <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'headers') }">▶</span>
+                                                    <h6>Headers</h6>
+                                                    <span class="default-badge">ENABLED</span>
+                                                </div>
+                                                <button @click.stop="site.header_config = null" class="remove-button compact small">Remove</button>
+                                            </div>
+                                            <div v-if="isSiteSubsectionExpanded(site.id, 'headers')" class="item-content">
+                                                <div class="form-field feature-list">
+                                                    <label>Add extra HTTP headers to responses</label>
+                                                    <div class="list-items">
+                                                        <div v-for="(hdr, hdrIndex) in site.header_config.extra_headers" :key="hdrIndex" class="list-item key-value">
+                                                            <input v-model="hdr.key" type="text" placeholder="Header Key" class="key-input" />
+                                                            <input v-model="hdr.value" type="text" placeholder="Header Value" class="value-input" />
+                                                            <button @click="removeExtraHeader(site, hdrIndex)" class="remove-item-button">×</button>
+                                                        </div>
+                                                        <button @click="addExtraHeader(site)" class="add-item-button">+ Add Header</button>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
                                         <div v-if="site.access_log_config" class="processor-item">
                                             <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'access-log')">
                                                 <div class="header-left">
@@ -1832,6 +1832,21 @@ hr {
     gap: 1rem;
     width: fit-content;
     min-width: 600px;
+}
+
+.feature-list {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 600px;
+    padding: 0 1rem;
+}
+
+.feature-list .list-item.key-value {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+}
+
+.feature-list .list-item input {
+    min-width: 0;
 }
 
 .form-field.checkbox-grid.compact {
@@ -3229,22 +3244,6 @@ hr {
 }
 
 .handler-select:focus {
-    outline: none;
-    border-color: #667eea;
-    box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
-}
-
-.rewrite-select {
-    flex: 1;
-    padding: 0.45rem;
-    border: 2px solid #e5e7eb;
-    border-radius: 6px;
-    font-size: 0.875rem;
-    background: white;
-    transition: all 0.2s ease;
-}
-
-.rewrite-select:focus {
     outline: none;
     border-color: #667eea;
     box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);

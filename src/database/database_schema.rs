@@ -131,7 +131,9 @@ fn get_init_sql() -> Vec<String> {
         file_cache_cache_item_size INTEGER NOT NULL DEFAULT 1000 CHECK(typeof(file_cache_cache_item_size) = 'integer' AND file_cache_cache_item_size > 0),
         file_cache_max_size_per_file INTEGER NOT NULL DEFAULT 1048576 CHECK(typeof(file_cache_max_size_per_file) = 'integer' AND file_cache_max_size_per_file > 0),
         file_cache_max_item_lifetime INTEGER NOT NULL DEFAULT 60 CHECK(typeof(file_cache_max_item_lifetime) = 'integer' AND file_cache_max_item_lifetime > 0),
-        http_caching_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(http_caching_is_enabled IN (0, 1))
+        http_caching_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(http_caching_is_enabled IN (0, 1)),
+        rewrite_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(rewrite_is_enabled IN (0, 1)),
+        header_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(header_is_enabled IN (0, 1))
     );"
         .to_string(),
         // Junction table for many-to-many relationship between bindings and sites

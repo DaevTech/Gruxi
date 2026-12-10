@@ -1,11 +1,12 @@
-use crate::config::binding::{DEFAULT_BINDING_ID, DEFAULT_TLS_BINDING_ID};
 use crate::config::access_log::AccessLogConfig;
-use std::sync::Arc;
+use crate::config::binding::{DEFAULT_BINDING_ID, DEFAULT_TLS_BINDING_ID};
 use crate::config::binding_site_relation::BindingSiteRelationship;
 use crate::config::file_cache::FileCache;
 use crate::config::gzip::Gzip;
+use crate::config::header::HeaderConfig;
 use crate::config::http_caching::HttpCaching;
 use crate::config::request_handler::{Processor, RequestHandler};
+use crate::config::rewrite::RewriteConfig;
 use crate::config::short_caches::ShortCaches;
 use crate::core::database_connection::get_database_connection;
 use crate::database::data::site_db::{delete_site_handlers, load_sites_from_db, save_site_handlers, save_site_to_db};
@@ -20,13 +21,8 @@ use crate::http::request_handlers::processors::static_files_processor::StaticFil
 use crate::logging::access_logging::get_access_logging;
 use serde::{Deserialize, Serialize};
 use sqlite::Connection;
+use std::sync::Arc;
 use uuid::Uuid;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct HeaderKV {
-    pub key: String,
-    pub value: String,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[allow(unused)]
@@ -44,21 +40,19 @@ pub struct Site {
     // TLS private key path or actual content
     pub tls_key_path: String,
     pub tls_key_content: String,
-    // Rewrite functions to apply
-    pub rewrite_functions: Vec<String>, // List of rewrite functions to apply
     // List of request handelers (and therefore processors) to use, in order of priority
     pub request_handlers: Vec<RequestHandler>,
-    #[serde(default)]
-    pub extra_headers: Vec<HeaderKV>,
     // Enforce TLS
     pub force_tls: bool,
     pub force_tls_port: u16,
 
-    // Configuration elements
+    // Features
     pub access_log_config: Option<AccessLogConfig>,
     pub short_caches_config: Option<ShortCaches>,
     pub file_cache_config: Option<FileCache>,
     pub http_caching_config: Option<HttpCaching>,
+    pub rewrite_config: Option<RewriteConfig>,
+    pub header_config: Option<HeaderConfig>,
     // Derived structures, started based on the configuration
     #[serde(skip)]
     pub file_cache: Arc<FileReaderCache>,
@@ -86,8 +80,8 @@ impl Site {
             tls_key_path: String::new(),
             tls_key_content: String::new(),
             request_handlers: Vec::new(),
-            rewrite_functions: Vec::new(),
-            extra_headers: Vec::new(),
+            rewrite_config: None,
+            header_config: None,
             access_log_config: None,
             force_tls: false,
             force_tls_port: 443,
@@ -113,7 +107,9 @@ impl Site {
 
         // Initialize the access logging (resolve path and notify the access log system)
         if let Some(access_log) = &self.access_log_config {
-            if !access_log.file_path.is_empty() && let Err(err) = get_access_logging().update_site_log_path(&self.id, &access_log.file_path) {
+            if !access_log.file_path.is_empty()
+                && let Err(err) = get_access_logging().update_site_log_path(&self.id, &access_log.file_path)
+            {
                 error!("Failed to initialize access log for site {}: {:?}", self.id, err);
             }
         }
@@ -143,8 +139,10 @@ impl Site {
         }
 
         // Trim whitespace from rewrite functions
-        for func in &mut self.rewrite_functions {
-            *func = func.trim().to_string();
+        if let Some(config) = &mut self.rewrite_config {
+            for func in &mut config.rewrite_functions {
+                *func = func.trim().to_string();
+            }
         }
 
         for handler in &mut self.request_handlers {
@@ -152,9 +150,11 @@ impl Site {
         }
 
         // Trim whitespace from extra headers
-        for kv in &mut self.extra_headers {
-            kv.key = kv.key.trim().to_string();
-            kv.value = kv.value.trim().to_string();
+        if let Some(config) = &mut self.header_config {
+            for kv in &mut config.extra_headers {
+                kv.key = kv.key.trim().to_string();
+                kv.value = kv.value.trim().to_string();
+            }
         }
 
         // Trim whitespace from canonical host and make it lowercase for consistent matching
@@ -164,6 +164,8 @@ impl Site {
 
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        let rewrite_functions = self.rewrite_config.as_ref().map_or(&[][..], |config| config.rewrite_functions.as_slice());
+        let extra_headers = self.header_config.as_ref().map_or(&[][..], |config| config.extra_headers.as_slice());
         if let Some(access_log) = &self.access_log_config {
             if let Err(log_errors) = access_log.validate() {
                 errors.extend(log_errors);
@@ -189,7 +191,7 @@ impl Site {
             errors.push("Invalid site id".to_string());
         }
 
-        if self.hostnames.iter().chain(&self.rewrite_functions).any(|value| value.trim().is_empty() || value.contains(',')) {
+        if self.hostnames.iter().chain(rewrite_functions).any(|value| value.trim().is_empty() || value.contains(',')) {
             errors.push("Site lists cannot contain empty values or commas".to_string());
         }
 
@@ -206,7 +208,7 @@ impl Site {
                 errors.extend(handler_errors.into_iter().map(|error| format!("Request handler '{}': {}", handler.name, error)));
             }
         }
-        if self.extra_headers.iter().any(|header| header.key.contains([',', '=']) || header.value.contains(',')) {
+        if extra_headers.iter().any(|header| header.key.contains([',', '=']) || header.value.contains(',')) {
             errors.push("Extra header keys cannot contain commas or equals signs, and values cannot contain commas".to_string());
         }
 
@@ -224,7 +226,7 @@ impl Site {
         }
 
         // Validate the rewrite functions
-        for (func_idx, func) in self.rewrite_functions.iter().enumerate() {
+        for (func_idx, func) in rewrite_functions.iter().enumerate() {
             if func.trim().is_empty() {
                 errors.push(format!("Rewrite function {} cannot be empty", func_idx + 1));
             }
@@ -232,7 +234,7 @@ impl Site {
 
         // Validate the rewrite functions are unique
         let mut unique_funcs = std::collections::HashSet::new();
-        for func in &self.rewrite_functions {
+        for func in rewrite_functions {
             if !unique_funcs.insert(func) {
                 errors.push(format!("Duplicate rewrite function found: '{}'", func));
             }
@@ -240,7 +242,7 @@ impl Site {
 
         // Rewrite functions values must be within the known list
         let known_rewrite_functions: Vec<&str> = REWRITE_FUNCTIONS.to_vec();
-        for func in &self.rewrite_functions {
+        for func in rewrite_functions {
             if !known_rewrite_functions.contains(&func.as_str()) {
                 errors.push(format!("Unknown rewrite function: '{}'", func));
             }
@@ -257,7 +259,7 @@ impl Site {
         }
 
         // Validate extra headers (optional but keys/values must be non-empty when present)
-        for (idx, kv) in self.extra_headers.iter().enumerate() {
+        for (idx, kv) in extra_headers.iter().enumerate() {
             if kv.key.trim().is_empty() {
                 errors.push(format!("Extra header {} key cannot be empty", idx + 1));
             }
@@ -287,7 +289,7 @@ impl Site {
     }
 
     pub fn has_rewrite_function(&self, func_name: &str) -> bool {
-        self.rewrite_functions.iter().any(|f| f == func_name)
+        self.rewrite_config.as_ref().is_some_and(|config| config.rewrite_functions.iter().any(|f| f == func_name))
     }
 
     pub fn exists(connection: &Connection, id: &str) -> Result<bool, GruxiError> {
@@ -460,386 +462,473 @@ fn site_transaction(connection: &Connection, operation: impl FnOnce() -> Result<
     Ok(())
 }
 
-#[test]
-fn test_site_persistence_existence_and_conflicts() {
-    let connection = sqlite::open(":memory:").unwrap();
-    for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
-        connection.execute(sql).unwrap();
-    }
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
 
-    let mut site = Site::new();
-    site.id = "quoted'id".to_string();
-    assert!(!Site::exists(&connection, &site.id).unwrap());
-    assert!(matches!(
-        site.save_in_connection(&connection, false),
-        Err(GruxiError {
-            kind: GruxiErrorKind::Site(SiteError::NotFound),
-            ..
-        })
-    ));
-    site.save_in_connection(&connection, true).unwrap();
-    assert!(Site::exists(&connection, &site.id).unwrap());
-    assert!(matches!(
-        site.save_in_connection(&connection, true),
-        Err(GruxiError {
-            kind: GruxiErrorKind::Site(SiteError::Conflict),
-            ..
-        })
-    ));
-    site.hostnames = vec!["changed.example".to_string()];
-    site.save_in_connection(&connection, false).unwrap();
-    assert_eq!(load_sites_from_db(&connection).unwrap()[0].hostnames, site.hostnames);
-    Site::delete(&connection, &site.id).unwrap();
-    assert!(!Site::exists(&connection, &site.id).unwrap());
-    assert!(matches!(
-        Site::delete(&connection, &site.id),
-        Err(GruxiError {
-            kind: GruxiErrorKind::Site(SiteError::NotFound),
-            ..
-        })
-    ));
-}
-
-#[test]
-fn site_caching_round_trips_and_deletes_with_site() {
-    let connection = sqlite::open(":memory:").unwrap();
-    connection.execute("PRAGMA foreign_keys=ON").unwrap();
-    for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
-        connection.execute(sql).unwrap();
-    }
-    let mut site = Site::new();
-    site.short_caches_config = Some(ShortCaches::new());
-    let mut file_cache = FileCache::new();
-    file_cache.cache_item_size = 27;
-    site.file_cache_config = Some(file_cache);
-    site.http_caching_config = Some(HttpCaching::new());
-    site.sanitize();
-    site.save_in_connection(&connection, true).unwrap();
-    let loaded = load_sites_from_db(&connection).unwrap().remove(0);
-
-    assert_eq!(loaded.file_cache_config.as_ref().unwrap().cache_item_size, 27);
-    assert!(loaded.http_caching_config.is_some());
-    assert!(loaded.short_caches_config.is_some());
-    connection.execute("CREATE TRIGGER reject_cache_update BEFORE UPDATE ON sites BEGIN SELECT RAISE(FAIL, 'test failure'); END").unwrap();
-    site.file_cache_config.as_mut().unwrap().cache_item_size = 100;
-    assert!(site.save_in_connection(&connection, false).is_err());
-    assert_eq!(load_sites_from_db(&connection).unwrap().remove(0).file_cache_config.unwrap().cache_item_size, 27);
-    connection.execute("DROP TRIGGER reject_cache_update").unwrap();
-    site.file_cache_config = None;
-    site.http_caching_config = None;
-    site.short_caches_config = None;
-    site.save_in_connection(&connection, false).unwrap();
-    let disabled = load_sites_from_db(&connection).unwrap().remove(0);
-    assert!(disabled.file_cache_config.is_none());
-    assert!(disabled.http_caching_config.is_none());
-    assert!(disabled.short_caches_config.is_none());
-    Site::delete(&connection, &site.id).unwrap();
-    assert!(load_sites_from_db(&connection).unwrap().is_empty());
-}
-
-#[test]
-fn site_access_log_round_trips_when_enabled_and_disabled() {
-    let connection = sqlite::open(":memory:").unwrap();
-    for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
-        connection.execute(sql).unwrap();
-    }
-    let mut site = Site::new();
-    site.save_in_connection(&connection, true).unwrap();
-    assert!(load_sites_from_db(&connection).unwrap().remove(0).access_log_config.is_none());
-    site.access_log_config = Some(AccessLogConfig { file_path: "site.log".to_string() });
-    site.save_in_connection(&connection, false).unwrap();
-    assert_eq!(load_sites_from_db(&connection).unwrap().remove(0).access_log_config, site.access_log_config);
-    site.access_log_config = None;
-    site.save_in_connection(&connection, false).unwrap();
-    assert!(load_sites_from_db(&connection).unwrap().remove(0).access_log_config.is_none());
-}
-
-#[tokio::test]
-async fn site_init_sets_access_log_path_when_enabled() {
-    let directory = std::env::temp_dir().join(format!("gruxi-site-log-{}", Uuid::new_v4()));
-    std::fs::create_dir(&directory).unwrap();
-    let first = directory.join("first.log");
-    let second = directory.join("second.log");
-    let mut site = Site::new();
-    site.init();
-    assert!(!first.exists());
-    site.access_log_config = Some(AccessLogConfig { file_path: first.to_string_lossy().into_owned() });
-    site.init();
-    assert!(first.is_file());
-    site.access_log_config.as_mut().unwrap().file_path = second.to_string_lossy().into_owned();
-    site.init();
-    assert!(second.is_file());
-    site.access_log_config = None;
-    site.init();
-    std::fs::remove_file(first).unwrap();
-    std::fs::remove_file(second).unwrap();
-    std::fs::remove_dir(directory).unwrap();
-}
-
-#[test]
-fn site_handlers_round_trip_and_save_atomically() {
-    use crate::config::request_handler::Processor;
-    use crate::http::request_handlers::processors::static_files_processor::StaticFileProcessor;
-
-    let connection = sqlite::open(":memory:").unwrap();
-    for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
-        connection.execute(sql).unwrap();
-    }
-    let make_handler = |name: &str| {
-        let mut handler = RequestHandler::new();
-        handler.name = name.to_string();
-        handler.processor = Processor::Static(StaticFileProcessor::new("./www-default".into(), vec!["index.html".into()]));
-        handler
+    use crate::{
+        config::{
+            access_log::AccessLogConfig,
+            file_cache::FileCache,
+            header::{HeaderConfig, HeaderKV},
+            http_caching::HttpCaching,
+            request_handler::RequestHandler,
+            rewrite::RewriteConfig,
+            short_caches::ShortCaches,
+            site::Site,
+        },
+        database::data::site_db::load_sites_from_db,
+        error::{
+            gruxi_error::GruxiError,
+            gruxi_error_enums::{GruxiErrorKind, SiteError},
+        },
     };
-    let mut site = Site::new();
-    site.request_handlers = vec![make_handler("first"), make_handler("second")];
-    site.save_in_connection(&connection, true).unwrap();
-    let loaded = load_sites_from_db(&connection).unwrap();
-    assert_eq!(loaded[0].request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["first", "second"]);
 
-    site.request_handlers.reverse();
-    site.request_handlers[0].name = "changed".into();
-    site.save_in_connection(&connection, false).unwrap();
-    let loaded = load_sites_from_db(&connection).unwrap();
-    assert_eq!(loaded[0].request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["changed", "first"]);
+    #[test]
+    fn test_site_persistence_existence_and_conflicts() {
+        let connection = sqlite::open(":memory:").unwrap();
+        for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
 
-    let mut other = Site::new();
-    other.request_handlers.push(make_handler("other"));
-    other.save_in_connection(&connection, true).unwrap();
-    site.request_handlers.push(other.request_handlers[0].clone());
-    assert!(site.save_in_connection(&connection, false).is_err());
-    let loaded = load_sites_from_db(&connection).unwrap();
-    let saved = loaded.iter().find(|saved| saved.id == site.id).unwrap();
-    assert_eq!(saved.request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["changed", "first"]);
-
-    Site::delete(&connection, &site.id).unwrap();
-    let mut statement = connection.prepare("SELECT COUNT(*) FROM request_handler").unwrap();
-    statement.next().unwrap();
-    assert_eq!(statement.read::<i64, _>(0).unwrap(), 1);
-    drop(statement);
-    let mut statement = connection.prepare("SELECT COUNT(*) FROM static_file_processors").unwrap();
-    statement.next().unwrap();
-    assert_eq!(statement.read::<i64, _>(0).unwrap(), 1);
-}
-
-#[test]
-fn test_site_validation_storage_constraints() {
-    let mut site = Site::new();
-    for id in ["", ".", "..", "bad/id", "bad id"] {
-        site.id = id.to_string();
-        assert!(site.validate().unwrap_err().iter().any(|error| error == "Invalid site id"));
+        let mut site = Site::new();
+        site.id = "quoted'id".to_string();
+        assert!(!Site::exists(&connection, &site.id).unwrap());
+        assert!(matches!(
+            site.save_in_connection(&connection, false),
+            Err(GruxiError {
+                kind: GruxiErrorKind::Site(SiteError::NotFound),
+                ..
+            })
+        ));
+        site.save_in_connection(&connection, true).unwrap();
+        assert!(Site::exists(&connection, &site.id).unwrap());
+        assert!(matches!(
+            site.save_in_connection(&connection, true),
+            Err(GruxiError {
+                kind: GruxiErrorKind::Site(SiteError::Conflict),
+                ..
+            })
+        ));
+        site.hostnames = vec!["changed.example".to_string()];
+        site.save_in_connection(&connection, false).unwrap();
+        assert_eq!(load_sites_from_db(&connection).unwrap()[0].hostnames, site.hostnames);
+        Site::delete(&connection, &site.id).unwrap();
+        assert!(!Site::exists(&connection, &site.id).unwrap());
+        assert!(matches!(
+            Site::delete(&connection, &site.id),
+            Err(GruxiError {
+                kind: GruxiErrorKind::Site(SiteError::NotFound),
+                ..
+            })
+        ));
     }
 
-    site.id = "valid-id".to_string();
-    for (hostnames, rewrites) in [(vec!["one.example,two.example"], vec![]), (vec!["example.com"], vec!["one,two"])] {
-        site.hostnames = hostnames.into_iter().map(str::to_string).collect();
-        site.rewrite_functions = rewrites.into_iter().map(str::to_string).collect();
-        assert!(site.validate().unwrap_err().iter().any(|error| error.contains("Site lists")));
+    #[test]
+    fn site_caching_round_trips_and_deletes_with_site() {
+        let connection = sqlite::open(":memory:").unwrap();
+        connection.execute("PRAGMA foreign_keys=ON").unwrap();
+        for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
+        let mut site = Site::new();
+        site.short_caches_config = Some(ShortCaches::new());
+        let mut file_cache = FileCache::new();
+        file_cache.cache_item_size = 27;
+        site.file_cache_config = Some(file_cache);
+        site.http_caching_config = Some(HttpCaching::new());
+        site.sanitize();
+        site.save_in_connection(&connection, true).unwrap();
+        let loaded = load_sites_from_db(&connection).unwrap().remove(0);
+
+        assert_eq!(loaded.file_cache_config.as_ref().unwrap().cache_item_size, 27);
+        assert!(loaded.http_caching_config.is_some());
+        assert!(loaded.short_caches_config.is_some());
+        connection
+            .execute("CREATE TRIGGER reject_cache_update BEFORE UPDATE ON sites BEGIN SELECT RAISE(FAIL, 'test failure'); END")
+            .unwrap();
+        site.file_cache_config.as_mut().unwrap().cache_item_size = 100;
+        assert!(site.save_in_connection(&connection, false).is_err());
+        assert_eq!(load_sites_from_db(&connection).unwrap().remove(0).file_cache_config.unwrap().cache_item_size, 27);
+        connection.execute("DROP TRIGGER reject_cache_update").unwrap();
+        site.file_cache_config = None;
+        site.http_caching_config = None;
+        site.short_caches_config = None;
+        site.save_in_connection(&connection, false).unwrap();
+        let disabled = load_sites_from_db(&connection).unwrap().remove(0);
+        assert!(disabled.file_cache_config.is_none());
+        assert!(disabled.http_caching_config.is_none());
+        assert!(disabled.short_caches_config.is_none());
+        Site::delete(&connection, &site.id).unwrap();
+        assert!(load_sites_from_db(&connection).unwrap().is_empty());
     }
 
-    site = Site::new();
-    for (key, value) in [("Bad=Key", "value"), ("Bad,Key", "value"), ("Key", "one,two")] {
-        site.extra_headers = vec![HeaderKV {
-            key: key.to_string(),
-            value: value.to_string(),
-        }];
-        assert!(site.validate().unwrap_err().iter().any(|error| error.contains("Extra header keys cannot")));
+    #[test]
+    fn site_access_log_round_trips_when_enabled_and_disabled() {
+        let connection = sqlite::open(":memory:").unwrap();
+        for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
+        let mut site = Site::new();
+        site.save_in_connection(&connection, true).unwrap();
+        assert!(load_sites_from_db(&connection).unwrap().remove(0).access_log_config.is_none());
+        site.access_log_config = Some(AccessLogConfig { file_path: "site.log".to_string() });
+        site.save_in_connection(&connection, false).unwrap();
+        assert_eq!(load_sites_from_db(&connection).unwrap().remove(0).access_log_config, site.access_log_config);
+        site.access_log_config = None;
+        site.save_in_connection(&connection, false).unwrap();
+        assert!(load_sites_from_db(&connection).unwrap().remove(0).access_log_config.is_none());
     }
-}
 
-#[test]
-fn test_site_sanitize_request_handlers() {
-    let mut site = Site::new();
-    let mut handler = RequestHandler::new();
-    handler.id = " handler-id ".to_string();
-    site.request_handlers = vec![handler];
-    site.sanitize();
-    assert_eq!(site.request_handlers[0].id, "handler-id");
-}
+    #[test]
+    fn rewrite_and_header_features_round_trip() {
+        let connection = sqlite::open(":memory:").unwrap();
+        for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
+        let mut site = Site::new();
+        site.rewrite_config = Some(RewriteConfig::default());
+        site.header_config = Some(HeaderConfig::default());
+        site.save_in_connection(&connection, true).unwrap();
+        let loaded = load_sites_from_db(&connection).unwrap().remove(0);
+        assert!(loaded.rewrite_config.unwrap().rewrite_functions.is_empty());
+        assert!(loaded.header_config.unwrap().extra_headers.is_empty());
 
-#[test]
-fn test_configuration_applies_site_storage_validation() {
-    let mut configuration = crate::config::configuration::Configuration::new();
-    let mut site = Site::new();
-    site.id = "invalid/id".to_string();
-    configuration.sites.push(site);
-    assert!(configuration.validate().unwrap_err().iter().any(|error| error == "Site 1: Invalid site id"));
-}
+        site.rewrite_config.as_mut().unwrap().rewrite_functions.push(" OnlyWebRootIndexForSubdirs ".into());
+        site.header_config.as_mut().unwrap().extra_headers.push(HeaderKV {
+            key: " X-Test ".into(),
+            value: " value=one ".into(),
+        });
+        site.sanitize();
+        assert!(site.validate().is_ok());
+        site.save_in_connection(&connection, false).unwrap();
+        let loaded = load_sites_from_db(&connection).unwrap().remove(0);
+        assert!(loaded.has_rewrite_function("OnlyWebRootIndexForSubdirs"));
+        let headers = loaded.header_config.unwrap().extra_headers;
+        assert_eq!((&headers[0].key, &headers[0].value), (&"X-Test".to_string(), &"value=one".to_string()));
 
-#[test]
-fn test_site_validation_access_log_enabled_empty_file() {
-    let mut site = Site::new();
-    site.access_log_config = Some(AccessLogConfig::new());
+        site.rewrite_config = None;
+        site.header_config = None;
+        site.save_in_connection(&connection, false).unwrap();
+        let loaded = load_sites_from_db(&connection).unwrap().remove(0);
+        assert!(loaded.rewrite_config.is_none());
+        assert!(loaded.header_config.is_none());
+        assert!(!loaded.has_rewrite_function("OnlyWebRootIndexForSubdirs"));
+    }
 
-    let result = site.validate();
-    assert!(result.is_err());
-    let errors = result.unwrap_err();
-    assert!(errors.iter().any(|e| e.contains("Access log file cannot be empty when access logging is enabled")));
-}
+    #[tokio::test]
+    async fn site_init_sets_access_log_path_when_enabled() {
+        let directory = std::env::temp_dir().join(format!("gruxi-site-log-{}", Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let first = directory.join("first.log");
+        let second = directory.join("second.log");
+        let mut site = Site::new();
+        site.init();
+        assert!(!first.exists());
+        site.access_log_config = Some(AccessLogConfig {
+            file_path: first.to_string_lossy().into_owned(),
+        });
+        site.init();
+        assert!(first.is_file());
+        site.access_log_config.as_mut().unwrap().file_path = second.to_string_lossy().into_owned();
+        site.init();
+        assert!(second.is_file());
+        site.access_log_config = None;
+        site.init();
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 
-#[test]
-fn test_site_validation_access_log_enabled_directory_path() {
-    let mut site = Site::new();
-    site.access_log_config = Some(AccessLogConfig { file_path: "/logs/".to_string() });
+    #[test]
+    fn site_handlers_round_trip_and_save_atomically() {
+        use crate::config::request_handler::Processor;
+        use crate::http::request_handlers::processors::static_files_processor::StaticFileProcessor;
 
-    let result = site.validate();
-    assert!(result.is_err());
-    let errors = result.unwrap_err();
-    assert!(errors.iter().any(|e| e.contains("appears to be a directory path")));
-}
+        let connection = sqlite::open(":memory:").unwrap();
+        for sql in crate::database::database_schema::DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
+        let make_handler = |name: &str| {
+            let mut handler = RequestHandler::new();
+            handler.name = name.to_string();
+            handler.processor = Processor::Static(StaticFileProcessor::new("./www-default".into(), vec!["index.html".into()]));
+            handler
+        };
+        let mut site = Site::new();
+        site.request_handlers = vec![make_handler("first"), make_handler("second")];
+        site.save_in_connection(&connection, true).unwrap();
+        let loaded = load_sites_from_db(&connection).unwrap();
+        assert_eq!(loaded[0].request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["first", "second"]);
 
-#[test]
-fn test_site_validation_access_log_enabled_windows_directory_path() {
-    let mut site = Site::new();
-    site.access_log_config = Some(AccessLogConfig { file_path: "C:\\logs\\".to_string() });
+        site.request_handlers.reverse();
+        site.request_handlers[0].name = "changed".into();
+        site.save_in_connection(&connection, false).unwrap();
+        let loaded = load_sites_from_db(&connection).unwrap();
+        assert_eq!(loaded[0].request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["changed", "first"]);
 
-    let result = site.validate();
-    assert!(result.is_err());
-    let errors = result.unwrap_err();
-    assert!(errors.iter().any(|e| e.contains("appears to be a directory path")));
-}
+        let mut other = Site::new();
+        other.request_handlers.push(make_handler("other"));
+        other.save_in_connection(&connection, true).unwrap();
+        site.request_handlers.push(other.request_handlers[0].clone());
+        assert!(site.save_in_connection(&connection, false).is_err());
+        let loaded = load_sites_from_db(&connection).unwrap();
+        let saved = loaded.iter().find(|saved| saved.id == site.id).unwrap();
+        assert_eq!(saved.request_handlers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["changed", "first"]);
 
-#[test]
-fn test_site_validation_access_log_disabled_empty_file() {
-    let site = Site::new();
+        Site::delete(&connection, &site.id).unwrap();
+        let mut statement = connection.prepare("SELECT COUNT(*) FROM request_handler").unwrap();
+        statement.next().unwrap();
+        assert_eq!(statement.read::<i64, _>(0).unwrap(), 1);
+        drop(statement);
+        let mut statement = connection.prepare("SELECT COUNT(*) FROM static_file_processors").unwrap();
+        statement.next().unwrap();
+        assert_eq!(statement.read::<i64, _>(0).unwrap(), 1);
+    }
 
-    let result = site.validate();
-    assert!(result.is_ok(), "Access log validation should be skipped when disabled");
-}
+    #[test]
+    fn test_site_validation_storage_constraints() {
+        let mut site = Site::new();
+        for id in ["", ".", "..", "bad/id", "bad id"] {
+            site.id = id.to_string();
+            assert!(site.validate().unwrap_err().iter().any(|error| error == "Invalid site id"));
+        }
 
-#[test]
-fn test_site_validation_access_log_enabled_valid_file() {
-    let mut site = Site::new();
-    site.access_log_config = Some(AccessLogConfig { file_path: "/logs/access.log".to_string() });
+        site.id = "valid-id".to_string();
+        for (hostnames, rewrites) in [(vec!["one.example,two.example"], vec![]), (vec!["example.com"], vec!["one,two"])] {
+            site.hostnames = hostnames.into_iter().map(str::to_string).collect();
+            site.rewrite_config = Some(RewriteConfig {
+                rewrite_functions: rewrites.into_iter().map(str::to_string).collect(),
+            });
+            assert!(site.validate().unwrap_err().iter().any(|error| error.contains("Site lists")));
+        }
 
-    let result = site.validate();
-    assert!(result.is_ok(), "Valid access log file should pass validation");
-}
+        site = Site::new();
+        for (key, value) in [("Bad=Key", "value"), ("Bad,Key", "value"), ("Key", "one,two")] {
+            site.header_config = Some(HeaderConfig {
+                extra_headers: vec![HeaderKV {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                }],
+            });
+            assert!(site.validate().unwrap_err().iter().any(|error| error.contains("Extra header keys cannot")));
+        }
+    }
 
-#[test]
-fn test_site_validation_access_log_enabled_windows_valid_file() {
-    let mut site = Site::new();
-    site.access_log_config = Some(AccessLogConfig { file_path: "C:\\logs\\access.log".to_string() });
+    #[test]
+    fn test_site_sanitize_request_handlers() {
+        let mut site = Site::new();
+        let mut handler = RequestHandler::new();
+        handler.id = " handler-id ".to_string();
+        site.request_handlers = vec![handler];
+        site.sanitize();
+        assert_eq!(site.request_handlers[0].id, "handler-id");
+    }
 
-    let result = site.validate();
-    assert!(result.is_ok(), "Valid Windows access log file should pass validation");
-}
+    #[test]
+    fn test_configuration_applies_site_storage_validation() {
+        let mut configuration = crate::config::configuration::Configuration::new();
+        let mut site = Site::new();
+        site.id = "invalid/id".to_string();
+        configuration.sites.push(site);
+        assert!(configuration.validate().unwrap_err().iter().any(|error| error == "Site 1: Invalid site id"));
+    }
 
-#[test]
-fn test_site_validation_rewrite_functions_single_valid() {
-    let mut site = Site::new();
-    site.rewrite_functions = vec!["OnlyWebRootIndexForSubdirs".to_string()];
+    #[test]
+    fn test_site_validation_access_log_enabled_empty_file() {
+        let mut site = Site::new();
+        site.access_log_config = Some(AccessLogConfig::new());
 
-    let result = site.validate();
-    assert!(result.is_ok(), "Single valid rewrite function should pass validation");
-}
+        let result = site.validate();
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("Access log file cannot be empty when access logging is enabled")));
+    }
 
-#[test]
-fn test_site_validation_rewrite_functions_empty_value() {
-    let mut site = Site::new();
-    site.rewrite_functions = vec!["".to_string()];
+    #[test]
+    fn test_site_validation_access_log_enabled_directory_path() {
+        let mut site = Site::new();
+        site.access_log_config = Some(AccessLogConfig { file_path: "/logs/".to_string() });
 
-    let result = site.validate();
-    assert!(result.is_err());
-    let errors = result.unwrap_err();
+        let result = site.validate();
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("appears to be a directory path")));
+    }
 
-    assert!(errors.iter().any(|e| e.contains("Rewrite function 1 cannot be empty")), "Expected error for empty rewrite function");
-}
+    #[test]
+    fn test_site_validation_access_log_enabled_windows_directory_path() {
+        let mut site = Site::new();
+        site.access_log_config = Some(AccessLogConfig { file_path: "C:\\logs\\".to_string() });
 
-#[test]
-fn test_site_validation_rewrite_functions_multiple_with_empty() {
-    let mut site = Site::new();
-    site.rewrite_functions = vec!["OnlyWebRootIndexForSubdirs".to_string(), "".to_string()];
+        let result = site.validate();
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("appears to be a directory path")));
+    }
 
-    let result = site.validate();
-    assert!(result.is_err());
-    let errors = result.unwrap_err();
+    #[test]
+    fn test_site_validation_access_log_disabled_empty_file() {
+        let site = Site::new();
 
-    assert!(
-        errors.iter().any(|e| e.contains("Rewrite function 2 cannot be empty")),
-        "Expected error for second (empty) rewrite function"
-    );
-}
+        let result = site.validate();
+        assert!(result.is_ok(), "Access log validation should be skipped when disabled");
+    }
 
-#[test]
-fn test_site_validation_rewrite_functions_unknown_value() {
-    let mut site = Site::new();
-    site.rewrite_functions = vec!["UnknownRewriteFunction".to_string()];
+    #[test]
+    fn test_site_validation_access_log_enabled_valid_file() {
+        let mut site = Site::new();
+        site.access_log_config = Some(AccessLogConfig {
+            file_path: "/logs/access.log".to_string(),
+        });
 
-    let result = site.validate();
-    assert!(result.is_err());
-    let errors = result.unwrap_err();
+        let result = site.validate();
+        assert!(result.is_ok(), "Valid access log file should pass validation");
+    }
 
-    assert!(
-        errors.iter().any(|e| e.contains("Unknown rewrite function: 'UnknownRewriteFunction'")),
-        "Expected error for unknown rewrite function"
-    );
-}
+    #[test]
+    fn test_site_validation_access_log_enabled_windows_valid_file() {
+        let mut site = Site::new();
+        site.access_log_config = Some(AccessLogConfig {
+            file_path: "C:\\logs\\access.log".to_string(),
+        });
 
-#[test]
-fn test_site_validation_rewrite_functions_mixed_known_and_unknown() {
-    let mut site = Site::new();
-    site.rewrite_functions = vec!["OnlyWebRootIndexForSubdirs".to_string(), "UnknownRewriteFunction".to_string()];
+        let result = site.validate();
+        assert!(result.is_ok(), "Valid Windows access log file should pass validation");
+    }
 
-    let result = site.validate();
-    assert!(result.is_err());
-    let errors = result.unwrap_err();
+    #[test]
+    fn test_site_validation_rewrite_functions_single_valid() {
+        let mut site = Site::new();
+        site.rewrite_config = Some(RewriteConfig {
+            rewrite_functions: vec!["OnlyWebRootIndexForSubdirs".to_string()],
+        });
 
-    assert!(
-        errors.iter().any(|e| e.contains("Unknown rewrite function: 'UnknownRewriteFunction'")),
-        "Expected error for the unknown rewrite function"
-    );
-    assert!(
-        !errors.iter().any(|e| e.contains("Unknown rewrite function: 'OnlyWebRootIndexForSubdirs'")),
-        "Known rewrite function should not produce an error"
-    );
-}
+        let result = site.validate();
+        assert!(result.is_ok(), "Single valid rewrite function should pass validation");
+    }
 
-#[test]
-fn test_site_validation_rewrite_functions_duplicate_values() {
-    let mut site = Site::new();
-    site.rewrite_functions = vec!["OnlyWebRootIndexForSubdirs".to_string(), "OnlyWebRootIndexForSubdirs".to_string()];
+    #[test]
+    fn test_site_validation_rewrite_functions_empty_value() {
+        let mut site = Site::new();
+        site.rewrite_config = Some(RewriteConfig {
+            rewrite_functions: vec!["".to_string()],
+        });
 
-    let result = site.validate();
-    assert!(result.is_err());
-    let errors = result.unwrap_err();
+        let result = site.validate();
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
 
-    assert!(
-        errors.iter().any(|e| e.contains("Duplicate rewrite function found: 'OnlyWebRootIndexForSubdirs'")),
-        "Expected error for duplicate rewrite function"
-    );
-}
+        assert!(errors.iter().any(|e| e.contains("Rewrite function 1 cannot be empty")), "Expected error for empty rewrite function");
+    }
 
-#[test]
-fn test_site_validation_rewrite_functions_duplicate_and_unknown() {
-    let mut site = Site::new();
-    site.rewrite_functions = vec!["OnlyWebRootIndexForSubdirs".to_string(), "OnlyWebRootIndexForSubdirs".to_string(), "AnotherUnknown".to_string()];
+    #[test]
+    fn test_site_validation_rewrite_functions_multiple_with_empty() {
+        let mut site = Site::new();
+        site.rewrite_config = Some(RewriteConfig {
+            rewrite_functions: vec!["OnlyWebRootIndexForSubdirs".to_string(), "".to_string()],
+        });
 
-    let result = site.validate();
-    assert!(result.is_err());
-    let errors = result.unwrap_err();
+        let result = site.validate();
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
 
-    assert!(
-        errors.iter().any(|e| e.contains("Duplicate rewrite function found: 'OnlyWebRootIndexForSubdirs'")),
-        "Expected duplicate rewrite function error"
-    );
-    assert!(
-        errors.iter().any(|e| e.contains("Unknown rewrite function: 'AnotherUnknown'")),
-        "Expected unknown rewrite function error"
-    );
-}
+        assert!(
+            errors.iter().any(|e| e.contains("Rewrite function 2 cannot be empty")),
+            "Expected error for second (empty) rewrite function"
+        );
+    }
 
-#[test]
-fn test_site_validation_rewrite_functions_whitespace_only() {
-    let mut site = Site::new();
-    site.rewrite_functions = vec!["   ".to_string()];
+    #[test]
+    fn test_site_validation_rewrite_functions_unknown_value() {
+        let mut site = Site::new();
+        site.rewrite_config = Some(RewriteConfig {
+            rewrite_functions: vec!["UnknownRewriteFunction".to_string()],
+        });
 
-    let result = site.validate();
-    assert!(result.is_err());
-    let errors = result.unwrap_err();
+        let result = site.validate();
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
 
-    assert!(
-        errors.iter().any(|e| e.contains("Rewrite function 1 cannot be empty")),
-        "Whitespace-only rewrite function should be treated as empty"
-    );
+        assert!(
+            errors.iter().any(|e| e.contains("Unknown rewrite function: 'UnknownRewriteFunction'")),
+            "Expected error for unknown rewrite function"
+        );
+    }
+
+    #[test]
+    fn test_site_validation_rewrite_functions_mixed_known_and_unknown() {
+        let mut site = Site::new();
+        site.rewrite_config = Some(RewriteConfig {
+            rewrite_functions: vec!["OnlyWebRootIndexForSubdirs".to_string(), "UnknownRewriteFunction".to_string()],
+        });
+
+        let result = site.validate();
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+
+        assert!(
+            errors.iter().any(|e| e.contains("Unknown rewrite function: 'UnknownRewriteFunction'")),
+            "Expected error for the unknown rewrite function"
+        );
+        assert!(
+            !errors.iter().any(|e| e.contains("Unknown rewrite function: 'OnlyWebRootIndexForSubdirs'")),
+            "Known rewrite function should not produce an error"
+        );
+    }
+
+    #[test]
+    fn test_site_validation_rewrite_functions_duplicate_values() {
+        let mut site = Site::new();
+        site.rewrite_config = Some(RewriteConfig {
+            rewrite_functions: vec!["OnlyWebRootIndexForSubdirs".to_string(), "OnlyWebRootIndexForSubdirs".to_string()],
+        });
+
+        let result = site.validate();
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+
+        assert!(
+            errors.iter().any(|e| e.contains("Duplicate rewrite function found: 'OnlyWebRootIndexForSubdirs'")),
+            "Expected error for duplicate rewrite function"
+        );
+    }
+
+    #[test]
+    fn test_site_validation_rewrite_functions_duplicate_and_unknown() {
+        let mut site = Site::new();
+        site.rewrite_config = Some(RewriteConfig {
+            rewrite_functions: vec!["OnlyWebRootIndexForSubdirs".to_string(), "OnlyWebRootIndexForSubdirs".to_string(), "AnotherUnknown".to_string()],
+        });
+
+        let result = site.validate();
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+
+        assert!(
+            errors.iter().any(|e| e.contains("Duplicate rewrite function found: 'OnlyWebRootIndexForSubdirs'")),
+            "Expected duplicate rewrite function error"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Unknown rewrite function: 'AnotherUnknown'")),
+            "Expected unknown rewrite function error"
+        );
+    }
+
+    #[test]
+    fn test_site_validation_rewrite_functions_whitespace_only() {
+        let mut site = Site::new();
+        site.rewrite_config = Some(RewriteConfig {
+            rewrite_functions: vec!["   ".to_string()],
+        });
+
+        let result = site.validate();
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+
+        assert!(
+            errors.iter().any(|e| e.contains("Rewrite function 1 cannot be empty")),
+            "Whitespace-only rewrite function should be treated as empty"
+        );
+    }
 }

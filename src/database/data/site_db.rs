@@ -1,14 +1,9 @@
 use sqlite::{Connection, State};
 
 use crate::{
-    config::{access_log::AccessLogConfig, file_cache::FileCache, http_caching::HttpCaching, request_handler::{Processor, RequestHandler}, short_caches::ShortCaches, site::{HeaderKV, Site}},
-    file::file_reader_cache::FileReaderCache,
-    http::request_handlers::processors::{
-        php_processor::PHPProcessor,
-        proxy_processor::ProxyProcessor,
-        static_files_processor::StaticFileProcessor,
-    },
-    util::string_manipulation::{parse_comma_separated_list, parse_key_value_pairs},
+    config::{
+        access_log::AccessLogConfig, file_cache::FileCache, header::{HeaderConfig, HeaderKV}, http_caching::HttpCaching, request_handler::{Processor, RequestHandler}, rewrite::RewriteConfig, short_caches::ShortCaches, site::Site,
+    }, file::file_reader_cache::FileReaderCache, http::request_handlers::processors::{php_processor::PHPProcessor, proxy_processor::ProxyProcessor, static_files_processor::StaticFileProcessor}, util::string_manipulation::{parse_comma_separated_list, parse_key_value_pairs},
 };
 use std::sync::Arc;
 
@@ -18,7 +13,7 @@ pub fn load_sites_from_db(connection: &sqlite::Connection) -> Result<Vec<Site>, 
              tls_key_content, request_handlers, rewrite_functions, access_log_file, \
              extra_headers, tls_automatic_enabled, force_tls, force_tls_port, canonical_host, \
              is_short_lived_caches_allowed, file_cache_is_enabled, file_cache_cache_item_size, \
-             file_cache_max_size_per_file, file_cache_max_item_lifetime, http_caching_is_enabled FROM sites",
+             file_cache_max_size_per_file, file_cache_max_item_lifetime, http_caching_is_enabled, rewrite_is_enabled, header_is_enabled FROM sites",
     )?;
 
     let mut sites = Vec::new();
@@ -73,6 +68,8 @@ pub fn load_sites_from_db(connection: &sqlite::Connection) -> Result<Vec<Site>, 
             max_item_lifetime: u64::try_from(statement.read::<i64, _>(20)?).map_err(|e| load_error(e.to_string()))?,
         };
         let http_caching_enabled = statement.read::<i64, _>(21)? != 0;
+        let rewrite_enabled = statement.read::<i64, _>(22)? != 0;
+        let header_enabled = statement.read::<i64, _>(23)? != 0;
 
         sites.push(Site {
             id: site_id,
@@ -89,9 +86,9 @@ pub fn load_sites_from_db(connection: &sqlite::Connection) -> Result<Vec<Site>, 
             tls_key_path,
             tls_key_content,
             request_handlers,
-            rewrite_functions,
+            rewrite_config: rewrite_enabled.then_some(RewriteConfig { rewrite_functions }),
             access_log_config: access_log_file.map(|file_path| AccessLogConfig { file_path }),
-            extra_headers,
+            header_config: header_enabled.then_some(HeaderConfig { extra_headers }),
             force_tls: force_tls != 0,
             force_tls_port: force_tls_port as u16,
             canonical_host,
@@ -102,9 +99,7 @@ pub fn load_sites_from_db(connection: &sqlite::Connection) -> Result<Vec<Site>, 
 }
 
 fn load_request_handler_from_db(request_handler_id: &str, connection: &Connection) -> Result<RequestHandler, sqlite::Error> {
-    let mut statement = connection.prepare(
-        "SELECT id, is_enabled, name, processor_type, processor_id, url_match FROM request_handler WHERE id = ?",
-    )?;
+    let mut statement = connection.prepare("SELECT id, is_enabled, name, processor_type, processor_id, url_match FROM request_handler WHERE id = ?")?;
     statement.bind((1, request_handler_id))?;
     if statement.next()? != sqlite::State::Row {
         return Err(load_error(format!("Request handler not found: {}", request_handler_id)));
@@ -190,12 +185,9 @@ fn load_proxy_processor(id: &str, connection: &Connection) -> Result<ProxyProces
     processor.load_balancing_strategy = statement.read(2)?;
     processor.timeout_seconds = u16::try_from(timeout).map_err(|_| load_error(format!("Invalid proxy timeout for processor '{}': {}", id, timeout)))?;
     processor.health_check_path = statement.read(4)?;
-    processor.health_check_interval_seconds = u32::try_from(health_interval)
-        .map_err(|_| load_error(format!("Invalid proxy health check interval for processor '{}': {}", id, health_interval)))?;
-    processor.health_check_timeout_seconds = u32::try_from(health_timeout)
-        .map_err(|_| load_error(format!("Invalid proxy health check timeout for processor '{}': {}", id, health_timeout)))?;
-    processor.url_rewrites = serde_json::from_str(&rewrites)
-        .map_err(|error| load_error(format!("Invalid URL rewrites for proxy processor '{}': {}", id, error)))?;
+    processor.health_check_interval_seconds = u32::try_from(health_interval).map_err(|_| load_error(format!("Invalid proxy health check interval for processor '{}': {}", id, health_interval)))?;
+    processor.health_check_timeout_seconds = u32::try_from(health_timeout).map_err(|_| load_error(format!("Invalid proxy health check timeout for processor '{}': {}", id, health_timeout)))?;
+    processor.url_rewrites = serde_json::from_str(&rewrites).map_err(|error| load_error(format!("Invalid URL rewrites for proxy processor '{}': {}", id, error)))?;
     processor.preserve_host_header = statement.read::<i64, _>(8)? != 0;
     processor.forced_host_header = statement.read(9)?;
     processor.verify_tls_certificates = statement.read::<i64, _>(10)? != 0;
@@ -203,10 +195,14 @@ fn load_proxy_processor(id: &str, connection: &Connection) -> Result<ProxyProces
 }
 
 pub fn save_site_to_db(site: &Site, connection: &Connection) -> Result<(), sqlite::Error> {
-    let headers = site.extra_headers.iter().map(|header| format!("{}={}", header.key, header.value)).collect::<Vec<_>>().join(",");
+    let headers = site
+        .header_config
+        .as_ref()
+        .map(|config| config.extra_headers.iter().map(|header| format!("{}={}", header.key, header.value)).collect::<Vec<_>>().join(","))
+        .unwrap_or_default();
     let hostnames = site.hostnames.join(",");
     let handlers = site.request_handlers.iter().map(|handler| handler.id.as_str()).collect::<Vec<_>>().join(",");
-    let rewrites = site.rewrite_functions.join(",");
+    let rewrites = site.rewrite_config.as_ref().map(|config| config.rewrite_functions.join(",")).unwrap_or_default();
 
     // An update must not delete the row, since that would cascade to binding_sites.
     let mut statement = connection.prepare(
@@ -214,8 +210,8 @@ pub fn save_site_to_db(site: &Site, connection: &Connection) -> Result<(), sqlit
              tls_key_path, tls_key_content, request_handlers, rewrite_functions, access_log_file, \
              extra_headers, tls_automatic_enabled, force_tls, force_tls_port, canonical_host, \
              is_short_lived_caches_allowed, file_cache_is_enabled, file_cache_cache_item_size, \
-             file_cache_max_size_per_file, file_cache_max_item_lifetime, http_caching_is_enabled) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             file_cache_max_size_per_file, file_cache_max_item_lifetime, http_caching_is_enabled, rewrite_is_enabled, header_is_enabled) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(id) DO UPDATE SET \
              is_default=excluded.is_default, is_enabled=excluded.is_enabled, hostnames=excluded.hostnames, \
              tls_cert_path=excluded.tls_cert_path, tls_cert_content=excluded.tls_cert_content, \
@@ -228,7 +224,8 @@ pub fn save_site_to_db(site: &Site, connection: &Connection) -> Result<(), sqlit
              file_cache_cache_item_size=CASE WHEN excluded.file_cache_is_enabled = 1 THEN excluded.file_cache_cache_item_size ELSE sites.file_cache_cache_item_size END, \
              file_cache_max_size_per_file=CASE WHEN excluded.file_cache_is_enabled = 1 THEN excluded.file_cache_max_size_per_file ELSE sites.file_cache_max_size_per_file END, \
              file_cache_max_item_lifetime=CASE WHEN excluded.file_cache_is_enabled = 1 THEN excluded.file_cache_max_item_lifetime ELSE sites.file_cache_max_item_lifetime END, \
-             http_caching_is_enabled=excluded.http_caching_is_enabled",
+             http_caching_is_enabled=excluded.http_caching_is_enabled, \
+             rewrite_is_enabled=excluded.rewrite_is_enabled, header_is_enabled=excluded.header_is_enabled",
     )?;
     statement.bind((1, site.id.as_str()))?;
     statement.bind((2, site.is_default as i64))?;
@@ -255,6 +252,8 @@ pub fn save_site_to_db(site: &Site, connection: &Connection) -> Result<(), sqlit
     statement.bind((20, sqlite_integer(file_cache.cache_max_size_per_file)?))?;
     statement.bind((21, sqlite_integer(file_cache.max_item_lifetime)?))?;
     statement.bind((22, site.http_caching_config.is_some() as i64))?;
+    statement.bind((23, site.rewrite_config.is_some() as i64))?;
+    statement.bind((24, site.header_config.is_some() as i64))?;
     statement.next()?;
     Ok(())
 }
@@ -386,7 +385,6 @@ pub fn save_request_handler(connection: &Connection, handler: &RequestHandler) -
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,16 +419,38 @@ mod tests {
         proxy.health_check_path = "/Health".into();
         proxy.health_check_interval_seconds = 43;
         proxy.health_check_timeout_seconds = 44;
-        proxy.url_rewrites = vec![ProxyProcessorRewrite { from: "/Old".into(), to: "/New".into(), is_case_insensitive: true }];
+        proxy.url_rewrites = vec![ProxyProcessorRewrite {
+            from: "/Old".into(),
+            to: "/New".into(),
+            is_case_insensitive: true,
+        }];
         proxy.preserve_host_header = true;
         proxy.forced_host_header = "Example.com".into();
         proxy.verify_tls_certificates = false;
 
         let mut site = Site::new();
         site.request_handlers = vec![
-            RequestHandler { id: "handler'proxy".into(), is_enabled: false, name: "Proxy".into(), processor: Processor::Proxy(proxy), url_match: vec!["/API*".into()] },
-            RequestHandler { id: "handler-php".into(), is_enabled: true, name: "PHP".into(), processor: Processor::Php(php), url_match: vec!["*.PHP".into()] },
-            RequestHandler { id: "handler-static".into(), is_enabled: true, name: "Static".into(), processor: Processor::Static(static_processor), url_match: vec!["*".into()] },
+            RequestHandler {
+                id: "handler'proxy".into(),
+                is_enabled: false,
+                name: "Proxy".into(),
+                processor: Processor::Proxy(proxy),
+                url_match: vec!["/API*".into()],
+            },
+            RequestHandler {
+                id: "handler-php".into(),
+                is_enabled: true,
+                name: "PHP".into(),
+                processor: Processor::Php(php),
+                url_match: vec!["*.PHP".into()],
+            },
+            RequestHandler {
+                id: "handler-static".into(),
+                is_enabled: true,
+                name: "Static".into(),
+                processor: Processor::Static(static_processor),
+                url_match: vec!["*".into()],
+            },
         ];
         site.save_in_connection(&connection, true).unwrap();
         let mut empty_site = Site::new();
@@ -449,11 +469,15 @@ mod tests {
         connection.execute("INSERT INTO sites (id, request_handlers) VALUES ('site', 'missing')").unwrap();
         assert!(load_sites_from_db(&connection).unwrap_err().to_string().contains("Request handler not found: missing"));
 
-        connection.execute("INSERT INTO request_handler (id, processor_type, processor_id) VALUES ('missing', 'unknown', 'proc')").unwrap();
+        connection
+            .execute("INSERT INTO request_handler (id, processor_type, processor_id) VALUES ('missing', 'unknown', 'proc')")
+            .unwrap();
         assert!(load_sites_from_db(&connection).unwrap_err().to_string().contains("Unknown processor type"));
 
         for processor_type in ["static", "php", "proxy"] {
-            connection.execute(format!("UPDATE request_handler SET processor_type = '{}' WHERE id = 'missing'", processor_type)).unwrap();
+            connection
+                .execute(format!("UPDATE request_handler SET processor_type = '{}' WHERE id = 'missing'", processor_type))
+                .unwrap();
             assert!(load_sites_from_db(&connection).unwrap_err().to_string().contains("processor not found: proc"));
         }
     }
@@ -462,10 +486,14 @@ mod tests {
     fn rejects_invalid_proxy_data_and_php_timeout() {
         let connection = connection();
         connection.execute("INSERT INTO sites (id, request_handlers) VALUES ('site', 'handler')").unwrap();
-        connection.execute("INSERT INTO request_handler (id, processor_type, processor_id) VALUES ('handler', 'proxy', 'proc')").unwrap();
+        connection
+            .execute("INSERT INTO request_handler (id, processor_type, processor_id) VALUES ('handler', 'proxy', 'proc')")
+            .unwrap();
         connection.execute("INSERT INTO proxy_processors (id, url_rewrites) VALUES ('proc', 'not json')").unwrap();
         assert!(load_sites_from_db(&connection).unwrap_err().to_string().contains("Invalid URL rewrites"));
-        connection.execute("UPDATE proxy_processors SET url_rewrites = '[]', timeout_seconds = 65536 WHERE id = 'proc'").unwrap();
+        connection
+            .execute("UPDATE proxy_processors SET url_rewrites = '[]', timeout_seconds = 65536 WHERE id = 'proc'")
+            .unwrap();
         assert!(load_sites_from_db(&connection).unwrap_err().to_string().contains("Invalid proxy timeout"));
         connection.execute("UPDATE request_handler SET processor_type = 'php' WHERE id = 'handler'").unwrap();
         connection.execute("INSERT INTO php_processors (id, request_timeout) VALUES ('proc', -1)").unwrap();

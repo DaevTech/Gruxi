@@ -40,8 +40,9 @@ impl SiteRuntime {
 
     fn with_processors(site: Site, processors: Arc<ProcessorManager>) -> Self {
         let extra_headers = site
-            .extra_headers
+            .header_config
             .iter()
+            .flat_map(|config| &config.extra_headers)
             .filter_map(|header| {
                 let name = http::HeaderName::from_bytes(header.key.as_bytes()).ok()?;
                 let value = http::HeaderValue::from_str(&header.value).ok()?;
@@ -114,7 +115,7 @@ impl SiteManager {
         // Init the site
         site.init();
 
-       // Rebuild the file cache
+        // Rebuild the file cache
         site.rebuild_file_cache(&get_configuration_manager().get_core().load().gzip);
 
         // Load and initialize request handler processors for the site
@@ -552,6 +553,7 @@ pub fn get_site_manager() -> &'static SiteManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::header::{HeaderConfig, HeaderKV};
     use crate::database::database_schema::DatabaseSchema;
     use crate::runtime::configuration_manager::ConfigurationManager;
     use std::time::Duration;
@@ -561,6 +563,25 @@ mod tests {
         site.id = "site-1".into();
         site.hostnames = vec!["example.com".into()];
         site.save_in_connection(connection, true).unwrap();
+    }
+
+    #[test]
+    fn header_feature_is_applied_to_runtime_snapshots() {
+        let mut site = Site::new();
+        site.header_config = Some(HeaderConfig {
+            extra_headers: vec![HeaderKV {
+                key: "X-Test".into(),
+                value: "enabled".into(),
+            }],
+        });
+        let enabled = SiteRuntime::new(site.clone());
+        assert_eq!(enabled.extra_headers.len(), 1);
+        assert_eq!(enabled.extra_headers[0].0, "x-test");
+        assert_eq!(enabled.extra_headers[0].1, "enabled");
+        site.header_config = None;
+        let disabled = SiteRuntime::new(site);
+        assert!(disabled.extra_headers.is_empty());
+        assert_eq!(enabled.extra_headers.len(), 1);
     }
 
     #[test]
@@ -587,20 +608,11 @@ mod tests {
         manager.change_site_in_connection(&connection, &manager.sites, updated, false).unwrap();
         let changed_cache = manager.get_site_by_id(&first.id).unwrap();
         assert!(!Arc::ptr_eq(&updated_site.site.file_cache, &changed_cache.site.file_cache));
-        assert!(Arc::ptr_eq(
-            &other.site.file_cache,
-            &manager.get_site_by_id(&second.id).unwrap().site.file_cache
-        ));
+        assert!(Arc::ptr_eq(&other.site.file_cache, &manager.get_site_by_id(&second.id).unwrap().site.file_cache));
 
         manager.refresh_caches(&crate::config::gzip::Gzip::new()).unwrap();
-        assert!(!Arc::ptr_eq(
-            &changed_cache.site.file_cache,
-            &manager.get_site_by_id(&first.id).unwrap().site.file_cache
-        ));
-        assert!(!Arc::ptr_eq(
-            &other.site.file_cache,
-            &manager.get_site_by_id(&second.id).unwrap().site.file_cache
-        ));
+        assert!(!Arc::ptr_eq(&changed_cache.site.file_cache, &manager.get_site_by_id(&first.id).unwrap().site.file_cache));
+        assert!(!Arc::ptr_eq(&other.site.file_cache, &manager.get_site_by_id(&second.id).unwrap().site.file_cache));
     }
 
     #[tokio::test]

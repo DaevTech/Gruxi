@@ -1,4 +1,5 @@
 use crate::config::binding::Protocol;
+use crate::config::header::{HeaderConfig, HeaderKV};
 use crate::config::{access_log::AccessLogConfig, file_cache::FileCache, http_caching::HttpCaching};
 use crate::error;
 use crate::http::request_handlers::processor_trait::ProcessorTrait;
@@ -7,7 +8,7 @@ use crate::{
     config::{
         binding::Binding,
         request_handler::{Processor, RequestHandler},
-        site::{HeaderKV, Site},
+        site::Site,
     },
     core::admin_user::create_default_admin_user,
     error::{
@@ -87,38 +88,41 @@ pub fn get_admin_portal_site() -> Site {
         tls_key_path: core_config.admin_portal.get_tls_key_path(),
         tls_key_content: "".to_string(),
         request_handlers: vec![request_handler],
-        rewrite_functions: vec![],
-        extra_headers: vec![
-            HeaderKV {
-                key: "X-Content-Type-Options".to_string(),
-                value: "nosniff".to_string(),
-            },
-            HeaderKV {
-                key: "X-Frame-Options".to_string(),
-                value: "DENY".to_string(),
-            },
-            HeaderKV {
-                key: "Strict-Transport-Security".to_string(),
-                value: "max-age=31536000; includeSubDomains".to_string(),
-            },
-            HeaderKV {
-                key: "Cache-Control".to_string(),
-                value: "no-store".to_string(),
-            },
-            HeaderKV {
-                key: "Content-Security-Policy".to_string(),
-                value: "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';".to_string(),
-            },
-            HeaderKV {
-                key: "Permissions-Policy".to_string(),
-                value: "camera=(), microphone=(), geolocation=()".to_string(),
-            },
-            HeaderKV {
-                key: "Referrer-Policy".to_string(),
-                value: "no-referrer".to_string(),
-            },
-        ],
-        access_log_config: Some(AccessLogConfig { file_path: app_paths.logs_dir.to_string_lossy().to_string() + "/admin-portal-access.log" }),
+        header_config: Some(HeaderConfig {
+            extra_headers: vec![
+                HeaderKV {
+                    key: "X-Content-Type-Options".to_string(),
+                    value: "nosniff".to_string(),
+                },
+                HeaderKV {
+                    key: "X-Frame-Options".to_string(),
+                    value: "DENY".to_string(),
+                },
+                HeaderKV {
+                    key: "Strict-Transport-Security".to_string(),
+                    value: "max-age=31536000; includeSubDomains".to_string(),
+                },
+                HeaderKV {
+                    key: "Cache-Control".to_string(),
+                    value: "no-store".to_string(),
+                },
+                HeaderKV {
+                    key: "Content-Security-Policy".to_string(),
+                    value: "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';".to_string(),
+                },
+                HeaderKV {
+                    key: "Permissions-Policy".to_string(),
+                    value: "camera=(), microphone=(), geolocation=()".to_string(),
+                },
+                HeaderKV {
+                    key: "Referrer-Policy".to_string(),
+                    value: "no-referrer".to_string(),
+                },
+            ],
+        }),
+        access_log_config: Some(AccessLogConfig {
+            file_path: app_paths.logs_dir.to_string_lossy().to_string() + "/admin-portal-access.log",
+        }),
         force_tls: false, // No need to force TLS since this site is only served on the admin TLS port
         force_tls_port: 8000,
         canonical_host: "".to_string(),
