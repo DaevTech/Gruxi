@@ -66,7 +66,7 @@ impl SysLog {
         let log_file_path = app_paths.logs_dir.join("gruxi.log").display().to_string();
 
         let mut sys_log = SysLog {
-            buffered_log: Arc::new(BufferedLog::new(log_file_path, 1000000)),
+            buffered_log: Arc::new(BufferedLog::new(log_file_path, 1000)),
             log_level: log_level.clone(),
             error_enabled: false,
             info_enabled: false,

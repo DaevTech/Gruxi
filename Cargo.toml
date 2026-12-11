@@ -38,6 +38,7 @@ clap = "4.5"
 num_cpus = "1.17"
 random_password_generator = "0.1"
 http = "1.4"
+memory-stats = "1"
 
 # TLS
 rcgen = { version = "0.14", features = ["ring", "pem"] }

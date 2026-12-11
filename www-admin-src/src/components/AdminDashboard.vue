@@ -45,6 +45,7 @@ const stats = reactive({
     requests: 0,
     requestsPerSec: 0,
     activeConnections: 0,
+    memoryUsage: 0,
     listeners: [],
     sites: [],
     lastUpdated: new Date(),
@@ -121,6 +122,7 @@ const updateStats = async () => {
             stats.requests = data.requests_served || 0;
             stats.requestsPerSec = data.requests_per_sec || 0;
             stats.activeConnections = data.active_connections || 0;
+            stats.memoryUsage = data.memory_usage || 0;
             stats.listeners = Object.entries(data.binding_states || {}).map(([id, binding]) => ({
                 id,
                 ip: binding.ip,
@@ -216,6 +218,19 @@ const formatDuration = (seconds) => {
     if (hours > 0) return `${hours}h ${minutes}m`;
     if (minutes > 0) return `${minutes}m ${remainingSeconds}s`;
     return `${remainingSeconds}s`;
+};
+
+// Format data, like memory usage etc
+const formatDataSize = (count) => {
+    if (count >= 1000000000) {
+        return (count / 1000000000).toFixed(2) + 'Gb';
+    } else if (count >= 1000000) {
+        return (count / 1000000).toFixed(2) + 'Mb';
+    } else if (count >= 1000) {
+        return (count / 1000).toFixed(0) + 'Kb';
+    } else {
+        return count.toString();
+    }
 };
 
 // Format full request counts with grouping separators
@@ -384,6 +399,10 @@ onUnmounted(() => {
                         <article class="server-kpi-card">
                             <div class="kpi-heading"><h2>Active Conns</h2><span class="kpi-icon" aria-hidden="true">⛓</span></div>
                             <p class="kpi-value">{{ stats.activeConnections }}</p>
+                        </article>
+                        <article class="server-kpi-card">
+                            <div class="kpi-heading"><h2>Memory Usage</h2><span class="kpi-icon" aria-hidden="true">💾</span></div>
+                            <p class="kpi-value">{{ formatDataSize(stats.memoryUsage) }}</p>
                         </article>
                     </section>
 
@@ -814,7 +833,7 @@ onUnmounted(() => {
 
 .server-kpis {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 1rem;
 }
 

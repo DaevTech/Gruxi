@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
+use memory_stats::memory_stats;
 
 #[derive(Debug)]
 pub struct MonitoringState {
@@ -22,6 +23,8 @@ pub struct MonitoringState {
     // Binding and sites states
     binding_states: DashMap<String, BindingState>,
     site_states: DashMap<String, SiteState>,
+    // System info
+    memory_usage: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -102,6 +105,7 @@ impl MonitoringState {
             server_start_time: SystemTime::now(),         // Server start time is set when the monitoring state is initialized
             binding_states: DashMap::new(),
             site_states: DashMap::new(),
+            memory_usage: AtomicUsize::new(0),
         }
     }
 
@@ -225,6 +229,11 @@ impl MonitoringState {
             // For each 10 ticks we trigger the site sync, as they do not update very often
             if monitoring_state.monitor_tick.load(Ordering::Relaxed) % 10 == 0 {
                 monitoring_state.sync_sites();
+            }
+
+            // Update system info
+            if let Some(usage) = memory_stats() {
+                monitoring_state.memory_usage.store(usage.physical_mem, Ordering::Relaxed);
             }
 
             let elapsed_secs = last_update_instant.elapsed().as_secs_f64();
@@ -373,6 +382,7 @@ impl MonitoringState {
             "uptime_seconds": monitoring_state.server_start_time.elapsed().unwrap_or_default().as_secs(),
             "site_states": site_states,
             "binding_states": binding_states,
+            "memory_usage": monitoring_state.memory_usage.load(Ordering::Relaxed),
         })
     }
 }
