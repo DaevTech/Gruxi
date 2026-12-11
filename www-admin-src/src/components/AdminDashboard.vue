@@ -123,6 +123,9 @@ const updateStats = async () => {
             stats.requestsPerSec = data.requests_per_sec || 0;
             stats.activeConnections = data.active_connections || 0;
             stats.memoryUsage = data.memory_usage || 0;
+            stats.totalMemory = data.total_memory || 0;
+            stats.cpuUsage = data.cpu_usage || 0;
+            stats.selfUsedMemory = data.self_used_memory || 0;
             stats.listeners = Object.entries(data.binding_states || {}).map(([id, binding]) => ({
                 id,
                 ip: binding.ip,
@@ -222,12 +225,17 @@ const formatDuration = (seconds) => {
 
 // Format data, like memory usage etc
 const formatDataSize = (count) => {
+    // If count is undefined or null, return 'N/A'
+    if (count == null) {
+        return 'N/A';
+    }
+
     if (count >= 1000000000) {
-        return (count / 1000000000).toFixed(2) + 'Gb';
+        return (count / 1000000000).toFixed(2) + ' GB';
     } else if (count >= 1000000) {
-        return (count / 1000000).toFixed(2) + 'Mb';
+        return (count / 1000000).toFixed(2) + ' MB';
     } else if (count >= 1000) {
-        return (count / 1000).toFixed(0) + 'Kb';
+        return (count / 1000).toFixed(0) + ' KB';
     } else {
         return count.toString();
     }
@@ -389,20 +397,35 @@ onUnmounted(() => {
                             <p class="kpi-value">{{ stats.uptime }}</p>
                         </article>
                         <article class="server-kpi-card">
-                            <div class="kpi-heading"><h2>Requests Served</h2><span class="kpi-icon" aria-hidden="true">↕</span></div>
+                            <div class="kpi-heading"><h2>Requests Served</h2><span class="kpi-icon" aria-hidden="true">⇄</span></div>
                             <p class="kpi-value">{{ formatRequestCount(stats.requests) }}</p>
                         </article>
                         <article class="server-kpi-card">
-                            <div class="kpi-heading"><h2>Requests / Sec</h2><span class="kpi-icon" aria-hidden="true">⌁</span></div>
+                            <div class="kpi-heading"><h2>Requests / Sec</h2><span class="kpi-icon" aria-hidden="true">⚡</span></div>
                             <p class="kpi-value">{{ stats.requestsPerSec }}</p>
                         </article>
                         <article class="server-kpi-card">
-                            <div class="kpi-heading"><h2>Active Conns</h2><span class="kpi-icon" aria-hidden="true">⛓</span></div>
+                            <div class="kpi-heading"><h2>Active Conns</h2><span class="kpi-icon" aria-hidden="true">⇌</span></div>
                             <p class="kpi-value">{{ stats.activeConnections }}</p>
                         </article>
+                    </section>
+
+                    <section class="server-kpis" aria-label="Global server metrics">
                         <article class="server-kpi-card">
-                            <div class="kpi-heading"><h2>Memory Usage</h2><span class="kpi-icon" aria-hidden="true">💾</span></div>
+                            <div class="kpi-heading"><h2>System CPU Usage</h2><span class="kpi-icon" aria-hidden="true">◉</span></div>
+                            <p class="kpi-value">{{ stats.cpuUsage }}%</p>
+                        </article>
+                        <article class="server-kpi-card">
+                            <div class="kpi-heading"><h2>System Total Memory</h2><span class="kpi-icon" aria-hidden="true">▤</span></div>
+                            <p class="kpi-value">{{ formatDataSize(stats.totalMemory) }}</p>
+                        </article>
+                        <article class="server-kpi-card">
+                            <div class="kpi-heading"><h2>System Memory Usage</h2><span class="kpi-icon" aria-hidden="true">▥</span></div>
                             <p class="kpi-value">{{ formatDataSize(stats.memoryUsage) }}</p>
+                        </article>
+                        <article class="server-kpi-card">
+                            <div class="kpi-heading"><h2>Gruxi Used Memory</h2><span class="kpi-icon" aria-hidden="true">▥</span></div>
+                            <p class="kpi-value">{{ formatDataSize(stats.selfUsedMemory) }}</p>
                         </article>
                     </section>
 
@@ -833,7 +856,7 @@ onUnmounted(() => {
 
 .server-kpis {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 1rem;
 }
 

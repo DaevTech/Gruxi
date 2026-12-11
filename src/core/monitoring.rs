@@ -6,10 +6,11 @@ use crate::telemetry::init::TELEMETRY_SITE_ID;
 use crate::{debug, error};
 use dashmap::DashMap;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
-use memory_stats::memory_stats;
+use sysinfo::{MemoryRefreshKind, Pid, ProcessesToUpdate, System, get_current_pid};
 
 #[derive(Debug)]
 pub struct MonitoringState {
@@ -24,7 +25,12 @@ pub struct MonitoringState {
     binding_states: DashMap<String, BindingState>,
     site_states: DashMap<String, SiteState>,
     // System info
+    pid: Option<Pid>,
+    system_data: Option<Mutex<System>>,
+    cpu_usage: AtomicUsize,
     memory_usage: AtomicUsize,
+    total_memory: AtomicUsize,
+    self_used_memory: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -96,6 +102,25 @@ pub struct FileCacheStats {
 
 impl MonitoringState {
     pub fn new() -> Self {
+        let system_result = System::new_all();
+        let mut system_option = None;
+        let mut total_memory = 0;
+
+        match system_result {
+            Ok(system) => {
+                total_memory = system.total_memory() as usize;
+                system_option = Some(Mutex::new(system));
+            }
+            Err(e) => {
+                error!("Failed to initialize system data: {:?}", e);
+            }
+        }
+
+        let pid_option = match get_current_pid() {
+            Ok(pid) => Some(pid),
+            Err(_) => None,
+        };
+
         MonitoringState {
             monitor_tick: AtomicUsize::new(0),
             requests_served: AtomicUsize::new(0),         // Updated from http server
@@ -105,7 +130,12 @@ impl MonitoringState {
             server_start_time: SystemTime::now(),         // Server start time is set when the monitoring state is initialized
             binding_states: DashMap::new(),
             site_states: DashMap::new(),
+            system_data: system_option,
+            cpu_usage: AtomicUsize::new(0),
             memory_usage: AtomicUsize::new(0),
+            total_memory: AtomicUsize::new(total_memory),
+            self_used_memory: AtomicUsize::new(0),
+            pid: pid_option,
         }
     }
 
@@ -232,8 +262,21 @@ impl MonitoringState {
             }
 
             // Update system info
-            if let Some(usage) = memory_stats() {
-                monitoring_state.memory_usage.store(usage.physical_mem, Ordering::Relaxed);
+            if let Some(system_mutex) = &monitoring_state.system_data {
+                if let Ok(mut system) = system_mutex.try_lock() {
+                    system.refresh_cpu_usage();
+                    system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+                    if let Some(pid) = monitoring_state.pid {
+                        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+
+                        if let Some(process) = system.process(pid) {
+                            monitoring_state.self_used_memory.store(process.memory() as usize, Ordering::Relaxed);
+                        }
+                    }
+
+                    monitoring_state.cpu_usage.store(system.global_cpu_usage() as usize, Ordering::Relaxed);
+                    monitoring_state.memory_usage.store(system.used_memory() as usize, Ordering::Relaxed);
+                }
             }
 
             let elapsed_secs = last_update_instant.elapsed().as_secs_f64();
@@ -383,6 +426,9 @@ impl MonitoringState {
             "site_states": site_states,
             "binding_states": binding_states,
             "memory_usage": monitoring_state.memory_usage.load(Ordering::Relaxed),
+            "total_memory": monitoring_state.total_memory,
+            "cpu_usage": monitoring_state.cpu_usage.load(Ordering::Relaxed),
+            "self_used_memory": monitoring_state.self_used_memory.load(Ordering::Relaxed),
         })
     }
 }
