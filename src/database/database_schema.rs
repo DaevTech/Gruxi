@@ -136,6 +136,14 @@ fn get_init_sql() -> Vec<String> {
         header_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(header_is_enabled IN (0, 1))
     );"
         .to_string(),
+        // A row marks the pair as Gruxi-generated; configured certificates remain in sites/server_settings.
+        "CREATE TABLE IF NOT EXISTS generated_tls_certificates (
+        owner TEXT PRIMARY KEY,
+        cert_path TEXT NOT NULL,
+        key_path TEXT NOT NULL,
+        hostnames TEXT NOT NULL
+    );"
+        .to_string(),
         // Junction table for many-to-many relationship between bindings and sites
         "CREATE TABLE IF NOT EXISTS binding_sites (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

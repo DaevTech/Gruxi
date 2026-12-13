@@ -23,7 +23,7 @@ pub struct Configuration {
     pub php_cgi_handlers: Vec<PhpCgi>,
 }
 
-pub const CURRENT_CONFIGURATION_VERSION: i32 = 16;
+pub const CURRENT_CONFIGURATION_VERSION: i32 = 17;
 
 impl Default for Configuration {
     fn default() -> Self {

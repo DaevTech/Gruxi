@@ -146,20 +146,33 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
     if binding_runtime.binding.is_tls {
         let mut site_changes = get_site_manager().subscribe_changes();
         // Build unified TLS acceptor that handles both ACME and manual certificates
-        let tls_acceptor = select! {
-            _ = binding_runtime.stop_binding_token.cancelled() => return,
-            result = build_unified_tls_acceptor(&binding_runtime.binding) => match result {
-                Ok(acceptor) => acceptor,
-                Err(e) => {
-                    error!("TLS setup failed for {}:{} => {}", binding_runtime.binding.ip, binding_runtime.binding.port, e);
-                    return;
+        let tls_acceptor = loop {
+            let result = select! {
+                _ = binding_runtime.stop_binding_token.cancelled() => return,
+                result = build_unified_tls_acceptor(&binding_runtime.binding) => result,
+            };
+            match result {
+                Ok(acceptor) => break acceptor,
+                Err(error) => {
+                    error!("TLS setup failed for {}:{} => {}", binding_runtime.binding.ip, binding_runtime.binding.port, error);
+                    select! {
+                        _ = binding_runtime.stop_binding_token.cancelled() => return,
+                        changed = site_changes.changed() => {
+                            if changed.is_err() {
+                                error!("Site change notifications stopped for binding {}", binding_runtime.binding.id);
+                                return;
+                            }
+                        }
+                        _ = sleep(Duration::from_secs(10)) => {}
+                    }
                 }
-            },
+            }
         };
 
         let (acceptor_updates, tls_acceptor) = watch::channel(tls_acceptor);
         let refresh_runtime = binding_runtime.clone();
         tokio::spawn(async move {
+            let mut retry = false;
             loop {
                 select! {
                     _ = refresh_runtime.stop_binding_token.cancelled() => break,
@@ -170,6 +183,7 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                             break;
                         }
                     }
+                    _ = sleep(Duration::from_secs(10)), if retry => {}
                 }
                 let result = select! {
                     _ = refresh_runtime.stop_binding_token.cancelled() => break,
@@ -178,12 +192,14 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                 };
                 match result {
                     Ok(acceptor) => {
+                        retry = false;
                         if acceptor_updates.send(acceptor).is_err() {
                             break;
                         }
                     }
                     Err(e) => {
                         error!("TLS refresh failed for {}:{}: {}", refresh_runtime.binding.ip, refresh_runtime.binding.port, e);
+                        retry = true;
                     }
                 }
             }

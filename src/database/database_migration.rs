@@ -19,6 +19,7 @@ const MIGRATIONS: &[Migration] = &[
     (13, 14, migrate_db_13_to_14),
     (14, 15, migrate_db_14_to_15),
     (15, 16, migrate_db_15_to_16),
+    (16, 17, migrate_db_16_to_17),
 ];
 
 pub fn migrate_database() -> i32 {
@@ -201,10 +202,29 @@ fn migrate_db_15_to_16(connection: &Connection) -> Result<(), sqlite::Error> {
     connection.execute("ALTER TABLE sites ADD COLUMN header_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(header_is_enabled IN (0, 1));")?;
     connection.execute("UPDATE sites SET rewrite_is_enabled = (rewrite_functions != ''), header_is_enabled = (extra_headers != '');")
 }
+
+fn migrate_db_16_to_17(connection: &Connection) -> Result<(), sqlite::Error> {
+    connection.execute("CREATE TABLE IF NOT EXISTS generated_tls_certificates (owner TEXT PRIMARY KEY, cert_path TEXT NOT NULL, key_path TEXT NOT NULL, hostnames TEXT NOT NULL);")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::database::database_schema::DatabaseSchema;
+
+    #[test]
+    fn generated_tls_migration_preserves_existing_certificate_paths() {
+        let connection = sqlite::open(":memory:").unwrap();
+        connection.execute("CREATE TABLE sites (id TEXT, tls_cert_path TEXT, tls_key_path TEXT);
+            INSERT INTO sites VALUES ('site-1', 'legacy-cert.pem', 'legacy-key.pem');").unwrap();
+        migrate_db_16_to_17(&connection).unwrap();
+        let mut site = connection.prepare("SELECT tls_cert_path, tls_key_path FROM sites WHERE id = 'site-1'").unwrap();
+        assert_eq!(site.next().unwrap(), sqlite::State::Row);
+        assert_eq!(site.read::<String, _>(0).unwrap(), "legacy-cert.pem");
+        assert_eq!(site.read::<String, _>(1).unwrap(), "legacy-key.pem");
+        let mut generated = connection.prepare("SELECT COUNT(*) FROM generated_tls_certificates").unwrap();
+        assert_eq!(generated.next().unwrap(), sqlite::State::Row);
+        assert_eq!(generated.read::<i64, _>(0).unwrap(), 0);
+    }
 
     #[test]
     fn migrations_run_in_sequence_from_version_2() {
@@ -226,11 +246,11 @@ mod tests {
             .unwrap();
         connection.execute("INSERT INTO sites (id, tls_cert_path, tls_key_path) VALUES ('site-1', './certs/site.pem', 'certs/key.pem');").unwrap();
 
-        assert_eq!(apply_migrations(&connection, 2), 16);
+        assert_eq!(apply_migrations(&connection, 2), 17);
 
         let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
         assert_eq!(version.next().unwrap(), sqlite::State::Row);
-        assert_eq!(version.read::<String, _>(0).unwrap(), "16");
+        assert_eq!(version.read::<String, _>(0).unwrap(), "17");
         let mut settings = connection.prepare("SELECT setting_key, setting_value FROM server_settings").unwrap();
         assert_eq!(settings.next().unwrap(), sqlite::State::Row);
         assert_eq!(settings.read::<String, _>(0).unwrap(), "max_body_size");
@@ -253,8 +273,8 @@ mod tests {
     fn migrations_leave_unmatched_versions_unchanged() {
         let connection = sqlite::open(":memory:").unwrap();
         assert_eq!(apply_migrations(&connection, 1), 1);
-        assert_eq!(apply_migrations(&connection, 16), 16);
         assert_eq!(apply_migrations(&connection, 17), 17);
+        assert_eq!(apply_migrations(&connection, 18), 18);
     }
 
     #[test]

@@ -115,10 +115,12 @@ impl AdminPortal {
     }
 
     pub fn apply_site_tls(&self, site: &mut Site) {
-        site.hostnames = if self.tls_automatic_enabled && !self.domain_name.is_empty() {
+        site.hostnames = if self.domain_name.is_empty() {
+            vec!["*".to_string()]
+        } else if self.tls_automatic_enabled {
             vec![self.domain_name.clone()]
         } else {
-            vec!["*".to_string()]
+            vec![self.domain_name.clone(), "*".to_string()]
         };
         site.tls_automatic_enabled = self.tls_automatic_enabled;
         site.tls_cert_path = self.get_tls_certificate_path();

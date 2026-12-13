@@ -3,6 +3,7 @@ use crate::config::site::Site;
 use crate::error;
 use crate::error::{gruxi_error::GruxiError, gruxi_error_enums::{GruxiErrorKind, SiteError}};
 use crate::http::request_response::{gruxi_request::GruxiRequest, gruxi_response::GruxiResponse};
+use crate::tls::http_tls::validate_site_certificate;
 use hyper::StatusCode;
 
 pub(super) fn change_error(error: GruxiError) -> GruxiResponse {
@@ -26,6 +27,7 @@ pub(super) async fn read_site(request: &mut GruxiRequest) -> Result<Site, GruxiR
     let mut site: Site = serde_json::from_slice(&body).map_err(|_| json_error(StatusCode::BAD_REQUEST, "Invalid JSON"))?;
     site.sanitize();
     site.validate().map_err(|errors| json_error(StatusCode::BAD_REQUEST, &errors.join(", ")))?;
+    validate_site_certificate(&site).map_err(|error| json_error(StatusCode::BAD_REQUEST, &error))?;
     for handler in &mut site.request_handlers {
         handler.processor.initialize();
     }
@@ -42,6 +44,19 @@ mod tests {
             .uri("/api/sites")
             .body(Bytes::from(value.to_string()))
             .unwrap())
+    }
+
+    #[tokio::test]
+    async fn site_payload_rejects_certificate_without_hostname_coverage() {
+        let cert = rcgen::generate_simple_self_signed(vec!["one.example".into()]).unwrap();
+        let mut site = Site::new();
+        site.hostnames = vec!["one.example".into()];
+        site.tls_cert_content = cert.cert.pem();
+        site.tls_key_content = cert.signing_key.serialize_pem();
+        let mut value = serde_json::to_value(site).unwrap();
+        assert!(read_site(&mut request(&value)).await.is_ok());
+        value["hostnames"] = serde_json::json!(["one.example", "two.example"]);
+        assert!(read_site(&mut request(&value)).await.is_err());
     }
 
     #[tokio::test]

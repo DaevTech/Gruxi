@@ -391,7 +391,7 @@ impl SiteManager {
         Ok(())
     }
 
-    pub fn record_generated_tls_paths(&self, original: &Arc<SiteRuntime>, is_admin: bool, cert_path: &str, key_path: &str) -> Result<(), GruxiError> {
+    pub fn record_generated_tls_paths(&self, original: &Arc<SiteRuntime>, owner: &str, cert_path: &str, key_path: &str, hostnames: &str) -> Result<(), GruxiError> {
         let configuration = get_configuration_manager();
         let _core_guard = configuration.lock_core_updates()?;
         let _guard = self
@@ -407,40 +407,13 @@ impl SiteManager {
             return Err(GruxiError::new(GruxiErrorKind::Internal("site changed during certificate generation"), original.site.id.clone()));
         }
         let connection = get_database_connection().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ConnectionFailed), e))?;
-        if is_admin {
-            connection.execute("BEGIN IMMEDIATE").map_err(db_error)?;
-            let result = (|| -> Result<(), sqlite::Error> {
-                for (key, value) in [("admin_portal_tls_certificate_path", cert_path), ("admin_portal_tls_key_path", key_path)] {
-                    let mut statement = connection.prepare("UPDATE server_settings SET setting_value = ? WHERE setting_key = ?")?;
-                    statement.bind((1, value))?;
-                    statement.bind((2, key))?;
-                    statement.next()?;
-                }
-                connection.execute("COMMIT")
-            })();
-            if let Err(error) = result {
-                if let Err(rollback) = connection.execute("ROLLBACK") {
-                    warn!("Failed to roll back generated certificate paths: {}", rollback);
-                }
-                return Err(db_error(error));
-            }
-        } else {
-            let mut statement = connection.prepare("UPDATE sites SET tls_cert_path = ?, tls_key_path = ? WHERE id = ?").map_err(db_error)?;
-            statement.bind((1, cert_path)).map_err(db_error)?;
-            statement.bind((2, key_path)).map_err(db_error)?;
-            statement.bind((3, original.site.id.as_str())).map_err(db_error)?;
-            statement.next().map_err(db_error)?;
-        }
-        if is_admin {
-            let core = configuration.set_generated_admin_tls_paths(&_core_guard, cert_path, key_path);
-            self.refresh_admin_tls_locked(&core.admin_portal)?;
-            self.notify_change();
-        } else {
-            let mut site = original.site.clone();
-            site.tls_cert_path = cert_path.to_string();
-            site.tls_key_path = key_path.to_string();
-            slot.store(Arc::new(SiteRuntime::with_processors(site, Arc::clone(&original.processors))));
-        }
+        let mut statement = connection.prepare("INSERT INTO generated_tls_certificates (owner, cert_path, key_path, hostnames) VALUES (?, ?, ?, ?) ON CONFLICT(owner) DO UPDATE SET cert_path=excluded.cert_path, key_path=excluded.key_path, hostnames=excluded.hostnames").map_err(db_error)?;
+        statement.bind((1, owner)).map_err(db_error)?;
+        statement.bind((2, cert_path)).map_err(db_error)?;
+        statement.bind((3, key_path)).map_err(db_error)?;
+        statement.bind((4, hostnames)).map_err(db_error)?;
+        statement.next().map_err(db_error)?;
+        self.notify_change();
         Ok(())
     }
 
@@ -879,7 +852,7 @@ mod tests {
         assert_eq!(*changes.borrow_and_update(), 2);
         for binding_id in [&admin_id, &telemetry_id] {
             let site = manager.get_sites_for_binding(binding_id).remove(0);
-            assert_eq!(site.site.hostnames, vec!["*"]);
+            assert_eq!(site.site.hostnames, vec!["admin.example.com", "*"]);
             assert!(!site.site.tls_automatic_enabled);
         }
     }

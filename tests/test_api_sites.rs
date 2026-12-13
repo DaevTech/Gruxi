@@ -33,7 +33,6 @@ async fn site_crud_and_round_trip() {
     updated["canonical_host"] = json!("EXAMPLE.ORG");
     updated["header_config"] = json!({"extra_headers": [{"key":"X-Example", "value":"O'Reilly=ok"}]});
     updated["rewrite_config"] = json!({"rewrite_functions": ["OnlyWebRootIndexForSubdirs"]});
-    updated["tls_cert_content"] = json!("certificate's content");
     updated["file_cache_config"]["cache_item_size"] = json!(37);
     updated["http_caching_config"] = serde_json::Value::Null;
     let response = client.put(SITES, Some(&updated)).await;
@@ -250,24 +249,19 @@ async fn relationship_changes_refresh_tls_certificates() {
     let relationship = format!("{}/bindings/{}", site.path(), binding.id);
     let initial = server_certificate(port, &hostname).await;
     assert_eq!(client.put(&relationship, None).await.status, 200);
-    let path = timeout(Duration::from_secs(10), async {
+    let attached = timeout(Duration::from_secs(10), async {
         loop {
-            let saved = client.get(site.path()).await;
-            assert_eq!(saved.status, 200, "{}", saved.body);
-            let path = saved.json["tls_cert_path"].as_str().unwrap();
-            if !path.is_empty() {
-                break path.to_owned();
+            let cert = server_certificate(port, &hostname).await;
+            if cert != initial {
+                break cert;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    }).await.expect("Site certificate was not saved after attaching");
-    let mut pem = std::io::BufReader::new(std::fs::File::open(path).unwrap());
-    let attached = rustls_pemfile::certs(&mut pem).next().unwrap().unwrap();
-    assert!(attached.as_ref() != initial, "First TLS binding already served the site's certificate before attaching");
+    }).await.expect("Site certificate was not refreshed after attaching");
 
     timeout(Duration::from_secs(10), async {
         loop {
-            if server_certificate(port, &hostname).await == attached.as_ref() {
+            if server_certificate(port, &hostname).await == attached {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -283,16 +277,16 @@ async fn relationship_changes_refresh_tls_certificates() {
     assert_eq!(client.put(&second_relationship, None).await.status, 200);
     timeout(Duration::from_secs(10), async {
         loop {
-            if server_certificate(second_port, &hostname).await == attached.as_ref() { break; }
+            if server_certificate(second_port, &hostname).await == attached { break; }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await.expect("Second TLS binding did not use the site's certificate");
     assert_eq!(client.delete(&relationship).await.status, 200);
     timeout(Duration::from_secs(10), async {
         loop {
-            if server_certificate(port, &hostname).await != attached.as_ref() { break; }
+            if server_certificate(port, &hostname).await != attached { break; }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await.expect("TLS certificate was not refreshed after detaching");
-    assert_eq!(server_certificate(second_port, &hostname).await, attached.as_ref());
+    assert_eq!(server_certificate(second_port, &hostname).await, attached);
 }

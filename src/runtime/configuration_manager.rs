@@ -58,15 +58,6 @@ impl ConfigurationManager {
             .map_err(|_| GruxiError::new_with_kind_only(GruxiErrorKind::Internal("Core configuration update lock poisoned")))
     }
 
-    pub(crate) fn set_generated_admin_tls_paths(&self, _guard: &MutexGuard<'_, ()>, cert_path: &str, key_path: &str) -> Arc<Core> {
-        let mut core = self.core.load_full().as_ref().clone();
-        core.admin_portal.tls_certificate_path = Some(cert_path.to_string());
-        core.admin_portal.tls_key_path = Some(key_path.to_string());
-        let core = Arc::new(core);
-        self.core.store(Arc::clone(&core));
-        core
-    }
-
     fn check_core_diff(&self, old_core: &Core, new_core: &Core) -> Result<(), GruxiError> {
         self.apply_core_diff(old_core, new_core, get_site_manager(), get_binding_manager(), get_telemetry_binding())
     }

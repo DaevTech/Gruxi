@@ -364,6 +364,10 @@ impl Site {
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Site(SiteError::Referenced)));
             }
             delete_site_handlers(connection, id).map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), e))?;
+            let mut generated = connection.prepare("DELETE FROM generated_tls_certificates WHERE owner = ?").map_err(|e| database_error("Failed to delete generated TLS metadata", e))?;
+            let owner = format!("site:{}", id);
+            generated.bind((1, owner.as_str())).map_err(|e| database_error("Failed to delete generated TLS metadata", e))?;
+            generated.next().map_err(|e| database_error("Failed to delete generated TLS metadata", e))?;
             let delete = || -> Result<(), sqlite::Error> {
                 let mut statement = connection.prepare("DELETE FROM sites WHERE id = ?")?;
                 statement.bind((1, id))?;
@@ -378,9 +382,9 @@ impl Site {
         let hostname_trimmed = hostname.trim();
 
         // Check the basics
-        if hostname_trimmed == "*" {
+        if hostname_trimmed.contains('*') {
             return Err(format!(
-                "Hostname '{}' cannot be wildcard '*' when automatic TLS is enabled - It needs to be public domains, such as example.com",
+                "Hostname '{}' cannot contain a wildcard when automatic TLS is enabled - It needs to be a public domain, such as example.com",
                 hostname_trimmed
             ));
         } else if hostname_trimmed.parse::<std::net::IpAddr>().is_ok() {
@@ -388,6 +392,9 @@ impl Site {
                 "Hostname '{}' cannot be an IP address when automatic TLS is enabled - It needs to be public domains, such as example.com",
                 hostname_trimmed
             ));
+        }
+        if rustls_pki_types::ServerName::try_from(hostname_trimmed).is_err() {
+            return Err(format!("Hostname '{}' is not a valid DNS name for automatic TLS", hostname_trimmed));
         }
 
         // Validate domain with PSL
@@ -483,6 +490,14 @@ mod tests {
             gruxi_error_enums::{GruxiErrorKind, SiteError},
         },
     };
+
+    #[test]
+    fn automatic_tls_rejects_wildcards_and_invalid_dns_names() {
+        assert!(Site::verify_hostname("www.example.com").is_ok());
+        for hostname in ["*", "*.example.com", "bad*.example.com", "bad host.example.com", "127.0.0.1"] {
+            assert!(Site::verify_hostname(hostname).is_err(), "accepted {}", hostname);
+        }
+    }
 
     #[test]
     fn test_site_persistence_existence_and_conflicts() {
