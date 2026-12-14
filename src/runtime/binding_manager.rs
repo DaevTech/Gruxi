@@ -6,11 +6,12 @@ use crate::error::gruxi_error_enums::{DatabaseError, GruxiErrorKind, GruxiRuntim
 use crate::http::tcp_listener::{create_tcp_listener_with_retry, tcp_connection_handler};
 use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::telemetry::init::get_telemetry_binding;
+use crate::tls::http_tls::UnifiedCertResolver;
 use crate::{config::binding::Binding, error::gruxi_error::GruxiError, info};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use std::{net::SocketAddr, sync::OnceLock};
 use tokio::net::TcpListener;
@@ -27,6 +28,7 @@ pub struct BindingRuntime {
     pub binding: Binding,
     pub stop_binding_token: CancellationToken,
     pub http_builder: Builder<TokioExecutor>,
+    pub(crate) tls_resolver: RwLock<Option<Result<Arc<UnifiedCertResolver>, String>>>,
 }
 
 impl BindingRuntime {
@@ -46,6 +48,13 @@ impl BindingRuntime {
             binding,
             stop_binding_token: CancellationToken::new(),
             http_builder,
+            tls_resolver: RwLock::new(None),
+        }
+    }
+
+    pub(crate) fn set_tls_resolver(&self, result: Result<Arc<UnifiedCertResolver>, String>) {
+        if let Ok(mut state) = self.tls_resolver.write() {
+            *state = Some(result);
         }
     }
 }

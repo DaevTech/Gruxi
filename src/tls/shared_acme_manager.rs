@@ -1,3 +1,4 @@
+use crate::config::binding::{Binding, Protocol};
 use crate::core::triggers::get_trigger_handler;
 use crate::file::app_paths::get_app_paths;
 use crate::runtime::configuration_manager::get_configuration_manager;
@@ -5,9 +6,9 @@ use crate::runtime::{binding_manager::get_binding_manager, site_manager::get_sit
 use crate::tls::certificate_cache::{ServingCertificate, cache_path, sync_certificate_directory, write_atomically};
 use crate::{debug, error, trace, warn};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rustls_acme::acme::{LETS_ENCRYPT_PRODUCTION_DIRECTORY, LETS_ENCRYPT_STAGING_DIRECTORY};
+use rustls_acme::acme::{Account, ChallengeType, LETS_ENCRYPT_PRODUCTION_DIRECTORY, LETS_ENCRYPT_STAGING_DIRECTORY};
 use rustls_acme::caches::DirCache;
-use rustls_acme::{AccountCache, AcmeConfig, CertCache, ResolvesServerCertAcme};
+use rustls_acme::{AccountCache, AcmeConfig, CertCache, EventError, EventOk, OrderError, ResolvesServerCertAcme};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io;
@@ -22,12 +23,20 @@ use tokio_util::sync::CancellationToken;
 /// A failing or pending host therefore never affects the certificates served for other hosts.
 struct HostEntry {
     cancel_token: CancellationToken,
+    resolver: Arc<ResolvesServerCertAcme>,
+    errors: StdRwLock<HostErrors>,
+}
+
+#[derive(Default)]
+struct HostErrors {
+    order: Option<String>,
+    account: Option<String>,
+    certificate: Option<String>,
 }
 
 struct ManagerState {
-    /// Account settings the running states were created with (email, staging). A change restarts all hosts.
-    account_key: String,
-    hosts: HashMap<String, HostEntry>,
+    staging: bool,
+    hosts: HashMap<String, Arc<HostEntry>>,
 }
 
 static MANAGER_STATE: Mutex<Option<ManagerState>> = Mutex::const_new(None);
@@ -35,6 +44,11 @@ static RECONCILE_LOCK: Mutex<()> = Mutex::const_new(());
 
 const INITIAL_RECONCILE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONCILE_RETRY_DELAY: Duration = Duration::from_secs(60);
+pub(crate) const MISSING_VALIDATION_BINDING: &str = "Automatic TLS requires an active HTTPS (TCP) binding on port 443";
+
+pub(crate) fn is_validation_binding(binding: &Binding) -> bool {
+    binding.is_tls && binding.protocol == Protocol::Tcp && binding.port == 443
+}
 
 pub fn start_acme_reconciliation() {
     let mut changes = get_site_manager().subscribe_changes();
@@ -55,14 +69,20 @@ where
     Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>,
 {
     let mut retry_delay = INITIAL_RECONCILE_RETRY_DELAY;
+    let mut last_error = None;
     loop {
         let retry = match reconcile().await {
             Ok(()) => {
+                last_error = None;
                 retry_delay = INITIAL_RECONCILE_RETRY_DELAY;
                 false
             }
             Err(e) => {
-                error!("Failed to reconcile ACME certificates: {}", e);
+                let message = e.to_string();
+                if last_error.as_ref() != Some(&message) {
+                    error!("Failed to reconcile ACME certificates: {}", message);
+                    last_error = Some(message);
+                }
                 true
             }
         };
@@ -84,14 +104,47 @@ where
 
 /// Per-hostname resolvers, readable synchronously from the TLS handshake path.
 /// The challenge resolver follows the currently configured ACME account.
-static HOST_RESOLVERS: StdRwLock<Option<HashMap<String, Arc<ResolvesServerCertAcme>>>> = StdRwLock::new(None);
+static HOST_RESOLVERS: StdRwLock<Option<HashMap<String, Arc<HostEntry>>>> = StdRwLock::new(None);
 
 // Serving certificates outlive the account and challenge state that obtained them.
-static SERVING_CERTIFICATES: StdRwLock<Option<HashMap<String, ServingCertificate>>> = StdRwLock::new(None);
+static SERVING_CERTIFICATES: StdRwLock<Option<HashMap<String, AcmeCertificate>>> = StdRwLock::new(None);
 static CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[derive(Debug)]
+pub(super) struct AcmeCertificate {
+    pub(super) certificate: ServingCertificate,
+    pub(super) staging: bool,
+}
+
 pub(super) fn get_acme_certificate(hostname: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
-    SERVING_CERTIFICATES.read().ok()?.as_ref()?.get(hostname)?.current_key()
+    SERVING_CERTIFICATES.read().ok()?.as_ref()?.get(hostname)?.certificate.current_key()
+}
+
+pub(super) fn get_acme_certificate_health(hostname: &str) -> Option<(i64, bool)> {
+    let certificates = SERVING_CERTIFICATES.read().ok()?;
+    let cert = certificates.as_ref()?.get(hostname)?;
+    cert.certificate.current_key()?;
+    Some((cert.certificate.expires_at(), cert.staging))
+}
+
+pub(crate) fn acme_error(hostname: &str) -> Option<String> {
+    let host = HOST_RESOLVERS.read().ok()?.as_ref()?.get(hostname)?.clone();
+    let errors = host.errors.read().ok()?;
+    let messages: Vec<_> = [&errors.order, &errors.certificate, &errors.account].into_iter().flatten().map(String::as_str).collect();
+    (!messages.is_empty()).then(|| messages.join("\n"))
+}
+
+fn acme_error_message(error: &EventError<io::Error, io::Error>) -> String {
+    let message = match error {
+        EventError::Order(OrderError::BadAuth(auth)) => auth.challenges.iter()
+            .find(|challenge| challenge.typ == ChallengeType::TlsAlpn01)
+            .and_then(|challenge| challenge.error.as_ref()?.detail.as_deref())
+            .map_or_else(|| format!("ACME TLS-ALPN-01 validation failed ({:?})", auth.status), |detail| format!("ACME validation failed: {detail}")),
+        EventError::Order(OrderError::BadOrder(order)) => order.error.as_ref().and_then(|problem| problem.detail.as_deref())
+            .map_or_else(|| format!("ACME order failed ({:?})", order.status), |detail| format!("ACME order failed: {detail}")),
+        _ => format!("ACME {error}"),
+    };
+    message.chars().take(512).collect()
 }
 
 fn read_serving_record(cache_dir: &Path, host: &str) -> io::Result<Option<(String, Vec<u8>)>> {
@@ -115,14 +168,14 @@ fn validated_certificate(host: &str, pem: &[u8]) -> io::Result<ServingCertificat
     Ok(certificate)
 }
 
-pub(super) async fn load_acme_certificate(cache_dir: &Path, host: &str) -> Option<ServingCertificate> {
+pub(super) async fn load_acme_certificate(cache_dir: &Path, host: &str) -> Option<AcmeCertificate> {
     let path = cache_dir.to_owned();
     let name = host.to_owned();
     let record = tokio::task::spawn_blocking(move || read_serving_record(&path, &name)).await;
     match record {
-        Ok(Ok(Some((_, pem)))) => {
+        Ok(Ok(Some((directory, pem)))) => {
             if let Ok(certificate) = validated_certificate(host, &pem) {
-                return Some(certificate);
+                return Some(AcmeCertificate { certificate, staging: directory == LETS_ENCRYPT_STAGING_DIRECTORY });
             }
         }
         Ok(Ok(None)) => {}
@@ -135,7 +188,7 @@ pub(super) async fn load_acme_certificate(cache_dir: &Path, host: &str) -> Optio
         if let Ok(Some(pem)) = cache.load_cert(&domains, directory).await
             && let Ok(certificate) = validated_certificate(host, &pem)
         {
-            return Some(certificate);
+            return Some(AcmeCertificate { certificate, staging: directory == LETS_ENCRYPT_STAGING_DIRECTORY });
         }
     }
     None
@@ -150,7 +203,7 @@ struct PrivateAccountCache(PathBuf);
 
 impl PrivateAccountCache {
     fn account_path(&self, contact: &[String], directory_url: &str) -> PathBuf {
-        // Keep rustls-acme 0.15's filename format so existing account keys are reused.
+        // Keep the legacy filename format for migration. New accounts are keyed by CA directory.
         let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         for address in contact {
             hash.update(address.as_bytes());
@@ -161,23 +214,61 @@ impl PrivateAccountCache {
     }
 }
 
+pub(crate) fn migrate_account_keys(dir: &Path, email: &str) -> io::Result<()> {
+    let cache = PrivateAccountCache(dir.to_owned());
+    let contact = [format!("mailto:{email}")];
+    for directory in [LETS_ENCRYPT_PRODUCTION_DIRECTORY, LETS_ENCRYPT_STAGING_DIRECTORY] {
+        let destination = cache.account_path(&[], directory);
+        if destination.try_exists()? {
+            continue;
+        }
+        match std::fs::read(cache.account_path(&contact, directory)) {
+            Ok(key) => {
+                write_atomically(&destination, &key)?;
+                sync_certificate_directory(dir)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl AccountCache for PrivateAccountCache {
     type EA = io::Error;
 
-    async fn load_account(&self, contact: &[String], directory_url: &str) -> io::Result<Option<Vec<u8>>> {
-        match tokio::fs::read(self.account_path(contact, directory_url)).await {
-            Ok(key) => Ok(Some(key)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+    async fn load_account(&self, _contact: &[String], directory_url: &str) -> io::Result<Option<Vec<u8>>> {
+        let path = self.account_path(&[], directory_url);
+        let dir = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            // Share a single key even when several hosts start together for the first time.
+            let _guard = CACHE_WRITE_LOCK.lock().map_err(|error| io::Error::other(error.to_string()))?;
+            match std::fs::read(&path) {
+                Ok(key) => Ok(Some(key)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let key = Account::generate_key_pair();
+                    write_atomically(&path, &key)?;
+                    sync_certificate_directory(&dir)?;
+                    Ok(Some(key))
+                }
+                Err(error) => Err(error),
+            }
+        }).await?
     }
 
-    async fn store_account(&self, contact: &[String], directory_url: &str, account: &[u8]) -> io::Result<()> {
-        let path = self.account_path(contact, directory_url);
+    async fn store_account(&self, _contact: &[String], directory_url: &str, account: &[u8]) -> io::Result<()> {
+        let path = self.account_path(&[], directory_url);
         let dir = self.0.clone();
         let key = account.to_vec();
         tokio::task::spawn_blocking(move || {
+            let _guard = CACHE_WRITE_LOCK.lock().map_err(|error| io::Error::other(error.to_string()))?;
+            match std::fs::read(&path) {
+                Ok(existing) if existing == key => return Ok(()),
+                Ok(_) => return Err(io::Error::other("A different ACME account key is already cached")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
             write_atomically(&path, &key)?;
             sync_certificate_directory(&dir)
         })
@@ -212,6 +303,7 @@ impl CertCache for ServingCertCache {
     async fn store_cert(&self, domains: &[String], directory_url: &str, pem: &[u8]) -> io::Result<()> {
         let host = domains[0].clone();
         let certificate = validated_certificate(&host, pem)?;
+        let staging = directory_url == LETS_ENCRYPT_STAGING_DIRECTORY;
         let path = cache_path(&self.dir, "serving-acme", &host);
         let record = [directory_url.as_bytes(), b"\n", pem].concat();
         let cancel_token = self.cancel_token.clone();
@@ -222,7 +314,7 @@ impl CertCache for ServingCertCache {
             }
             write_atomically(&path, &record)?;
             SERVING_CERTIFICATES.write().map_err(|error| io::Error::other(error.to_string()))?
-                .get_or_insert_with(HashMap::new).insert(host, certificate);
+                .get_or_insert_with(HashMap::new).insert(host, AcmeCertificate { certificate, staging });
             Ok(())
         }).await?
     }
@@ -231,15 +323,7 @@ impl CertCache for ServingCertCache {
 /// Get the ACME resolver for a hostname, if the host is ACME-managed.
 pub fn get_acme_resolver_for_host(hostname: &str) -> Option<Arc<ResolvesServerCertAcme>> {
     let guard = HOST_RESOLVERS.read().ok()?;
-    guard.as_ref()?.get(&hostname.to_lowercase()).cloned()
-}
-
-/// Whether ACME is configured (account email set), so bindings should accept the ACME TLS-ALPN protocol.
-pub fn is_acme_configured() -> bool {
-    let configuration_manager = get_configuration_manager();
-    let core_config = configuration_manager.get_core().load();
-
-    !core_config.tls_settings.account_email.trim().is_empty()
+    Some(guard.as_ref()?.get(&hostname.to_lowercase())?.resolver.clone())
 }
 
 /// Stop certificate ordering and drop the challenge resolvers.
@@ -263,23 +347,18 @@ pub async fn initialize_shared_acme_manager() -> Result<(), Box<dyn std::error::
     let configuration_manager = get_configuration_manager();
     let core_config = configuration_manager.get_core().load();
 
-    let tls_settings = &core_config.tls_settings;
-
-    // ACME requires an account email to create/register the account.
-    if tls_settings.account_email.trim().is_empty() {
-        debug!("ACME not enabled: no account email configured");
+    let staging = core_config.tls_settings.use_staging_server;
+    let (has_validation_binding, desired) = tokio::task::spawn_blocking(collect_acme_domains).await??;
+    if !has_validation_binding {
         shutdown_shared_acme_manager().await;
-        return Ok(());
+        return Err(MISSING_VALIDATION_BINDING.into());
     }
 
-    let desired = collect_acme_domains()?;
     if desired.is_empty() {
         debug!("ACME not enabled: no valid domains found with tls_automatic_enabled");
         shutdown_shared_acme_manager().await;
         return Ok(());
     }
-
-    let account_key = format!("{}|{}", tls_settings.account_email.trim().to_lowercase(), tls_settings.use_staging_server);
 
     let app_paths = get_app_paths();
     let cache_dir = app_paths.certificates_dir.join("cache");
@@ -287,11 +366,14 @@ pub async fn initialize_shared_acme_manager() -> Result<(), Box<dyn std::error::
     let mut state_guard = MANAGER_STATE.lock().await;
 
     // Restart ordering and validation for the new account. Serving certificates stay available.
-    if state_guard.as_ref().is_some_and(|s| s.account_key != account_key) {
+    if state_guard.as_ref().is_some_and(|s| s.staging != staging) {
         if let Some(old) = state_guard.take() {
             for (_, host) in old.hosts {
                 host.cancel_token.cancel();
             }
+        }
+        if let Ok(mut resolvers) = HOST_RESOLVERS.write() {
+            *resolvers = None;
         }
     }
     if let Ok(mut resolvers) = HOST_RESOLVERS.write()
@@ -301,7 +383,7 @@ pub async fn initialize_shared_acme_manager() -> Result<(), Box<dyn std::error::
     }
 
     let state = state_guard.get_or_insert_with(|| ManagerState {
-        account_key: account_key.clone(),
+        staging,
         hosts: HashMap::new(),
     });
 
@@ -325,24 +407,22 @@ pub async fn initialize_shared_acme_manager() -> Result<(), Box<dyn std::error::
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         let acme_config = AcmeConfig::new_with_provider(vec![host.clone()], provider.into())
             .cache_compose(ServingCertCache { dir: cache_dir.clone(), cancel_token: cancel_token.clone() }, PrivateAccountCache(cache_dir.clone()))
-            .directory_lets_encrypt(!tls_settings.use_staging_server)
-            // rustls-acme requires `mailto:` prefix.
-            .contact_push(format!("mailto:{}", tls_settings.account_email.trim()));
+            .directory_lets_encrypt(!staging);
 
         let acme_state = acme_config.state();
-        let resolver = acme_state.resolver();
+        let entry = Arc::new(HostEntry { cancel_token, resolver: acme_state.resolver(), errors: StdRwLock::new(HostErrors::default()) });
 
         if let Ok(mut resolvers) = HOST_RESOLVERS.write() {
-            resolvers.get_or_insert_with(HashMap::new).insert(host.clone(), resolver);
+            resolvers.get_or_insert_with(HashMap::new).insert(host.clone(), entry.clone());
         }
 
-        // Small stagger avoids concurrent first-time account creation racing in the shared cache.
+        // Stagger initial orders when many hostnames are added at once.
         let start_delay = Duration::from_millis((started * 500).min(10_000));
         started += 1;
-        spawn_acme_polling_task(host.clone(), acme_state, cancel_token.clone(), start_delay);
-        state.hosts.insert(host.clone(), HostEntry { cancel_token });
+        spawn_acme_polling_task(host.clone(), acme_state, entry.clone(), start_delay);
+        state.hosts.insert(host.clone(), entry);
 
-        trace!("ACME host added: {} (staging={}, cache_dir='{}')", host, tls_settings.use_staging_server, cache_dir.display());
+        trace!("ACME host added: {} (staging={}, cache_dir='{}')", host, staging, cache_dir.display());
     }
 
     Ok(())
@@ -356,12 +436,23 @@ pub async fn get_shared_acme_domains() -> HashSet<String> {
 }
 
 /// Collect all ACME-enabled hostnames across all TLS bindings
-fn collect_acme_domains() -> Result<BTreeSet<String>, Box<dyn std::error::Error + Send + Sync>> {
+fn collect_acme_domains() -> Result<(bool, BTreeSet<String>), Box<dyn std::error::Error + Send + Sync>> {
     let mut all_domains: BTreeSet<String> = BTreeSet::new();
-    let bindings = get_binding_manager().lock().map_err(|_| "binding manager lock poisoned")?;
-    for runtime in bindings.get_binding_runtimes() {
+    let mut bindings = get_binding_manager().lock().map_err(|_| "binding manager lock poisoned")?;
+    if !bindings.get_binding_runtimes().iter().any(|runtime| is_validation_binding(&runtime.binding)) {
+        let configured = bindings.get_configuration_bindings().map_err(|error| format!("{MISSING_VALIDATION_BINDING}. Could not load bindings: {error:?}"))?;
+        for binding in configured.into_iter().filter(is_validation_binding) {
+            let _ = bindings.add_binding(binding);
+        }
+    }
+    let runtimes = bindings.get_binding_runtimes();
+    let has_validation_binding = runtimes.iter().any(|runtime| is_validation_binding(&runtime.binding));
+    if !has_validation_binding {
+        return Ok((false, all_domains));
+    }
+    for runtime in runtimes {
         let binding = &runtime.binding;
-        if !binding.is_tls {
+        if !binding.is_tls || binding.protocol != Protocol::Tcp {
             continue;
         }
 
@@ -379,12 +470,12 @@ fn collect_acme_domains() -> Result<BTreeSet<String>, Box<dyn std::error::Error 
         }
     }
 
-    Ok(all_domains)
+    Ok((has_validation_binding, all_domains))
 }
 
 /// Spawn a background task that drives certificate acquisition and renewal for a single host.
 /// The task stops when its cancellation token is cancelled or on shutdown.
-fn spawn_acme_polling_task(host: String, mut acme_state: rustls_acme::AcmeState<io::Error, io::Error>, cancel_token: CancellationToken, start_delay: Duration) {
+fn spawn_acme_polling_task(host: String, mut acme_state: rustls_acme::AcmeState<io::Error, io::Error>, entry: Arc<HostEntry>, start_delay: Duration) {
     tokio::spawn(async move {
         trace!("ACME polling task started for {}", host);
 
@@ -394,14 +485,14 @@ fn spawn_acme_polling_task(host: String, mut acme_state: rustls_acme::AcmeState<
         if !start_delay.is_zero() {
             tokio::select! {
                 _ = tokio::time::sleep(start_delay) => {}
-                _ = cancel_token.cancelled() => return,
+                _ = entry.cancel_token.cancelled() => return,
                 _ = shutdown_token.cancelled() => return,
             }
         }
 
         loop {
             tokio::select! {
-                _ = cancel_token.cancelled() => {
+                _ = entry.cancel_token.cancelled() => {
                     debug!("ACME polling task for {} cancelled", host);
                     break;
                 }
@@ -413,13 +504,31 @@ fn spawn_acme_polling_task(host: String, mut acme_state: rustls_acme::AcmeState<
                     match event {
                         Some(Ok(ok)) => {
                             trace!("ACME event for {}: {:?}", host, ok);
+                            if let Ok(mut errors) = entry.errors.write() {
+                                match ok {
+                                    EventOk::DeployedNewCert => errors.order = None,
+                                    EventOk::DeployedCachedCert | EventOk::CertCacheStore => errors.certificate = None,
+                                    EventOk::AccountCacheStore => errors.account = None,
+                                }
+                            }
                         }
                         Some(Err(err)) => {
                             // Ordering failures leave the serving certificate available.
                             warn!("ACME error for {}: {:?}", host, err);
+                            if let Ok(mut errors) = entry.errors.write() {
+                                let message = Some(acme_error_message(&err));
+                                match err {
+                                    EventError::Order(_) => errors.order = message,
+                                    EventError::AccountCacheLoad(_) | EventError::AccountCacheStore(_) => errors.account = message,
+                                    _ => errors.certificate = message,
+                                }
+                            }
                         }
                         None => {
-                            debug!("ACME event stream for {} ended", host);
+                            error!("ACME event stream for {} ended", host);
+                            if let Ok(mut errors) = entry.errors.write() {
+                                errors.order = Some("ACME worker stopped".into());
+                            }
                             break;
                         }
                     }
@@ -438,7 +547,7 @@ mod tests {
     use tokio::fs;
 
     #[tokio::test]
-    async fn private_account_cache_preserves_legacy_keys_and_replaces_them() {
+    async fn private_account_cache_migrates_legacy_keys_and_reuses_them() {
         use crate::tls::certificate_cache::prepare_cache_directory;
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
@@ -453,7 +562,6 @@ mod tests {
         prepare_cache_directory(&dir).unwrap();
         #[cfg(unix)]
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
-        assert!(cache.load_account(&contact, issuer).await.unwrap().is_none());
         legacy.store_account(&contact, issuer, b"legacy key").await.unwrap();
         legacy.store_cert(&domains, issuer, b"legacy certificate bundle").await.unwrap();
 
@@ -472,14 +580,20 @@ mod tests {
                 assert_eq!(entry.unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o600);
             }
         }
-        assert_eq!(cache.load_account(&contact, issuer).await.unwrap().unwrap(), b"legacy key");
+        migrate_account_keys(&dir, "admin@example.com").unwrap();
+        assert_eq!(cache.load_account(&[], issuer).await.unwrap().unwrap(), b"legacy key");
         assert_eq!(legacy.load_cert(&domains, issuer).await.unwrap().unwrap(), b"legacy certificate bundle");
 
-        cache.store_account(&contact, issuer, b"replacement key").await.unwrap();
-        assert_eq!(legacy.load_account(&contact, issuer).await.unwrap().unwrap(), b"replacement key");
-        assert!(cache.load_account(&contact, LETS_ENCRYPT_STAGING_DIRECTORY).await.unwrap().is_none());
+        legacy.store_account(&contact, issuer, b"replacement key").await.unwrap();
+        migrate_account_keys(&dir, "admin@example.com").unwrap();
+        assert_eq!(cache.load_account(&[], issuer).await.unwrap().unwrap(), b"legacy key");
+        let (first, second) = tokio::join!(
+            cache.load_account(&[], LETS_ENCRYPT_STAGING_DIRECTORY),
+            cache.load_account(&[], LETS_ENCRYPT_STAGING_DIRECTORY),
+        );
+        assert_eq!(first.unwrap().unwrap(), second.unwrap().unwrap());
         #[cfg(unix)]
-        assert_eq!(std::fs::metadata(cache.account_path(&contact, issuer)).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(cache.account_path(&[], issuer)).unwrap().permissions().mode() & 0o777, 0o600);
         fs::remove_dir_all(dir).await.unwrap();
     }
 
@@ -504,7 +618,7 @@ mod tests {
 
         DirCache::new(&dir).store_cert(&domains, LETS_ENCRYPT_PRODUCTION_DIRECTORY, first_pem.as_bytes()).await.unwrap();
         let legacy = load_acme_certificate(&dir, &host).await.unwrap();
-        assert_eq!(legacy.current_key().unwrap().cert[0], *first.cert.der());
+        assert_eq!(legacy.certificate.current_key().unwrap().cert[0], *first.cert.der());
         old_account.load_cert(&domains, LETS_ENCRYPT_PRODUCTION_DIRECTORY).await.unwrap().unwrap();
         old_account.cancel_token.cancel();
 
@@ -512,12 +626,14 @@ mod tests {
         assert!(new_account.store_cert(&domains, LETS_ENCRYPT_STAGING_DIRECTORY, bundle(&unrelated).as_bytes()).await.is_err());
         assert!(new_account.store_cert(&domains, LETS_ENCRYPT_STAGING_DIRECTORY, expired_pem.as_bytes()).await.is_err());
         assert_eq!(get_acme_certificate(&host).unwrap().cert[0], *first.cert.der());
-        assert_eq!(load_acme_certificate(&dir, &host).await.unwrap().current_key().unwrap().cert[0], *first.cert.der());
+        assert_eq!(load_acme_certificate(&dir, &host).await.unwrap().certificate.current_key().unwrap().cert[0], *first.cert.der());
 
         new_account.store_cert(&domains, LETS_ENCRYPT_STAGING_DIRECTORY, second_pem.as_bytes()).await.unwrap();
         assert!(old_account.store_cert(&domains, LETS_ENCRYPT_PRODUCTION_DIRECTORY, first_pem.as_bytes()).await.is_err());
         assert_eq!(get_acme_certificate(&host).unwrap().cert[0], *second.cert.der());
-        assert_eq!(load_acme_certificate(&dir, &host).await.unwrap().current_key().unwrap().cert[0], *second.cert.der());
+        let certificate = load_acme_certificate(&dir, &host).await.unwrap();
+        assert!(certificate.staging);
+        assert_eq!(certificate.certificate.current_key().unwrap().cert[0], *second.cert.der());
         fs::remove_dir_all(dir).await.unwrap();
     }
 

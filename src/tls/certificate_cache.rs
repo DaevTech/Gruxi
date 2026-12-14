@@ -45,6 +45,10 @@ impl ServingCertificate {
         let now = chrono::Utc::now().timestamp();
         (self.not_before <= now && now <= self.not_after).then(|| Arc::clone(&self.key))
     }
+
+    pub(super) fn expires_at(&self) -> i64 {
+        self.not_after
+    }
 }
 
 pub(super) fn certified_key(certs: Vec<CertificateDer<'static>>, key: &PrivateKeyDer<'_>) -> Result<CertifiedKey, String> {

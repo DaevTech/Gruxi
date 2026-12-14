@@ -2,7 +2,7 @@ use crate::runtime::site_manager::{get_site_manager, SiteRuntime};
 use crate::file::app_paths::get_app_paths;
 use crate::core::database_connection::get_database_connection;
 use crate::tls::certificate_cache::{ServingCertificate, cache_path, certified_key, encode_pem, sync_certificate_directory, write_atomically};
-use crate::tls::shared_acme_manager::{get_acme_certificate, get_acme_resolver_for_host, is_acme_configured, load_acme_certificate};
+use crate::tls::shared_acme_manager::{AcmeCertificate, get_acme_certificate, get_acme_certificate_health, get_acme_resolver_for_host, is_validation_binding, load_acme_certificate};
 use crate::{debug, warn};
 use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::{CertificateDer, DnsName, PrivateKeyDer};
@@ -16,7 +16,7 @@ use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
 use tokio_rustls::rustls::sign::CertifiedKey as RustlsCertifiedKey;
 use tokio_rustls::rustls::{self, ServerConfig as RustlsServerConfig};
 
-use crate::config::binding::{Binding, Protocol};
+use crate::config::binding::Binding;
 use crate::config::admin_portal::AdminPortal;
 use crate::config::site::Site;
 use std::sync::Arc;
@@ -85,10 +85,12 @@ pub struct UnifiedCertResolver {
     failed_manual_hosts: HashSet<String>,
     manual_fallback: Option<Arc<ManualCertificate>>,
     generated_fallback: Option<Arc<ServingCertificate>>,
+    fallback_error: Option<String>,
     needs_retry: bool,
+    site_errors: HashMap<String, String>,
     is_public_acme_listener: bool,
     acme_hosts: HashSet<String>,
-    cached_acme_certs: HashMap<String, ServingCertificate>,
+    cached_acme_certs: HashMap<String, AcmeCertificate>,
     retained_site_certs: HashMap<String, Arc<ServingCertificate>>,
 }
 
@@ -127,8 +129,10 @@ impl UnifiedCertResolver {
             failed_manual_hosts: HashSet::new(),
             manual_fallback: None,
             generated_fallback: None,
+            fallback_error: None,
             needs_retry: false,
-            is_public_acme_listener: binding.is_tls && binding.protocol == Protocol::Tcp && binding.port == 443,
+            site_errors: HashMap::new(),
+            is_public_acme_listener: is_validation_binding(binding),
             acme_hosts: HashSet::new(),
             cached_acme_certs: HashMap::new(),
             retained_site_certs: HashMap::new(),
@@ -138,6 +142,48 @@ impl UnifiedCertResolver {
     fn accepts_acme_challenge_for(&self, hostname: &str) -> bool {
         // The public validation listener can answer for managed names on other bindings.
         self.is_public_acme_listener || self.acme_hosts.contains(hostname)
+    }
+
+    pub(crate) fn site_certificate_health(&self, site: &Site, hostname: &str) -> (Option<i64>, Option<String>) {
+        let (expiry, error) = if site.tls_automatic_enabled {
+            if !self.acme_hosts.contains(hostname) {
+                return (None, Some("HTTPS listener is updating for this hostname".into()));
+            }
+            let acme = get_acme_certificate_health(hostname).or_else(|| {
+                let cert = self.cached_acme_certs.get(hostname)?;
+                cert.certificate.current_key()?;
+                Some((cert.certificate.expires_at(), cert.staging))
+            });
+            if let Some((expiry, staging)) = acme {
+                (Some(expiry), staging.then(|| "Serving a Let's Encrypt staging certificate".into()))
+            } else if let Some(cert) = self.retained_site_certs.get(hostname).filter(|cert| cert.current_key().is_some()) {
+                (Some(cert.expires_at()), Some("Automatic certificate pending. Serving a retained certificate".into()))
+            } else {
+                let error = self.fallback_error.clone().unwrap_or_else(|| "Waiting for a valid automatic certificate".into());
+                (None, Some(error))
+            }
+        } else {
+            let cert = if hostname == "*" || hostname.parse::<std::net::IpAddr>().is_ok() {
+                self.manual_fallback.as_ref()
+            } else {
+                self.manual_certs.get(hostname)
+            };
+            if let Some(cert) = cert.filter(|cert| cert.matches_source(site)) {
+                let error = if cert.certificate.current_key().is_none() {
+                    Some("TLS certificate is outside its validity period".into())
+                } else if hostname != "*" && cert.certificate.for_hostname(hostname).is_none() {
+                    Some("TLS certificate does not cover this hostname".into())
+                } else if site.tls_cert_path.is_empty() && site.tls_cert_content.is_empty() {
+                    Some("Serving a generated self-signed certificate".into())
+                } else {
+                    None
+                };
+                (Some(cert.certificate.expires_at()), error)
+            } else {
+                (None, Some("No valid certificate installed for this hostname".into()))
+            }
+        };
+        (expiry, self.site_errors.get(&site.id).cloned().or(error))
     }
 }
 
@@ -153,7 +199,7 @@ impl ResolvesServerCert for UnifiedCertResolver {
 
         if let Some(domain) = sni_name.as_ref().filter(|name| self.acme_hosts.contains(*name)) {
             let cert = get_acme_certificate(domain)
-                .or_else(|| self.cached_acme_certs.get(domain)?.current_key())
+                .or_else(|| self.cached_acme_certs.get(domain)?.certificate.current_key())
                 .or_else(|| self.retained_site_certs.get(domain)?.current_key());
             if cert.is_some() {
                 return cert;
@@ -238,6 +284,7 @@ async fn build_unified_cert_resolver_for_sites(
             Ok(cert) => Some(cert),
             Err(error) => {
                 resolver.needs_retry = true;
+                resolver.site_errors.insert(site.id.clone(), error.to_string());
                 warn!("TLS certificate for binding '{}', site '{}', hosts {:?}: {}", binding.id, site.id, site.hostnames, error);
                 None
             }
@@ -251,6 +298,7 @@ async fn build_unified_cert_resolver_for_sites(
             if !is_ip && DnsName::try_from(name.as_str()).is_err() {
                 resolver.needs_retry = true;
                 warn!("Invalid TLS hostname '{}' for binding '{}', site '{}'", hostname, binding.id, site.id);
+                resolver.site_errors.entry(site.id.clone()).or_insert_with(|| format!("Invalid TLS hostname '{hostname}'"));
                 resolver.failed_manual_hosts.insert(name);
                 continue;
             }
@@ -266,6 +314,7 @@ async fn build_unified_cert_resolver_for_sites(
             if fresh.is_some() {
                 resolver.needs_retry = true;
                 warn!("TLS certificate does not cover '{}' for binding '{}', site '{}'", hostname, binding.id, site.id);
+                resolver.site_errors.entry(site.id.clone()).or_insert_with(|| format!("TLS certificate does not cover '{hostname}'"));
             }
             let retained = previous
                 .and_then(|resolver| {
@@ -305,10 +354,13 @@ async fn build_unified_cert_resolver_for_sites(
         {
             let path = cache_path(&cache_dir, "serving-site", &site.id);
             let pem = encode_pem(&cert.cert, &key);
-            match tokio::task::spawn_blocking(move || write_atomically(&path, pem.as_bytes())).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => warn!("Failed to retain TLS certificate for site '{}': {}", site.id, error),
-                Err(error) => warn!("TLS certificate cache task failed for site '{}': {}", site.id, error),
+            let result = tokio::task::spawn_blocking(move || write_atomically(&path, pem.as_bytes())).await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()));
+            if let Err(error) = result {
+                warn!("Failed to retain TLS certificate for site '{}': {}", site.id, error);
+                resolver.site_errors.entry(site.id.clone()).or_insert_with(|| format!("Failed to retain TLS certificate: {error}"));
+                resolver.needs_retry = true;
             }
         }
     }
@@ -319,6 +371,7 @@ async fn build_unified_cert_resolver_for_sites(
             Ok(Ok(cert)) => resolver.generated_fallback = Some(Arc::new(cert)),
             result => {
                 warn!("TLS fallback unavailable for binding '{}': {:?}", binding.id, result);
+                resolver.fallback_error = Some(format!("Automatic certificate unavailable and TLS fallback failed: {result:?}"));
                 resolver.needs_retry = true;
                 resolver.generated_fallback = previous.and_then(|resolver| resolver.generated_fallback.clone());
             }
@@ -606,9 +659,6 @@ pub(crate) async fn build_tls_acceptor_update(
 ) -> Result<TlsAcceptorUpdate, Box<dyn std::error::Error + Send + Sync>> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
 
-    // Get the shared ACME resolver if available (already initialized during server startup)
-    let has_acme = is_acme_configured();
-
     // Build the unified cert resolver with ACME and manual certs
     let resolver = Arc::new(build_cert_resolver(binding, previous).await);
 
@@ -619,10 +669,8 @@ pub(crate) async fn build_tls_acceptor_update(
         .with_no_client_auth()
         .with_cert_resolver(resolver.clone());
 
-    // Enable ALPN for HTTP/2 and HTTP/1.1, and add ACME TLS-ALPN-01 protocol if ACME is enabled
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    if has_acme {
-        // TLS-ALPN-01 protocol identifier for ACME challenges
+    if resolver.is_public_acme_listener || !resolver.acme_hosts.is_empty() {
         server_config.alpn_protocols.push(rustls_acme::acme::ACME_TLS_ALPN_NAME.to_vec());
     }
 

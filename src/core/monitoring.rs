@@ -1,12 +1,14 @@
 use crate::admin_portal::init::ADMIN_PORTAL_SITE_ID;
 use crate::config::binding::Protocol::{self};
-use crate::runtime::binding_manager::get_binding_manager;
+use crate::config::site::Site;
+use crate::runtime::binding_manager::{BindingRuntime, get_binding_manager};
 use crate::runtime::site_manager::get_site_manager;
 use crate::telemetry::init::TELEMETRY_SITE_ID;
+use crate::tls::shared_acme_manager::{MISSING_VALIDATION_BINDING, acme_error, is_validation_binding};
 use crate::{debug, error};
 use dashmap::DashMap;
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
@@ -69,6 +71,13 @@ pub struct SiteState {
     requests_served_per_sec: AtomicUsize,
     start_time: SystemTime,
     file_cache_stats: FileCacheStats,
+    tls: Option<SiteTlsHealth>,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+struct SiteTlsHealth {
+    error: Option<String>,
+    expires_at: Option<i64>,
 }
 
 impl Default for SiteState {
@@ -80,6 +89,7 @@ impl Default for SiteState {
             requests_served_last: AtomicUsize::new(0),
             requests_served_per_sec: AtomicUsize::new(0),
             start_time: SystemTime::now(),
+            tls: None,
             file_cache_stats: FileCacheStats {
                 enabled: AtomicBool::new(false),
                 current_items: AtomicUsize::new(0),
@@ -183,10 +193,28 @@ impl MonitoringState {
 
     fn sync_sites(&self) {
         let site_manager = get_site_manager();
+        let Ok(binding_manager) = get_binding_manager().lock() else {
+            error!("Failed to lock the binding manager to check site TLS health");
+            return;
+        };
+        let active = binding_manager.get_binding_runtimes().clone();
+        let configured = binding_manager.get_configuration_bindings().unwrap_or_else(|error| {
+            error!("Failed to load configured bindings to check site TLS health: {:?}", error);
+            active.iter().map(|runtime| runtime.binding.clone()).collect()
+        });
+        drop(binding_manager);
+        let has_validation_binding = active.iter().any(|runtime| is_validation_binding(&runtime.binding));
+        let mut tls_bindings = HashMap::<_, Vec<_>>::new();
+        for binding in configured.into_iter().filter(|binding| binding.is_tls) {
+            let runtime = active.iter().find(|runtime| runtime.binding.id == binding.id && runtime.binding.is_tls);
+            for site in site_manager.get_sites_for_binding(&binding.id) {
+                tls_bindings.entry(site.site.id.clone()).or_default().push((binding.port, runtime));
+            }
+        }
+
         let mut sites_existing_ids = HashMap::new();
         for site in site_manager.get_sites() {
-            // Exceptions
-            if site.id == ADMIN_PORTAL_SITE_ID || site.id == TELEMETRY_SITE_ID {
+            if site.id == TELEMETRY_SITE_ID || (site.id == ADMIN_PORTAL_SITE_ID && !site.tls_automatic_enabled) {
                 continue;
             }
 
@@ -194,7 +222,9 @@ impl MonitoringState {
             sites_existing_ids.insert(site.id.clone(), true);
 
             if let Some(mut site_state) = self.site_states.get_mut(&site.id) {
+                site_state.site_id.clone_from(&site.id);
                 site_state.site_hostnames = site.hostnames.clone();
+                site_state.tls = site_tls_health(&site, tls_bindings.get(&site.id).map_or(&[], Vec::as_slice), has_validation_binding);
                 site_state.file_cache_stats.enabled.store(site.file_cache_config.is_some(), Ordering::Relaxed);
 
                 if site.file_cache_config.is_some() {
@@ -387,6 +417,7 @@ impl MonitoringState {
                         "requests_served": state.requests_served.load(Ordering::Relaxed),
                         "requests_per_sec": state.requests_served_per_sec.load(Ordering::Relaxed),
                         "uptime_seconds": state.start_time.elapsed().unwrap_or_default().as_secs(),
+                        "tls": state.tls,
                         "file_cache": {
                             "enabled": state.file_cache_stats.enabled.load(Ordering::Relaxed),
                             "current_items": state.file_cache_stats.current_items.load(Ordering::Relaxed),
@@ -433,6 +464,66 @@ impl MonitoringState {
     }
 }
 
+fn site_tls_health(site: &Site, bindings: &[(u16, Option<&Arc<BindingRuntime>>)], has_validation_binding: bool) -> Option<SiteTlsHealth> {
+    if !site.is_enabled || (bindings.is_empty() && !site.tls_automatic_enabled && !site.force_tls) {
+        return None;
+    }
+
+    let mut health = SiteTlsHealth::default();
+    let mut errors = BTreeSet::new();
+    if bindings.is_empty() {
+        errors.insert("Site has no HTTPS binding".into());
+    }
+    if site.tls_automatic_enabled && !has_validation_binding {
+        errors.insert(MISSING_VALIDATION_BINDING.into());
+    }
+
+    let mut hostnames = site.hostnames.iter().map(|host| host.trim().to_ascii_lowercase()).collect::<Vec<_>>();
+    if hostnames.is_empty() {
+        hostnames.push("*".into());
+    }
+    if site.tls_automatic_enabled {
+        for host in &hostnames {
+            if let Err(reason) = Site::verify_hostname(host) {
+                errors.insert(reason);
+            } else if let Some(error) = acme_error(host) {
+                errors.insert(format!("{host}: {error}"));
+            }
+        }
+    }
+
+    for (port, runtime) in bindings {
+        let Some(runtime) = runtime else {
+            errors.insert(format!("HTTPS binding on port {port} is inactive"));
+            continue;
+        };
+        let resolver = runtime.tls_resolver.read().ok();
+        match resolver.as_deref().and_then(Option::as_ref) {
+            Some(Ok(resolver)) => {
+                for host in &hostnames {
+                    let (expiry, error) = resolver.site_certificate_health(site, host);
+                    if let Some(expiry) = expiry {
+                        health.expires_at = Some(health.expires_at.map_or(expiry, |current| current.min(expiry)));
+                    }
+                    if let Some(error) = error {
+                        errors.insert(format!("{host}: {error}"));
+                    }
+                }
+            }
+            Some(Err(error)) => {
+                errors.insert(format!("HTTPS on port {port}: {error}"));
+            }
+            None => {
+                errors.insert(format!("HTTPS on port {port} is starting"));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        health.error = Some(errors.into_iter().collect::<Vec<_>>().join("\n"));
+    }
+    Some(health)
+}
+
 impl Default for MonitoringState {
     fn default() -> Self {
         Self::new()
@@ -443,4 +534,28 @@ static CURRENT_STATE_SINGLETON: OnceLock<MonitoringState> = OnceLock::new();
 
 pub fn get_monitoring_state() -> &'static MonitoringState {
     CURRENT_STATE_SINGLETON.get_or_init(MonitoringState::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::binding::Binding;
+
+    #[test]
+    fn tls_health_reports_missing_bindings_and_listener_errors() {
+        let mut site = Site::new();
+        site.hostnames = vec!["www.example.com".into()];
+        assert!(site_tls_health(&site, &[], false).is_none());
+
+        site.tls_automatic_enabled = true;
+        let health = site_tls_health(&site, &[], false).unwrap();
+        let error = health.error.unwrap();
+        assert!(error.contains("Site has no HTTPS binding"));
+        assert!(error.contains(MISSING_VALIDATION_BINDING));
+
+        let listener = Arc::new(BindingRuntime::new(Binding { is_tls: true, port: 8443, ..Binding::new() }));
+        listener.set_tls_resolver(Err("TLS setup failed".into()));
+        let health = site_tls_health(&site, &[(8443, Some(&listener))], true).unwrap();
+        assert_eq!(health.error.as_deref(), Some("HTTPS on port 8443: TLS setup failed"));
+    }
 }

@@ -155,6 +155,7 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                 Ok(acceptor) => break acceptor,
                 Err(error) => {
                     error!("TLS setup failed for {}:{} => {}", binding_runtime.binding.ip, binding_runtime.binding.port, error);
+                    binding_runtime.set_tls_resolver(Err(error.to_string()));
                     select! {
                         _ = binding_runtime.stop_binding_token.cancelled() => return,
                         changed = site_changes.changed() => {
@@ -169,6 +170,7 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
             }
         };
 
+        binding_runtime.set_tls_resolver(Ok(tls_acceptor.resolver.clone()));
         let (acceptor_updates, tls_acceptor) = watch::channel(tls_acceptor);
         let refresh_runtime = binding_runtime.clone();
         tokio::spawn(async move {
@@ -194,12 +196,14 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                 match result {
                     Ok(acceptor) => {
                         retry = acceptor.needs_retry();
+                        refresh_runtime.set_tls_resolver(Ok(acceptor.resolver.clone()));
                         if acceptor_updates.send(acceptor).is_err() {
                             break;
                         }
                     }
                     Err(e) => {
                         error!("TLS refresh failed for {}:{}: {}", refresh_runtime.binding.ip, refresh_runtime.binding.port, e);
+                        refresh_runtime.set_tls_resolver(Err(format!("TLS refresh failed: {e}")));
                         retry = true;
                     }
                 }

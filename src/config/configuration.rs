@@ -23,7 +23,7 @@ pub struct Configuration {
     pub php_cgi_handlers: Vec<PhpCgi>,
 }
 
-pub const CURRENT_CONFIGURATION_VERSION: i32 = 17;
+pub const CURRENT_CONFIGURATION_VERSION: i32 = 18;
 
 impl Default for Configuration {
     fn default() -> Self {
@@ -133,12 +133,6 @@ impl Configuration {
                     errors.push(format!("PHP-CGI Handler '{}': {}", php_cgi.id, error));
                 }
             }
-        }
-
-        // Validate that account email in TLS settings, if any of the sites have TLS automatic enabled
-        let tls_automatic_sites: Vec<&Site> = self.sites.iter().filter(|s| s.tls_automatic_enabled).collect();
-        if !tls_automatic_sites.is_empty() && self.core.tls_settings.account_email.is_empty() {
-            errors.push("At least one site has TLS automatic enabled, but no account email is set in TLS settings".to_string());
         }
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }

@@ -754,7 +754,6 @@ mod tests {
         };
         let old = Core::new();
         let mut updated = old.clone();
-        updated.tls_settings.account_email = "admin@example.com".into();
         updated.admin_portal.domain_name = "admin.example.com".into();
         updated.admin_portal.tls_automatic_enabled = true;
         updated.telemetry.bearer_token = Some("token".into());
@@ -777,11 +776,7 @@ mod tests {
 
         let mut disabled = staging.clone();
         disabled.telemetry.bearer_token = None;
-        manager.apply_core_diff(&staging, &disabled, &sites, &bindings, binding.clone()).unwrap();
-        changes.borrow_and_update();
-        let mut no_email = disabled.clone();
-        no_email.tls_settings.account_email.clear();
-        manager.apply_core_diff(&disabled, &no_email, &sites, &bindings, binding).unwrap();
+        manager.apply_core_diff(&staging, &disabled, &sites, &bindings, binding).unwrap();
         assert!(changes.has_changed().unwrap());
     }
 
@@ -798,7 +793,7 @@ mod tests {
         let old = Core::new();
         let mut updated = old.clone();
         updated.admin_portal.domain_name = "admin.example.com".into();
-        updated.tls_settings.account_email = "admin@example.com".into();
+        updated.tls_settings.use_staging_server = true;
         updated.telemetry.bearer_token = Some("token".into());
         let changes = sites.subscribe_changes();
         assert!(manager.apply_core_diff(&old, &updated, &sites, &bindings, binding.clone()).is_err());

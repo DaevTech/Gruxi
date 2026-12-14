@@ -98,9 +98,6 @@ impl Core {
                 }
 
                 // TLS settings
-                "tls_account_email" => {
-                    core.tls_settings.account_email = value;
-                }
                 "tls_use_staging_server" => {
                     core.tls_settings.use_staging_server = value.parse::<bool>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse tls_use_staging_server: {}", e)))?;
                 }
@@ -169,7 +166,6 @@ impl Core {
             ("admin_portal_tls_key_path", self.admin_portal.tls_key_path.clone().unwrap_or_default()),
             ("telemetry_bearer_token", self.telemetry.bearer_token.clone().unwrap_or_default()),
             ("admin_portal_allow_unauthenticated_access", self.admin_portal.allow_unauthenticated_access.to_string()),
-            ("tls_account_email", self.tls_settings.account_email.clone()),
             ("tls_use_staging_server", self.tls_settings.use_staging_server.to_string()),
             ("logging_log_rotation_enabled", self.logging.log_rotation_enabled.to_string()),
             ("logging_rotate_by_size", self.logging.rotate_by_size.to_string()),
@@ -212,7 +208,6 @@ impl Core {
         self.server_settings.sanitize();
         self.admin_portal.sanitize();
         self.telemetry.sanitize();
-        self.tls_settings.sanitize();
         self.logging.sanitize();
     }
 
@@ -244,13 +239,6 @@ impl Core {
         if let Err(telemetry_errors) = self.telemetry.validate() {
             for error in telemetry_errors {
                 errors.push(format!("Telemetry: {}", error));
-            }
-        }
-
-        // Validate TLS settings
-        if let Err(tls_errors) = self.tls_settings.validate() {
-            for error in tls_errors {
-                errors.push(format!("TLS Settings: {}", error));
             }
         }
 
@@ -306,7 +294,7 @@ mod tests {
         core.save_to_database(&connection).unwrap();
         let loaded = Core::parse_from_database(Core::load_from_database(&connection).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&loaded).unwrap(), serde_json::to_value(&core).unwrap());
-        assert_eq!(Core::load_from_database(&connection).unwrap().len(), 19);
+        assert_eq!(Core::load_from_database(&connection).unwrap().len(), 18);
     }
 
     #[test]

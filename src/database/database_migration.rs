@@ -20,6 +20,7 @@ const MIGRATIONS: &[Migration] = &[
     (14, 15, migrate_db_14_to_15),
     (15, 16, migrate_db_15_to_16),
     (16, 17, migrate_db_16_to_17),
+    (17, 18, migrate_db_17_to_18),
 ];
 
 pub fn migrate_database() -> i32 {
@@ -206,6 +207,20 @@ fn migrate_db_15_to_16(connection: &Connection) -> Result<(), sqlite::Error> {
 fn migrate_db_16_to_17(connection: &Connection) -> Result<(), sqlite::Error> {
     connection.execute("CREATE TABLE IF NOT EXISTS generated_tls_certificates (owner TEXT PRIMARY KEY, cert_path TEXT NOT NULL, key_path TEXT NOT NULL, hostnames TEXT NOT NULL);")
 }
+
+fn migrate_db_17_to_18(connection: &Connection) -> Result<(), sqlite::Error> {
+    let mut statement = connection.prepare("SELECT setting_value FROM server_settings WHERE setting_key = 'tls_account_email'")?;
+    if statement.next()? == sqlite::State::Row {
+        let email = statement.read::<String, _>(0)?;
+        if !email.trim().is_empty() {
+            let cache_dir = crate::file::app_paths::get_app_paths().certificates_dir.join("cache");
+            crate::tls::shared_acme_manager::migrate_account_keys(&cache_dir, email.trim())
+                .map_err(|error| sqlite::Error { code: None, message: Some(format!("Failed to migrate ACME account keys: {error}")) })?;
+        }
+    }
+    drop(statement);
+    connection.execute("DELETE FROM server_settings WHERE setting_key = 'tls_account_email'")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,16 +256,16 @@ mod tests {
         connection
             .execute(
                 "CREATE TABLE server_settings (setting_key TEXT, setting_value TEXT);
-                INSERT INTO server_settings VALUES ('max_connection_duration_seconds', '120'), ('max_body_size', '1024');",
+                INSERT INTO server_settings VALUES ('max_connection_duration_seconds', '120'), ('max_body_size', '1024'), ('tls_account_email', '');",
             )
             .unwrap();
         connection.execute("INSERT INTO sites (id, tls_cert_path, tls_key_path) VALUES ('site-1', './certs/site.pem', 'certs/key.pem');").unwrap();
 
-        assert_eq!(apply_migrations(&connection, 2), 17);
+        assert_eq!(apply_migrations(&connection, 2), 18);
 
         let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
         assert_eq!(version.next().unwrap(), sqlite::State::Row);
-        assert_eq!(version.read::<String, _>(0).unwrap(), "17");
+        assert_eq!(version.read::<String, _>(0).unwrap(), "18");
         let mut settings = connection.prepare("SELECT setting_key, setting_value FROM server_settings").unwrap();
         assert_eq!(settings.next().unwrap(), sqlite::State::Row);
         assert_eq!(settings.read::<String, _>(0).unwrap(), "max_body_size");
@@ -273,7 +288,6 @@ mod tests {
     fn migrations_leave_unmatched_versions_unchanged() {
         let connection = sqlite::open(":memory:").unwrap();
         assert_eq!(apply_migrations(&connection, 1), 1);
-        assert_eq!(apply_migrations(&connection, 17), 17);
         assert_eq!(apply_migrations(&connection, 18), 18);
     }
 

@@ -142,6 +142,7 @@ const updateStats = async () => {
                 requestsPerSec: site.requests_per_sec || 0,
                 uptime: site.uptime_seconds || 0,
                 fileCache: site.file_cache || {},
+                tls: site.tls,
             }));
 
             // Convert uptime seconds to human readable format
@@ -210,6 +211,11 @@ const refreshStats = async () => {
     } finally {
         isRefreshing.value = false;
     }
+};
+
+const tlsDetails = ({ error, expires_at }) => {
+    const expiry = expires_at == null ? null : new Date(expires_at * 1000).toLocaleString();
+    return [error, expiry && `Certificate expires ${expiry}`].filter(Boolean).join('\n') || 'TLS certificate is valid';
 };
 
 const formatDuration = (seconds) => {
@@ -463,6 +469,7 @@ onUnmounted(() => {
                                 <thead>
                                     <tr>
                                         <th scope="col">Hostnames</th>
+                                        <th scope="col">TLS</th>
                                         <th scope="col" class="numeric-cell">Req / Sec</th>
                                         <th scope="col" class="numeric-cell">Served</th>
                                         <th scope="col">File Cache</th>
@@ -473,6 +480,15 @@ onUnmounted(() => {
                                 <tbody>
                                     <tr v-for="site in stats.sites" :key="site.id">
                                         <td class="hostname-cell">{{ site.hostnames }}</td>
+                                        <td>
+                                            <details v-if="site.tls" class="tls-status">
+                                                <summary class="tls-badge" :class="{ 'tls-error': site.tls.error }" :title="tlsDetails(site.tls)">
+                                                    {{ site.tls.error ? 'TLS ERROR' : 'TLS OK' }}
+                                                </summary>
+                                                <div class="tls-details">{{ tlsDetails(site.tls) }}</div>
+                                            </details>
+                                            <span v-else aria-label="TLS status unavailable">—</span>
+                                        </td>
                                         <td class="numeric-cell">{{ site.requestsPerSec }}</td>
                                         <td class="numeric-cell" :class="{ 'primary-value': site.requests > 0 }">{{ formatRequestCount(site.requests) }}</td>
                                         <td><span class="cache-state" :class="{ enabled: site.fileCache.enabled }">{{ site.fileCache.enabled ? `${site.fileCache.current_items} / ${site.fileCache.max_items}` : 'Disabled' }}</span></td>
@@ -480,7 +496,7 @@ onUnmounted(() => {
                                         <td class="numeric-cell">{{ formatDuration(site.uptime) }}</td>
                                     </tr>
                                     <tr v-if="!stats.sites.length">
-                                        <td colspan="6" class="empty-table-cell">No sites are configured.</td>
+                                        <td colspan="7" class="empty-table-cell">No sites are configured.</td>
                                     </tr>
                                 </tbody>
                             </table>
@@ -1114,6 +1130,30 @@ onUnmounted(() => {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-weight: 600;
     white-space: normal !important;
+}
+
+.tls-badge {
+    display: inline-block;
+    padding: 0.2rem 0.5rem;
+    border-radius: 0.3rem;
+    background: #e7f6ec;
+    color: #155d35;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.tls-badge.tls-error {
+    background: #fcebeb;
+    color: #a42525;
+}
+
+.tls-details {
+    margin-top: 0.4rem;
+    min-width: 12rem;
+    max-width: 22rem;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
 }
 
 .numeric-cell {

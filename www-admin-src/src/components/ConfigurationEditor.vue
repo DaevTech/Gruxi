@@ -1588,7 +1588,6 @@ onMounted(() => {
                                     <span class="section-icon" :class="{ expanded: isCoreSubsectionExpanded('tlsSettings') }">▶</span>
                                     <span class="hierarchy-indicator">🔒</span>
                                     <h4>TLS Settings</h4>
-                                    <span class="admin-badge" v-if="config.core.tls_settings?.account_email">Account: {{ config.core.tls_settings.account_email }}</span>
                                     <span class="admin-badge" v-if="config.core.tls_settings?.use_staging_server">Staging</span>
                                     <span class="admin-badge" v-if="!config.core.tls_settings?.use_staging_server">Production</span>
                                 </div>
@@ -1596,14 +1595,6 @@ onMounted(() => {
 
                             <div v-if="isCoreSubsectionExpanded('tlsSettings')" class="item-content">
                                 <div class="form-grid compact">
-                                    <div class="form-field">
-                                        <label>
-                                            LetsEncrypt Account Email
-                                            <span class="help-icon" data-tooltip="Email address used for automatic certificate issuance and renewal (e.g. Let's Encrypt). Required if any site has Automatic TLS enabled.">?</span>
-                                        </label>
-                                        <input v-model="config.core.tls_settings.account_email" type="text" placeholder="admin@example.com" />
-                                    </div>
-
                                     <div class="form-field full-width">
                                         <label>
                                             <input v-model="config.core.tls_settings.use_staging_server" type="checkbox" />

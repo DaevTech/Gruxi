@@ -61,7 +61,6 @@ x509-parser = "0.18"
 urlencoding = "2.1"
 unicode-normalization = "0.1"
 unicode-general-category = "1.1"
-email_address = "0.2"
 psl = "2.1"
 httpdate = "1.0"
 

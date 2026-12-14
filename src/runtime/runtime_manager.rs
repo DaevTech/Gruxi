@@ -6,6 +6,7 @@ use crate::{
         managed_systems_manager::get_managed_systems_manager,
         site_manager::get_site_manager,
     },
+    tls::shared_acme_manager::is_validation_binding,
 };
 use tokio::sync::OnceCell;
 
@@ -44,9 +45,13 @@ impl RuntimeManager {
         };
 
         for binding in bindings {
+            let is_acme_listener = is_validation_binding(&binding);
             let binding_result = binding_manager.add_binding(binding);
-            // We panic on binding problems during initialization
             if let Err(e) = binding_result {
+                if is_acme_listener {
+                    crate::error!("Failed to start HTTPS binding on port 443. ACME reconciliation will retry: {:?}", e);
+                    continue;
+                }
                 panic!("Failed to add binding: {:?}", e);
             }
         }
