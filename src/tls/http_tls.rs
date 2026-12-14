@@ -1,12 +1,13 @@
 use crate::runtime::site_manager::{get_site_manager, SiteRuntime};
 use crate::file::app_paths::get_app_paths;
 use crate::core::database_connection::get_database_connection;
-use crate::tls::shared_acme_manager::{get_acme_resolver_for_host, is_acme_configured};
+use crate::tls::certificate_cache::{ServingCertificate, cache_path, certified_key, encode_pem, write_atomically};
+use crate::tls::shared_acme_manager::{get_acme_certificate, get_acme_resolver_for_host, is_acme_configured, load_acme_certificate};
 use crate::{debug, error, warn};
 use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::BufReader;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tls_listener::rustls as tokio_rustls;
 use tokio::fs;
@@ -87,6 +88,8 @@ pub struct UnifiedCertResolver {
     /// Fallback certificate when no SNI match is found
     fallback_cert: Option<std::sync::Arc<RustlsCertifiedKey>>,
     acme_hosts: HashSet<String>,
+    cached_acme_certs: HashMap<String, ServingCertificate>,
+    retained_site_certs: HashMap<String, Arc<ServingCertificate>>,
 }
 
 impl UnifiedCertResolver {
@@ -95,6 +98,8 @@ impl UnifiedCertResolver {
             sni_resolver: ResolvesServerCertUsingSni::new(),
             fallback_cert: None,
             acme_hosts: HashSet::new(),
+            cached_acme_certs: HashMap::new(),
+            retained_site_certs: HashMap::new(),
         }
     }
 
@@ -112,21 +117,18 @@ impl ResolvesServerCert for UnifiedCertResolver {
         let is_acme_challenge = rustls_acme::is_tls_alpn_challenge(&client_hello);
         let sni_name = client_hello.server_name().map(|s| s.to_lowercase());
 
-        if let Some(ref domain) = sni_name {
-            if self.acme_hosts.contains(domain) && let Some(acme_resolver) = get_acme_resolver_for_host(domain) {
-                // Challenges are answered by the host's own resolver; otherwise serve its certificate if it has one.
-                if let Some(cert) = acme_resolver.resolve(client_hello) {
-                    return Some(cert);
-                }
-                if is_acme_challenge {
-                    return None;
-                }
-                return self.fallback_cert.clone();
-            }
+        if is_acme_challenge {
+            let domain = sni_name.as_ref().filter(|name| self.acme_hosts.contains(*name))?;
+            return get_acme_resolver_for_host(domain)?.resolve(client_hello);
         }
 
-        if is_acme_challenge {
-            return None;
+        if let Some(domain) = sni_name.as_ref().filter(|name| self.acme_hosts.contains(*name)) {
+            let cert = get_acme_certificate(domain)
+                .or_else(|| self.cached_acme_certs.get(domain)?.current_key())
+                .or_else(|| self.retained_site_certs.get(domain)?.current_key());
+            if cert.is_some() {
+                return cert;
+            }
         }
 
         if let Some(cert) = self.sni_resolver.resolve(client_hello) {
@@ -150,9 +152,37 @@ async fn build_unified_cert_resolver_for_sites(binding: &Binding, sites: &[Arc<S
     let mut resolver = UnifiedCertResolver::new();
     let mut fallback_certificate: Option<std::sync::Arc<RustlsCertifiedKey>> = None;
 
-    // Get sites for this binding
+    let cache_dir = certificates_dir.join("cache");
     for runtime in sites.iter().filter(|runtime| runtime.site.is_enabled && runtime.site.tls_automatic_enabled) {
-        resolver.acme_hosts.extend(runtime.site.hostnames.iter().map(|hostname| hostname.trim().to_lowercase()));
+        let site = &runtime.site;
+        let path = cache_path(&cache_dir, "serving-site", &site.id);
+        let retained = match fs::read(&path).await {
+            Ok(pem) => ServingCertificate::from_pem(&pem).ok().map(Arc::new),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                warn!("Failed to read retained TLS certificate for site '{}': {}", site.id, error);
+                None
+            }
+        };
+        // Existing installations can still have a usable certificate in the site configuration.
+        let configured = if site.tls_cert_path.is_empty() && site.tls_key_path.is_empty() {
+            get_certificates_from_config(site)
+        } else {
+            get_certificates_from_disk(site).await
+        }.and_then(|(certs, key)| certified_key(certs, &key).ok())
+            .and_then(|key| ServingCertificate::new(Arc::new(key)).ok()).map(Arc::new);
+        for hostname in &site.hostnames {
+            let host = hostname.trim().to_lowercase();
+            if !resolver.acme_hosts.insert(host.clone()) {
+                continue;
+            }
+            if let Some(certificate) = load_acme_certificate(&cache_dir, &host).await {
+                resolver.cached_acme_certs.insert(host.clone(), certificate);
+            }
+            if let Some(certificate) = retained.iter().chain(&configured).find(|cert| cert.for_hostname(&host).is_some()) {
+                resolver.retained_site_certs.insert(host, Arc::clone(certificate));
+            }
+        }
     }
 
     // Skip sites that are disabled or have ACME enabled - they'll be handled by the ACME resolver
@@ -234,10 +264,18 @@ async fn build_unified_cert_resolver_for_sites(binding: &Binding, sites: &[Arc<S
             .map_err(|e| format!("Site '{}': {}", site.id, e))?;
 
         // Build certified key
-        let signing_key = aws_lc_rs::sign::any_supported_type(&priv_key).map_err(|e| format!("Unsupported private key type: {}", e))?;
-        let certified = RustlsCertifiedKey::new(cert_chain, signing_key);
-        certified.keys_match().map_err(|e| format!("TLS certificate and key do not match: {}", e))?;
-        let certified_arc = std::sync::Arc::new(certified);
+        let certified_arc = Arc::new(certified_key(cert_chain, &priv_key)?);
+        if site.hostnames.iter().any(|name| name != "*")
+            && ServingCertificate::new(Arc::clone(&certified_arc)).is_ok()
+        {
+            let path = cache_path(&cache_dir, "serving-site", &site.id);
+            let pem = encode_pem(&certified_arc.cert, &priv_key);
+            match tokio::task::spawn_blocking(move || write_atomically(&path, pem.as_bytes())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!("Failed to retain TLS certificate for site '{}': {}", site.id, error),
+                Err(error) => warn!("TLS certificate cache task failed for site '{}': {}", site.id, error),
+            }
+        }
 
         // Set as fallback if this is the first certificate
         if fallback_certificate.is_none() {
@@ -814,6 +852,52 @@ mod tests {
         std::fs::remove_file(cert_path).unwrap();
         std::fs::remove_file(key_path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn automatic_tls_keeps_the_sites_certificate_after_activation_and_restart() {
+        const CHILD_DIR: &str = "GRUXI_TEST_AUTOMATIC_TLS_DIR";
+        let binding = Binding { is_tls: true, ..Binding::new() };
+        let hostname = "retained.example.com";
+        let mut site = Site::new();
+        site.id = "retained-site".into();
+        site.hostnames = vec![hostname.into()];
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = PathBuf::from(dir);
+            let trusted = rustls_pemfile::certs(&mut BufReader::new(std::fs::File::open(dir.join("trusted.pem")).unwrap()))
+                .collect::<Result<Vec<_>, _>>().unwrap();
+            site.tls_automatic_enabled = true;
+            let other_certificate = rcgen::generate_simple_self_signed(vec!["other.example.com".into()]).unwrap();
+            let mut other = Site::new();
+            other.hostnames = vec!["other.example.com".into()];
+            other.tls_cert_content = other_certificate.cert.pem();
+            other.tls_key_content = other_certificate.signing_key.serialize_pem();
+            let sites = [Arc::new(SiteRuntime::new(other)), Arc::new(SiteRuntime::new(site))];
+            let resolver = build_unified_cert_resolver_for_sites(&binding, &sites, &dir).await.unwrap();
+            assert_eq!(handshake_certificate_for_host(acceptor(resolver), &trusted, hostname).await, trusted[0].as_ref());
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("gruxi-auto-tls-{}", uuid::Uuid::new_v4()));
+        let certificate = rcgen::generate_simple_self_signed(vec![hostname.into()]).unwrap();
+        site.tls_cert_content = certificate.cert.pem();
+        site.tls_key_content = certificate.signing_key.serialize_pem();
+        let trusted = [certificate.cert.der().clone()];
+        let resolver = build_unified_cert_resolver_for_sites(&binding, &[Arc::new(SiteRuntime::new(site.clone()))], &dir).await.unwrap();
+        assert_eq!(handshake_certificate_for_host(acceptor(resolver), &trusted, hostname).await, trusted[0].as_ref());
+        std::fs::write(dir.join("trusted.pem"), &site.tls_cert_content).unwrap();
+
+        site.tls_automatic_enabled = true;
+        let resolver = build_unified_cert_resolver_for_sites(&binding, &[Arc::new(SiteRuntime::new(site))], &dir).await.unwrap();
+        assert_eq!(handshake_certificate_for_host(acceptor(resolver), &trusted, hostname).await, trusted[0].as_ref());
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("tls::http_tls::tests::automatic_tls_keeps_the_sites_certificate_after_activation_and_restart")
+            .env(CHILD_DIR, &dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "child test failed ({}): {}\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

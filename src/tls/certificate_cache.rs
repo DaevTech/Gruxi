@@ -1,0 +1,99 @@
+use rustls::sign::CertifiedKey;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub(super) struct ServingCertificate {
+    key: Arc<CertifiedKey>,
+    not_before: i64,
+    not_after: i64,
+}
+
+impl ServingCertificate {
+    pub(super) fn new(key: Arc<CertifiedKey>) -> Result<Self, String> {
+        let mut not_before = i64::MIN;
+        let mut not_after = i64::MAX;
+        for der in &key.cert {
+            let (_, cert) = x509_parser::parse_x509_certificate(der).map_err(|error| error.to_string())?;
+            not_before = not_before.max(cert.validity().not_before.timestamp());
+            not_after = not_after.min(cert.validity().not_after.timestamp());
+        }
+        let certificate = Self { key, not_before, not_after };
+        certificate.current_key().ok_or("Certificate is outside its validity period")?;
+        Ok(certificate)
+    }
+
+    pub(super) fn from_pem(pem: &[u8]) -> Result<Self, String> {
+        let mut cert_reader = pem;
+        let mut key_reader = pem;
+        let certs = rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+        let key = rustls_pemfile::private_key(&mut key_reader).map_err(|error| error.to_string())?.ok_or("Missing private key")?;
+        Self::new(Arc::new(certified_key(certs, &key)?))
+    }
+
+    pub(super) fn for_hostname(&self, hostname: &str) -> Option<Arc<CertifiedKey>> {
+        let key = self.current_key()?;
+        let certificate = rustls::server::ParsedCertificate::try_from(key.cert.first()?).ok()?;
+        let name = rustls_pki_types::ServerName::try_from(hostname).ok()?;
+        rustls::client::verify_server_name(&certificate, &name).ok()?;
+        Some(key)
+    }
+
+    pub(super) fn current_key(&self) -> Option<Arc<CertifiedKey>> {
+        let now = chrono::Utc::now().timestamp();
+        (self.not_before <= now && now <= self.not_after).then(|| Arc::clone(&self.key))
+    }
+}
+
+pub(super) fn certified_key(certs: Vec<CertificateDer<'static>>, key: &PrivateKeyDer<'_>) -> Result<CertifiedKey, String> {
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(key).map_err(|error| format!("Unsupported private key type: {}", error))?;
+    let certified = CertifiedKey::new(certs, signing_key);
+    certified.keys_match().map_err(|error| format!("TLS certificate and key do not match: {}", error))?;
+    Ok(certified)
+}
+
+pub(super) fn encode_pem(certs: &[CertificateDer<'static>], key: &PrivateKeyDer<'_>) -> String {
+    let key_tag = match key {
+        PrivateKeyDer::Pkcs1(_) => "RSA PRIVATE KEY",
+        PrivateKeyDer::Sec1(_) => "EC PRIVATE KEY",
+        PrivateKeyDer::Pkcs8(_) => "PRIVATE KEY",
+        _ => unreachable!("Unsupported private key encoding"),
+    };
+    let mut bundle = pem::encode(&pem::Pem::new(key_tag, key.secret_der()));
+    for cert in certs {
+        bundle.push_str(&pem::encode(&pem::Pem::new("CERTIFICATE", cert.as_ref())));
+    }
+    bundle
+}
+
+pub(super) fn cache_path(dir: &Path, prefix: &str, id: &str) -> PathBuf {
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, id.as_bytes());
+    let hash: String = hash.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    dir.join(format!("{prefix}-{hash}.pem"))
+}
+
+pub(super) fn write_atomically(path: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = path.parent().expect("certificate cache path has a parent");
+    if std::fs::read(path).is_ok_and(|existing| existing == data) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    let temporary = dir.join(format!("pending-{}.pem", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    let result = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}

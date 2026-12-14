@@ -1033,6 +1033,8 @@ name = "gruxi"
 version = "1.2.0"
 dependencies = [
  "arc-swap",
+ "async-trait",
+ "aws-lc-rs",
  "bcrypt",
  "bytes",
  "chrono",
@@ -1055,6 +1057,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-prometheus",
  "opentelemetry_sdk",
+ "pem 4.0.0",
  "prometheus",
  "psl",
  "qsu",
@@ -1080,6 +1083,7 @@ dependencies = [
  "urlencoding",
  "uuid",
  "webpki-roots",
+ "x509-parser",
 ]
 
 [[package]]
