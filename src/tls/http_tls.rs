@@ -18,7 +18,7 @@ use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
 use tokio_rustls::rustls::sign::CertifiedKey as RustlsCertifiedKey;
 use tokio_rustls::rustls::{self, ServerConfig as RustlsServerConfig};
 
-use crate::config::binding::Binding;
+use crate::config::binding::{Binding, Protocol};
 use crate::config::admin_portal::AdminPortal;
 use crate::config::site::Site;
 use std::sync::Arc;
@@ -87,16 +87,18 @@ pub struct UnifiedCertResolver {
     sni_resolver: ResolvesServerCertUsingSni,
     /// Fallback certificate when no SNI match is found
     fallback_cert: Option<std::sync::Arc<RustlsCertifiedKey>>,
+    is_public_acme_listener: bool,
     acme_hosts: HashSet<String>,
     cached_acme_certs: HashMap<String, ServingCertificate>,
     retained_site_certs: HashMap<String, Arc<ServingCertificate>>,
 }
 
 impl UnifiedCertResolver {
-    pub fn new() -> Self {
+    fn new(binding: &Binding) -> Self {
         Self {
             sni_resolver: ResolvesServerCertUsingSni::new(),
             fallback_cert: None,
+            is_public_acme_listener: binding.is_tls && binding.protocol == Protocol::Tcp && binding.port == 443,
             acme_hosts: HashSet::new(),
             cached_acme_certs: HashMap::new(),
             retained_site_certs: HashMap::new(),
@@ -110,6 +112,11 @@ impl UnifiedCertResolver {
     pub fn set_fallback(&mut self, cert: std::sync::Arc<RustlsCertifiedKey>) {
         self.fallback_cert = Some(cert);
     }
+
+    fn accepts_acme_challenge_for(&self, hostname: &str) -> bool {
+        // The public validation listener can answer for managed names on other bindings.
+        self.is_public_acme_listener || self.acme_hosts.contains(hostname)
+    }
 }
 
 impl ResolvesServerCert for UnifiedCertResolver {
@@ -118,7 +125,7 @@ impl ResolvesServerCert for UnifiedCertResolver {
         let sni_name = client_hello.server_name().map(|s| s.to_lowercase());
 
         if is_acme_challenge {
-            let domain = sni_name.as_ref().filter(|name| self.acme_hosts.contains(*name))?;
+            let domain = sni_name.as_deref().filter(|name| self.accepts_acme_challenge_for(name))?;
             return get_acme_resolver_for_host(domain)?.resolve(client_hello);
         }
 
@@ -149,7 +156,7 @@ pub async fn build_unified_cert_resolver(binding: &Binding) -> Result<UnifiedCer
 async fn build_unified_cert_resolver_for_sites(binding: &Binding, sites: &[Arc<SiteRuntime>], certificates_dir: &Path) -> Result<UnifiedCertResolver, Box<dyn std::error::Error + Send + Sync>> {
     debug!("Building unified cert resolver for {}:{}", binding.ip, binding.port);
 
-    let mut resolver = UnifiedCertResolver::new();
+    let mut resolver = UnifiedCertResolver::new(binding);
     let mut fallback_certificate: Option<std::sync::Arc<RustlsCertifiedKey>> = None;
 
     let cache_dir = certificates_dir.join("cache");
@@ -517,7 +524,7 @@ pub async fn build_unified_tls_acceptor(binding: &Binding) -> Result<TlsAcceptor
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     if has_acme {
         // TLS-ALPN-01 protocol identifier for ACME challenges
-        server_config.alpn_protocols.push(b"acme-tls/1".to_vec());
+        server_config.alpn_protocols.push(rustls_acme::acme::ACME_TLS_ALPN_NAME.to_vec());
     }
 
     let tls_acceptor = TlsAcceptor::from(std::sync::Arc::new(server_config));
@@ -852,6 +859,40 @@ mod tests {
         std::fs::remove_file(cert_path).unwrap();
         std::fs::remove_file(key_path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_listener_can_validate_admin_name_while_serving_its_own_certificate() {
+        let dir = std::env::temp_dir().join(format!("gruxi-acme-routing-{}", uuid::Uuid::new_v4()));
+        let admin_hostname = "admin.example.com";
+        let public_hostname = "www.example.com";
+        let admin_cert = rcgen::generate_simple_self_signed(vec![admin_hostname.into()]).unwrap();
+        let public_cert = rcgen::generate_simple_self_signed(vec![public_hostname.into(), admin_hostname.into()]).unwrap();
+
+        let mut admin_site = Site::new();
+        admin_site.hostnames = vec![admin_hostname.into()];
+        admin_site.tls_automatic_enabled = true;
+        admin_site.tls_cert_content = admin_cert.cert.pem();
+        admin_site.tls_key_content = admin_cert.signing_key.serialize_pem();
+        let mut public_site = Site::new();
+        public_site.hostnames = vec![public_hostname.into()];
+        public_site.tls_cert_content = public_cert.cert.pem();
+        public_site.tls_key_content = public_cert.signing_key.serialize_pem();
+
+        let public_binding = Binding { port: 443, is_tls: true, ..Binding::new() };
+        let admin_binding = crate::admin_portal::init::get_admin_portal_binding();
+        let public = build_unified_cert_resolver_for_sites(&public_binding, &[Arc::new(SiteRuntime::new(public_site))], &dir).await.unwrap();
+        let admin = build_unified_cert_resolver_for_sites(&admin_binding, &[Arc::new(SiteRuntime::new(admin_site))], &dir).await.unwrap();
+
+        assert!(public.accepts_acme_challenge_for(admin_hostname));
+        assert!(!public.acme_hosts.contains(admin_hostname));
+        assert!(admin.accepts_acme_challenge_for(admin_hostname));
+        assert!(!admin.accepts_acme_challenge_for(public_hostname));
+
+        let trusted = [public_cert.cert.der().clone(), admin_cert.cert.der().clone()];
+        assert_eq!(handshake_certificate_for_host(acceptor(public), &trusted, admin_hostname).await, trusted[0].as_ref());
+        assert_eq!(handshake_certificate_for_host(acceptor(admin), &trusted, admin_hostname).await, trusted[1].as_ref());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

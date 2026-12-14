@@ -239,6 +239,12 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                                         return;
                                     }
                                 };
+
+                                // Check if the connection is using the ACME TLS-ALPN protocol and return early if it is
+                                if tls_stream.get_ref().1.alpn_protocol() == Some(rustls_acme::acme::ACME_TLS_ALPN_NAME) {
+                                    return;
+                                }
+
                                 let io = TokioIo::new(tls_stream);
                                 // Increment connections in queue when connection is ready to be served
                                 if local_binding_runtime.should_be_monitored {
