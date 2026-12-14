@@ -74,6 +74,58 @@ pub(super) fn cache_path(dir: &Path, prefix: &str, id: &str) -> PathBuf {
     dir.join(format!("{prefix}-{hash}.pem"))
 }
 
+pub(crate) fn prepare_cache_directory(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let parent = dir.parent().expect("certificate cache directory has a parent");
+        std::fs::create_dir_all(parent)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => sync_certificate_directory(parent)?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = std::fs::symlink_metadata(dir)?;
+        if !metadata.is_dir() {
+            return Err(io::Error::other("TLS cache path must be a directory"));
+        }
+        if metadata.permissions().mode() & 0o7777 != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == "generated-fallback.pem"
+                || ["cached_account_", "cached_cert_", "serving-acme-", "serving-site-", "pending-"].into_iter().any(|prefix| name.starts_with(prefix))
+            {
+                let path = entry.path();
+                let metadata = std::fs::symlink_metadata(&path)?;
+                if !metadata.is_file() {
+                    return Err(io::Error::other(format!("TLS cache entry '{}' must be a regular file", path.display())));
+                }
+                if metadata.permissions().mode() & 0o7777 != 0o600 {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)?;
+
+    Ok(())
+}
+
+pub(super) fn sync_certificate_directory(_dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(_dir)?.sync_all()?;
+    Ok(())
+}
+
 pub(super) fn write_atomically(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = path.parent().expect("certificate cache path has a parent");
     if std::fs::read(path).is_ok_and(|existing| existing == data) {

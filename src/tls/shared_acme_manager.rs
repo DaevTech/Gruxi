@@ -2,18 +2,18 @@ use crate::core::triggers::get_trigger_handler;
 use crate::file::app_paths::get_app_paths;
 use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::runtime::{binding_manager::get_binding_manager, site_manager::get_site_manager};
-use crate::tls::certificate_cache::{ServingCertificate, cache_path, write_atomically};
+use crate::tls::certificate_cache::{ServingCertificate, cache_path, sync_certificate_directory, write_atomically};
 use crate::{debug, error, trace, warn};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustls_acme::acme::{LETS_ENCRYPT_PRODUCTION_DIRECTORY, LETS_ENCRYPT_STAGING_DIRECTORY};
 use rustls_acme::caches::DirCache;
-use rustls_acme::{AcmeConfig, CertCache, ResolvesServerCertAcme};
+use rustls_acme::{AccountCache, AcmeConfig, CertCache, ResolvesServerCertAcme};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
-use tokio::fs;
 use tokio::sync::Mutex;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -146,6 +146,45 @@ struct ServingCertCache {
     cancel_token: CancellationToken,
 }
 
+struct PrivateAccountCache(PathBuf);
+
+impl PrivateAccountCache {
+    fn account_path(&self, contact: &[String], directory_url: &str) -> PathBuf {
+        // Keep rustls-acme 0.15's filename format so existing account keys are reused.
+        let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+        for address in contact {
+            hash.update(address.as_bytes());
+            hash.update(&[0]);
+        }
+        hash.update(directory_url.as_bytes());
+        self.0.join(format!("cached_account_{}", URL_SAFE_NO_PAD.encode(hash.finish())))
+    }
+}
+
+#[async_trait::async_trait]
+impl AccountCache for PrivateAccountCache {
+    type EA = io::Error;
+
+    async fn load_account(&self, contact: &[String], directory_url: &str) -> io::Result<Option<Vec<u8>>> {
+        match tokio::fs::read(self.account_path(contact, directory_url)).await {
+            Ok(key) => Ok(Some(key)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn store_account(&self, contact: &[String], directory_url: &str, account: &[u8]) -> io::Result<()> {
+        let path = self.account_path(contact, directory_url);
+        let dir = self.0.clone();
+        let key = account.to_vec();
+        tokio::task::spawn_blocking(move || {
+            write_atomically(&path, &key)?;
+            sync_certificate_directory(&dir)
+        })
+        .await?
+    }
+}
+
 #[async_trait::async_trait]
 impl CertCache for ServingCertCache {
     type EC = io::Error;
@@ -244,9 +283,6 @@ pub async fn initialize_shared_acme_manager() -> Result<(), Box<dyn std::error::
 
     let app_paths = get_app_paths();
     let cache_dir = app_paths.certificates_dir.join("cache");
-    fs::create_dir_all(&cache_dir)
-        .await
-        .map_err(|e| format!("Failed to create ACME cache directory '{}': {}", cache_dir.display(), e))?;
 
     let mut state_guard = MANAGER_STATE.lock().await;
 
@@ -288,7 +324,7 @@ pub async fn initialize_shared_acme_manager() -> Result<(), Box<dyn std::error::
         let cancel_token = CancellationToken::new();
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         let acme_config = AcmeConfig::new_with_provider(vec![host.clone()], provider.into())
-            .cache_compose(ServingCertCache { dir: cache_dir.clone(), cancel_token: cancel_token.clone() }, DirCache::new(cache_dir.clone()))
+            .cache_compose(ServingCertCache { dir: cache_dir.clone(), cancel_token: cancel_token.clone() }, PrivateAccountCache(cache_dir.clone()))
             .directory_lets_encrypt(!tls_settings.use_staging_server)
             // rustls-acme requires `mailto:` prefix.
             .contact_push(format!("mailto:{}", tls_settings.account_email.trim()));
@@ -399,6 +435,53 @@ fn spawn_acme_polling_task(host: String, mut acme_state: rustls_acme::AcmeState<
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::fs;
+
+    #[tokio::test]
+    async fn private_account_cache_preserves_legacy_keys_and_replaces_them() {
+        use crate::tls::certificate_cache::prepare_cache_directory;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("gruxi-acme-cache-{}", uuid::Uuid::new_v4()));
+        let contact = ["mailto:admin@example.com".to_owned()];
+        let domains = ["example.com".to_owned()];
+        let issuer = LETS_ENCRYPT_PRODUCTION_DIRECTORY;
+        let legacy = DirCache::new(&dir);
+        let cache = PrivateAccountCache(dir.clone());
+
+        prepare_cache_directory(&dir).unwrap();
+        #[cfg(unix)]
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(cache.load_account(&contact, issuer).await.unwrap().is_none());
+        legacy.store_account(&contact, issuer, b"legacy key").await.unwrap();
+        legacy.store_cert(&domains, issuer, b"legacy certificate bundle").await.unwrap();
+
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                std::fs::set_permissions(entry.unwrap().path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        prepare_cache_directory(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                assert_eq!(entry.unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+        assert_eq!(cache.load_account(&contact, issuer).await.unwrap().unwrap(), b"legacy key");
+        assert_eq!(legacy.load_cert(&domains, issuer).await.unwrap().unwrap(), b"legacy certificate bundle");
+
+        cache.store_account(&contact, issuer, b"replacement key").await.unwrap();
+        assert_eq!(legacy.load_account(&contact, issuer).await.unwrap().unwrap(), b"replacement key");
+        assert!(cache.load_account(&contact, LETS_ENCRYPT_STAGING_DIRECTORY).await.unwrap().is_none());
+        #[cfg(unix)]
+        assert_eq!(std::fs::metadata(cache.account_path(&contact, issuer)).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::remove_dir_all(dir).await.unwrap();
+    }
 
     #[tokio::test]
     async fn acme_keeps_the_last_certificate_until_a_valid_replacement_is_saved() {

@@ -17,6 +17,12 @@ impl TokioServiceHandler for GruxiService {
     type AppErr = Box<dyn std::error::Error + Send + Sync>;
 
     async fn init(&mut self, _ictx: &mut InitCtx) -> Result<(), Self::AppErr> {
+        let cache_dir = get_app_paths().certificates_dir.join("cache");
+        tokio::task::spawn_blocking(move || {
+            crate::tls::certificate_cache::prepare_cache_directory(&cache_dir)
+                .map_err(|error| format!("Failed to secure TLS cache directory '{}': {}", cache_dir.display(), error))
+        })
+        .await??;
         start_gruxi_basics();
         Ok(())
     }

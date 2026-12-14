@@ -53,6 +53,7 @@ webpki-roots = "1.0"
 rustls-acme = { version = "0.15", features = ["tokio", "aws-lc-rs", "webpki-roots"] }
 async-trait = "0.1"
 aws-lc-rs = { version = "1", default-features = false }
+base64 = "0.22"
 pem = "4"
 x509-parser = "0.18"
 

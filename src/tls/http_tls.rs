@@ -1,7 +1,7 @@
 use crate::runtime::site_manager::{get_site_manager, SiteRuntime};
 use crate::file::app_paths::get_app_paths;
 use crate::core::database_connection::get_database_connection;
-use crate::tls::certificate_cache::{ServingCertificate, cache_path, certified_key, encode_pem, write_atomically};
+use crate::tls::certificate_cache::{ServingCertificate, cache_path, certified_key, encode_pem, sync_certificate_directory, write_atomically};
 use crate::tls::shared_acme_manager::{get_acme_certificate, get_acme_resolver_for_host, is_acme_configured, load_acme_certificate};
 use crate::{debug, warn};
 use rustls::crypto::aws_lc_rs;
@@ -454,12 +454,6 @@ fn can_replace_generated(error: &io::Error) -> bool {
 
 fn invalid_pem(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
-}
-
-fn sync_certificate_directory(_dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    std::fs::File::open(_dir)?.sync_all()?;
-    Ok(())
 }
 
 fn load_generated_fallback(dir: &Path) -> Result<ServingCertificate, Box<dyn std::error::Error + Send + Sync>> {
