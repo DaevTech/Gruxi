@@ -1,4 +1,4 @@
-use crate::{core::monitoring::get_monitoring_state, info, runtime::binding_manager::BindingRuntime, tls::http_tls::build_unified_tls_acceptor};
+use crate::{core::monitoring::get_monitoring_state, info, runtime::binding_manager::BindingRuntime, tls::http_tls::build_tls_acceptor_update};
 use std::{
     future::Future,
     io::{self, IoSlice},
@@ -149,7 +149,7 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
         let tls_acceptor = loop {
             let result = select! {
                 _ = binding_runtime.stop_binding_token.cancelled() => return,
-                result = build_unified_tls_acceptor(&binding_runtime.binding) => result,
+                result = build_tls_acceptor_update(&binding_runtime.binding, None) => result,
             };
             match result {
                 Ok(acceptor) => break acceptor,
@@ -172,7 +172,7 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
         let (acceptor_updates, tls_acceptor) = watch::channel(tls_acceptor);
         let refresh_runtime = binding_runtime.clone();
         tokio::spawn(async move {
-            let mut retry = false;
+            let mut retry = acceptor_updates.borrow().needs_retry();
             loop {
                 select! {
                     _ = refresh_runtime.stop_binding_token.cancelled() => break,
@@ -185,14 +185,15 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                     }
                     _ = sleep(Duration::from_secs(10)), if retry => {}
                 }
+                let previous = acceptor_updates.borrow().resolver.clone();
                 let result = select! {
                     _ = refresh_runtime.stop_binding_token.cancelled() => break,
                     _ = acceptor_updates.closed() => break,
-                    result = build_unified_tls_acceptor(&refresh_runtime.binding) => result,
+                    result = build_tls_acceptor_update(&refresh_runtime.binding, Some(&previous)) => result,
                 };
                 match result {
                     Ok(acceptor) => {
-                        retry = false;
+                        retry = acceptor.needs_retry();
                         if acceptor_updates.send(acceptor).is_err() {
                             break;
                         }
@@ -220,7 +221,7 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                     match result {
                         Ok((tcp_stream, remote_socket)) => {
                             accept_backoff = INITIAL_ACCEPT_BACKOFF;
-                            let acceptor = tls_acceptor.borrow().clone();
+                            let acceptor = tls_acceptor.borrow().acceptor.clone();
                             let local_binding_runtime = local_binding_runtime.clone();
 
                             tokio::spawn(async move {
