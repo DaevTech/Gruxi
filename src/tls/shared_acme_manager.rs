@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -109,22 +110,25 @@ static HOST_RESOLVERS: StdRwLock<Option<HashMap<String, Arc<HostEntry>>>> = StdR
 // Serving certificates outlive the account and challenge state that obtained them.
 static SERVING_CERTIFICATES: StdRwLock<Option<HashMap<String, AcmeCertificate>>> = StdRwLock::new(None);
 static CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERVING_CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const CERT_WRITE_RETRY_DELAYS: [u64; 6] = [1, 2, 4, 8, 16, 30];
 
 #[derive(Debug)]
 pub(super) struct AcmeCertificate {
     pub(super) certificate: ServingCertificate,
     pub(super) staging: bool,
+    saved: Arc<AtomicBool>,
 }
 
 pub(super) fn get_acme_certificate(hostname: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
     SERVING_CERTIFICATES.read().ok()?.as_ref()?.get(hostname)?.certificate.current_key()
 }
 
-pub(super) fn get_acme_certificate_health(hostname: &str) -> Option<(i64, bool)> {
+pub(super) fn get_acme_certificate_health(hostname: &str) -> Option<(i64, bool, bool)> {
     let certificates = SERVING_CERTIFICATES.read().ok()?;
     let cert = certificates.as_ref()?.get(hostname)?;
     cert.certificate.current_key()?;
-    Some((cert.certificate.expires_at(), cert.staging))
+    Some((cert.certificate.expires_at(), cert.staging, cert.saved.load(Ordering::Acquire)))
 }
 
 pub(crate) fn acme_error(hostname: &str) -> Option<String> {
@@ -175,7 +179,7 @@ pub(super) async fn load_acme_certificate(cache_dir: &Path, host: &str) -> Optio
     match record {
         Ok(Ok(Some((directory, pem)))) => {
             if let Ok(certificate) = validated_certificate(host, &pem) {
-                return Some(AcmeCertificate { certificate, staging: directory == LETS_ENCRYPT_STAGING_DIRECTORY });
+                return Some(AcmeCertificate { certificate, staging: directory == LETS_ENCRYPT_STAGING_DIRECTORY, saved: Arc::new(AtomicBool::new(true)) });
             }
         }
         Ok(Ok(None)) => {}
@@ -188,7 +192,7 @@ pub(super) async fn load_acme_certificate(cache_dir: &Path, host: &str) -> Optio
         if let Ok(Some(pem)) = cache.load_cert(&domains, directory).await
             && let Ok(certificate) = validated_certificate(host, &pem)
         {
-            return Some(AcmeCertificate { certificate, staging: directory == LETS_ENCRYPT_STAGING_DIRECTORY });
+            return Some(AcmeCertificate { certificate, staging: directory == LETS_ENCRYPT_STAGING_DIRECTORY, saved: Arc::new(AtomicBool::new(true)) });
         }
     }
     None
@@ -197,6 +201,60 @@ pub(super) async fn load_acme_certificate(cache_dir: &Path, host: &str) -> Optio
 struct ServingCertCache {
     dir: PathBuf,
     cancel_token: CancellationToken,
+}
+
+impl ServingCertCache {
+    fn publish_certificate(&self, host: &str, directory_url: &str, certificate: ServingCertificate, saved: bool) -> io::Result<Arc<AtomicBool>> {
+        let saved = Arc::new(AtomicBool::new(saved));
+        let mut serving = SERVING_CERTIFICATES.write().map_err(|error| io::Error::other(error.to_string()))?;
+        if self.cancel_token.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "ACME account stopped"));
+        }
+        serving.get_or_insert_with(HashMap::new).insert(host.to_owned(), AcmeCertificate {
+            certificate,
+            staging: directory_url == LETS_ENCRYPT_STAGING_DIRECTORY,
+            saved: saved.clone(),
+        });
+        Ok(saved)
+    }
+
+    async fn persist_certificate(&self, host: &str, record: Vec<u8>, saved: Arc<AtomicBool>) -> io::Result<()> {
+        let path = cache_path(&self.dir, "serving-acme", host);
+        let record = Arc::new(record);
+        let host: Arc<str> = host.into();
+        let mut delays = CERT_WRITE_RETRY_DELAYS.into_iter();
+        loop {
+            let (path, dir, record, host, saved, cancel_token) =
+                (path.clone(), self.dir.clone(), record.clone(), host.clone(), saved.clone(), self.cancel_token.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = SERVING_CACHE_WRITE_LOCK.lock().map_err(|error| io::Error::other(error.to_string()))?;
+                if cancel_token.is_cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "ACME account stopped"));
+                }
+                // A worker for a previous account can still have a blocking write queued.
+                let is_current = SERVING_CERTIFICATES.read().map_err(|error| io::Error::other(error.to_string()))?
+                    .as_ref().and_then(|certs| certs.get(host.as_ref()))
+                    .is_some_and(|cert| Arc::ptr_eq(&cert.saved, &saved));
+                if !is_current {
+                    return Ok(());
+                }
+                write_atomically(&path, &record)?;
+                sync_certificate_directory(&dir)?;
+                saved.store(true, Ordering::Release);
+                Ok(())
+            }).await?;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let Some(delay) = delays.next() else { return Err(error); };
+                    tokio::select! {
+                        _ = self.cancel_token.cancelled() => return Err(error),
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct PrivateAccountCache(PathBuf);
@@ -281,20 +339,23 @@ impl CertCache for ServingCertCache {
     type EC = io::Error;
 
     async fn load_cert(&self, domains: &[String], directory_url: &str) -> io::Result<Option<Vec<u8>>> {
-        let host = domains[0].clone();
+        let host = &domains[0];
+        let name = host.clone();
         let dir = self.dir.clone();
-        let record = tokio::task::spawn_blocking(move || read_serving_record(&dir, &host)).await?;
+        let record = tokio::task::spawn_blocking(move || read_serving_record(&dir, &name)).await?;
         if let Ok(Some((directory, pem))) = record
             && directory == directory_url
-            && validated_certificate(&domains[0], &pem).is_ok()
+            && let Ok(certificate) = validated_certificate(host, &pem)
         {
-            self.store_cert(domains, directory_url, &pem).await?;
+            self.publish_certificate(host, directory_url, certificate, true)?;
             return Ok(Some(pem));
         }
         if let Some(pem) = DirCache::new(&self.dir).load_cert(domains, directory_url).await?
             && validated_certificate(&domains[0], &pem).is_ok()
         {
-            self.store_cert(domains, directory_url, &pem).await?;
+            if let Err(error) = self.store_cert(domains, directory_url, &pem).await {
+                warn!("Failed to migrate the serving ACME certificate for {}: {}", host, error);
+            }
             return Ok(Some(pem));
         }
         Ok(None)
@@ -303,20 +364,10 @@ impl CertCache for ServingCertCache {
     async fn store_cert(&self, domains: &[String], directory_url: &str, pem: &[u8]) -> io::Result<()> {
         let host = domains[0].clone();
         let certificate = validated_certificate(&host, pem)?;
-        let staging = directory_url == LETS_ENCRYPT_STAGING_DIRECTORY;
-        let path = cache_path(&self.dir, "serving-acme", &host);
+        // The per-host ACME task retries persistence while handshakes use the published certificate.
+        let saved = self.publish_certificate(&host, directory_url, certificate, false)?;
         let record = [directory_url.as_bytes(), b"\n", pem].concat();
-        let cancel_token = self.cancel_token.clone();
-        tokio::task::spawn_blocking(move || {
-            let _guard = CACHE_WRITE_LOCK.lock().map_err(|error| io::Error::other(error.to_string()))?;
-            if cancel_token.is_cancelled() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "ACME account stopped"));
-            }
-            write_atomically(&path, &record)?;
-            SERVING_CERTIFICATES.write().map_err(|error| io::Error::other(error.to_string()))?
-                .get_or_insert_with(HashMap::new).insert(host, AcmeCertificate { certificate, staging });
-            Ok(())
-        }).await?
+        self.persist_certificate(&host, record, saved).await
     }
 }
 
@@ -598,7 +649,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acme_keeps_the_last_certificate_until_a_valid_replacement_is_saved() {
+    async fn acme_keeps_the_last_certificate_until_a_valid_replacement_is_available() {
         let dir = std::env::temp_dir().join(format!("gruxi-acme-cache-{}", uuid::Uuid::new_v4()));
         let host = format!("{}.example.com", uuid::Uuid::new_v4());
         let domains = [host.clone()];
@@ -634,6 +685,41 @@ mod tests {
         let certificate = load_acme_certificate(&dir, &host).await.unwrap();
         assert!(certificate.staging);
         assert_eq!(certificate.certificate.current_key().unwrap().cert[0], *second.cert.der());
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acme_serves_a_renewal_while_retrying_a_cache_write() {
+        let dir = std::env::temp_dir().join(format!("gruxi-acme-retry-{}", uuid::Uuid::new_v4()));
+        let host = format!("{}.example.com", uuid::Uuid::new_v4());
+        let domains = [host.clone()];
+        let issuer = LETS_ENCRYPT_PRODUCTION_DIRECTORY;
+        let cache = ServingCertCache { dir: dir.clone(), cancel_token: CancellationToken::new() };
+        let bundle = |cert: &rcgen::CertifiedKey<rcgen::KeyPair>| format!("{}{}", cert.signing_key.serialize_pem(), cert.cert.pem());
+        let old = rcgen::generate_simple_self_signed(domains.to_vec()).unwrap();
+        let renewal = rcgen::generate_simple_self_signed(domains.to_vec()).unwrap();
+        cache.store_cert(&domains, issuer, bundle(&old).as_bytes()).await.unwrap();
+
+        let path = cache_path(&dir, "serving-acme", &host);
+        let old_path = dir.join("old.pem");
+        fs::rename(&path, &old_path).await.unwrap();
+        // An existing directory blocks replacing this path on both Unix and Windows.
+        fs::create_dir(&path).await.unwrap();
+        let pem = bundle(&renewal);
+        let installation = cache.store_cert(&domains, issuer, pem.as_bytes());
+        tokio::pin!(installation);
+        assert!(tokio::time::timeout(Duration::from_millis(250), installation.as_mut()).await.is_err());
+        assert_eq!(get_acme_certificate(&host).unwrap().cert[0], *renewal.cert.der());
+        assert!(!get_acme_certificate_health(&host).unwrap().2);
+
+        fs::remove_dir(&path).await.unwrap();
+        fs::rename(old_path, &path).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), installation).await.unwrap().unwrap();
+        assert!(get_acme_certificate_health(&host).unwrap().2);
+
+        SERVING_CERTIFICATES.write().unwrap().as_mut().unwrap().remove(&host);
+        let reloaded = load_acme_certificate(&dir, &host).await.unwrap();
+        assert_eq!(reloaded.certificate.current_key().unwrap().cert[0], *renewal.cert.der());
         fs::remove_dir_all(dir).await.unwrap();
     }
 

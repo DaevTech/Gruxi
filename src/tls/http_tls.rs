@@ -152,10 +152,14 @@ impl UnifiedCertResolver {
             let acme = get_acme_certificate_health(hostname).or_else(|| {
                 let cert = self.cached_acme_certs.get(hostname)?;
                 cert.certificate.current_key()?;
-                Some((cert.certificate.expires_at(), cert.staging))
+                Some((cert.certificate.expires_at(), cert.staging, true))
             });
-            if let Some((expiry, staging)) = acme {
-                (Some(expiry), staging.then(|| "Serving a Let's Encrypt staging certificate".into()))
+            if let Some((expiry, staging, saved)) = acme {
+                let warnings = [
+                    staging.then_some("Serving a Let's Encrypt staging certificate"),
+                    (!saved).then_some("Serving the automatic certificate from memory only"),
+                ];
+                (Some(expiry), (staging || !saved).then(|| warnings.into_iter().flatten().collect::<Vec<_>>().join("\n")))
             } else if let Some(cert) = self.retained_site_certs.get(hostname).filter(|cert| cert.current_key().is_some()) {
                 (Some(cert.expires_at()), Some("Automatic certificate pending. Serving a retained certificate".into()))
             } else {
