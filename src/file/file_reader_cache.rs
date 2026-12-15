@@ -138,10 +138,7 @@ impl FileReaderCache {
         }
     }
     pub fn get_cache_max_capacity(&self) -> u64 {
-        match self.cache.policy().max_capacity() {
-            Some(capacity) => capacity,
-            None => 0,
-        }
+        self.cache.policy().max_capacity().unwrap_or_default()
     }
 
     pub fn get_current_item_count(&self) -> u64 {
@@ -153,10 +150,7 @@ impl FileReaderCache {
     }
 
     pub fn get_404_cache_max_capacity(&self) -> u64 {
-        match self.cache_404.policy().max_capacity() {
-            Some(capacity) => capacity,
-            None => 0,
-        }
+        self.cache_404.policy().max_capacity().unwrap_or_default()
     }
 
     pub async fn clear_cache(&self) {

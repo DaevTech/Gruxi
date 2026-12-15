@@ -119,11 +119,11 @@ impl SysLog {
 
         // Print to stdout if enabled for this level
         match log_type {
-            LogType::Error if self.stdout_error_enabled => println!("{}", &log_entry),
-            LogType::Warn if self.stdout_warn_enabled => println!("{}", &log_entry),
-            LogType::Info if self.stdout_info_enabled => println!("{}", &log_entry),
-            LogType::Debug if self.stdout_debug_enabled => println!("{}", &log_entry),
-            LogType::Trace if self.stdout_trace_enabled => println!("{}", &log_entry),
+            LogType::Error if self.stdout_error_enabled => println!("{}", log_entry),
+            LogType::Warn if self.stdout_warn_enabled => println!("{}", log_entry),
+            LogType::Info if self.stdout_info_enabled => println!("{}", log_entry),
+            LogType::Debug if self.stdout_debug_enabled => println!("{}", log_entry),
+            LogType::Trace if self.stdout_trace_enabled => println!("{}", log_entry),
             _ => {}
         }
 
@@ -273,10 +273,10 @@ pub fn format_log_entry(log_type: &LogType, log: String) -> String {
 
     match tokio::task::try_id() {
         Some(task_id) => {
-            format!("{} - [{}][ID:{}] {}", &ts, &log_type, task_id, &log)
+            format!("{} - [{}][ID:{}] {}", ts, log_type, task_id, log)
         }
         None => {
-            format!("{} - [{}] {}", &ts, &log_type, &log)
+            format!("{} - [{}] {}", ts, log_type, log)
         }
     }
 }

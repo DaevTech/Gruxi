@@ -29,7 +29,6 @@ pub async fn maybe_compress_response(request: &GruxiRequest, response: &mut Grux
         Some(_) => {
             // If content encoding is already present, we skip compression
             trace!("Content-Encoding header is already present, skipping compression");
-            return;
         }
         None => {
             let headers = response.headers();

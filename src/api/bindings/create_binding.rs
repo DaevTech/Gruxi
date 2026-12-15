@@ -12,7 +12,7 @@ pub async fn handle(gruxi_request: &mut GruxiRequest) -> Result<GruxiResponse, G
 
     // Map from json to Binding
     let binding: Result<Binding, _> = serde_json::from_slice(&body);
-    if let Err(_) = binding {
+    if binding.is_err() {
         return Ok(json_error(StatusCode::BAD_REQUEST, "Invalid JSON"));
     }
     let binding = binding.unwrap();

@@ -16,14 +16,12 @@ pub struct ProcessorManager {
 
 impl ProcessorManager {
     pub async fn new() -> Self {
-        let processor_manager = ProcessorManager {
+        Self {
             static_file_processors: HashMap::new(),
             php_processors: HashMap::new(),
             proxy_processors: HashMap::new(),
             load_balancer_registry: LoadBalancerRegistry::new(),
-        };
-
-        processor_manager
+        }
     }
 
     fn insert_processor(&mut self, processor: &Processor) {

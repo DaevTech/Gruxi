@@ -39,10 +39,7 @@ impl RuntimeManager {
 
     fn init_bindings(&mut self) {
         let mut binding_manager = get_binding_manager().lock().expect("binding manager lock poisoned");
-        let bindings = match binding_manager.get_configuration_bindings() {
-            Ok(bindings) => bindings,
-            Err(_) => Vec::new(),
-        };
+        let bindings = binding_manager.get_configuration_bindings().unwrap_or_default();
 
         for binding in bindings {
             let is_acme_listener = is_validation_binding(&binding);
@@ -55,6 +52,12 @@ impl RuntimeManager {
                 panic!("Failed to add binding: {:?}", e);
             }
         }
+    }
+}
+
+impl Default for RuntimeManager {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

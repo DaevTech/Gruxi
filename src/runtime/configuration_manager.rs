@@ -96,6 +96,12 @@ impl ConfigurationManager {
     }
 }
 
+impl Default for ConfigurationManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 static CONFIGURATION_MANAGER_SINGLETON: OnceLock<ConfigurationManager> = OnceLock::new();
 
 pub fn get_configuration_manager() -> &'static ConfigurationManager {

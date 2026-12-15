@@ -28,11 +28,11 @@ pub struct BindingRuntime {
     pub binding: Binding,
     pub stop_binding_token: CancellationToken,
     pub http_builder: Builder<TokioExecutor>,
-    pub(crate) tls_resolver: RwLock<Option<Result<Arc<UnifiedCertResolver>, String>>>,
+    pub tls_resolver: RwLock<Option<Result<Arc<UnifiedCertResolver>, String>>>,
 }
 
 impl BindingRuntime {
-    pub(crate) fn new(binding: Binding) -> Self {
+    pub fn new(binding: Binding) -> Self {
         let mut http_builder = Builder::new(TokioExecutor::new());
         http_builder.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(30));
         http_builder
@@ -115,16 +115,16 @@ impl BindingManager {
         match binding.protocol {
             Protocol::Tcp => {
                 // Start TCP listener
-                return create_tcp_listener_with_retry(ip, port);
+                create_tcp_listener_with_retry(ip, port)
             }
             Protocol::Udp => {
                 // Start UDP listener (for HTTP3)
                 // Not implemented yet
-                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::Runtime(GruxiRuntimeError::BindingError(
+                Err(GruxiError::new_with_kind_only(GruxiErrorKind::Runtime(GruxiRuntimeError::BindingError(
                     "UDP protocol not implemented yet".to_string(),
-                ))));
+                ))))
             }
-        };
+        }
     }
 
     pub fn get_binding_runtimes(&self) -> &Vec<Arc<BindingRuntime>> {

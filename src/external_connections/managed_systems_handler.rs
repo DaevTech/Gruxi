@@ -79,3 +79,9 @@ impl ManagedSystemsHandler {
         self.connection_semaphore.get(id).cloned()
     }
 }
+
+impl Default for ManagedSystemsHandler {
+    fn default() -> Self {
+        Self::new()
+    }
+}

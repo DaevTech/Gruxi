@@ -6,10 +6,7 @@ use gruxi::{
     runtime::binding_manager::{BindingRuntime, get_binding_manager},
 };
 use hyper::body::Bytes;
-use hyper_util::rt::TokioExecutor;
-use hyper_util::server::conn::auto::Builder as HttpAutoBuilder;
 use tokio::runtime::Runtime;
-use tokio_util::sync::CancellationToken;
 
 // Benchmark the full request processing flow, including path normalization and security checks, to see how it performs under realistic conditions.
 // This will help identify any bottlenecks in the request handling pipeline and ensure that optimizations in path processing translate to overall performance improvements.
@@ -21,12 +18,7 @@ pub fn request_processing_benchmark(c: &mut Criterion) {
     let bindings = binding_manager.get_configuration_bindings().unwrap();
     let first_binding = bindings.first().unwrap();
 
-    let binding_runtime = BindingRuntime {
-        should_be_monitored: false,
-        binding: first_binding.clone(),
-        stop_binding_token: CancellationToken::new(),
-        http_builder: HttpAutoBuilder::new(TokioExecutor::new()),
-    };
+    let binding_runtime = BindingRuntime::new(first_binding.clone());
 
     let arc_binding_runtime = Arc::new(binding_runtime);
 

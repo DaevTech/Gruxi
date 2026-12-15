@@ -126,10 +126,7 @@ impl MonitoringState {
             }
         }
 
-        let pid_option = match get_current_pid() {
-            Ok(pid) => Some(pid),
-            Err(_) => None,
-        };
+        let pid_option = get_current_pid().ok();
 
         MonitoringState {
             monitor_tick: AtomicUsize::new(0),
@@ -179,7 +176,7 @@ impl MonitoringState {
             }
 
             // Add it in clean state, only if it doesn't already exist
-            self.binding_states.entry(binding.id.clone()).or_insert_with(BindingState::default);
+            self.binding_states.entry(binding.id.clone()).or_default();
 
             if let Some(mut binding_state) = self.binding_states.get_mut(&binding.id) {
                 binding_state.ip = binding.ip.clone();
@@ -218,7 +215,7 @@ impl MonitoringState {
                 continue;
             }
 
-            self.site_states.entry(site.id.clone()).or_insert_with(SiteState::default);
+            self.site_states.entry(site.id.clone()).or_default();
             sites_existing_ids.insert(site.id.clone(), true);
 
             if let Some(mut site_state) = self.site_states.get_mut(&site.id) {
@@ -283,30 +280,30 @@ impl MonitoringState {
             monitoring_state.monitor_tick.fetch_add(1, Ordering::Relaxed);
 
             // For each 60 ticks we trigger the binding sync, as they do not update very often
-            if monitoring_state.monitor_tick.load(Ordering::Relaxed) % 60 == 0 {
+            if monitoring_state.monitor_tick.load(Ordering::Relaxed).is_multiple_of(60) {
                 monitoring_state.sync_bindings();
             }
             // For each 10 ticks we trigger the site sync, as they do not update very often
-            if monitoring_state.monitor_tick.load(Ordering::Relaxed) % 10 == 0 {
+            if monitoring_state.monitor_tick.load(Ordering::Relaxed).is_multiple_of(10) {
                 monitoring_state.sync_sites();
             }
 
             // Update system info
-            if let Some(system_mutex) = &monitoring_state.system_data {
-                if let Ok(mut system) = system_mutex.try_lock() {
-                    system.refresh_cpu_usage();
-                    system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-                    if let Some(pid) = monitoring_state.pid {
-                        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+            if let Some(system_mutex) = &monitoring_state.system_data
+                && let Ok(mut system) = system_mutex.try_lock()
+            {
+                system.refresh_cpu_usage();
+                system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+                if let Some(pid) = monitoring_state.pid {
+                    system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
 
-                        if let Some(process) = system.process(pid) {
-                            monitoring_state.self_used_memory.store(process.memory() as usize, Ordering::Relaxed);
-                        }
+                    if let Some(process) = system.process(pid) {
+                        monitoring_state.self_used_memory.store(process.memory() as usize, Ordering::Relaxed);
                     }
-
-                    monitoring_state.cpu_usage.store(system.global_cpu_usage() as usize, Ordering::Relaxed);
-                    monitoring_state.memory_usage.store(system.used_memory() as usize, Ordering::Relaxed);
                 }
+
+                monitoring_state.cpu_usage.store(system.global_cpu_usage() as usize, Ordering::Relaxed);
+                monitoring_state.memory_usage.store(system.used_memory() as usize, Ordering::Relaxed);
             }
 
             let elapsed_secs = last_update_instant.elapsed().as_secs_f64();

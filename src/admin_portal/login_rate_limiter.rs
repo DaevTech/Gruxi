@@ -40,7 +40,7 @@ impl LoginRateLimiter {
 
     // Record a failed login attempt for a username.
     pub async fn record_failed_attempt(&self, username: &str) {
-        let mut entry = self.attempts.entry(username.to_string()).or_insert_with(Vec::new);
+        let mut entry = self.attempts.entry(username.to_string()).or_default();
         entry.push(Instant::now());
     }
 

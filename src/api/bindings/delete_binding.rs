@@ -36,7 +36,7 @@ pub async fn handle(gruxi_request: &mut GruxiRequest) -> Result<GruxiResponse, G
     match get_site_manager().delete_binding(binding) {
         Ok(_) => {}
         Err(e) => {
-            return Ok(json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to delete binding with id {}: {:?}", &binding.id, e)));
+            return Ok(json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to delete binding with id {}: {:?}", binding.id, e)));
         }
     }
 

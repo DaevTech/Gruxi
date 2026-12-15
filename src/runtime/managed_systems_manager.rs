@@ -181,6 +181,12 @@ impl ManagedSystemsManager {
     }
 }
 
+impl Default for ManagedSystemsManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn database_query_error(context: &str, error: sqlite::Error) -> GruxiError {
     GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), format!("{}: {}", context, error))
 }

@@ -22,7 +22,7 @@ pub struct GruxiResponse {
 
 #[derive(Debug)]
 struct GruxiResponseData {
-    resource_id: Option<String>,
+    resource_id: Option<Box<str>>,
 }
 
 impl GruxiResponse {
@@ -159,11 +159,11 @@ impl GruxiResponse {
     }
 
     pub fn get_resource_id(&self) -> String {
-        self.data.resource_id.clone().unwrap_or_default()
+        self.data.resource_id.as_deref().unwrap_or_default().to_owned()
     }
 
     pub fn set_resource_id(&mut self, resource_id: String) {
-        self.data.resource_id = Some(resource_id);
+        self.data.resource_id = Some(resource_id.into_boxed_str());
     }
 
     // Returns the full body bytes. Beware this consumes the internal body bytes

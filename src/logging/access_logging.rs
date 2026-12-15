@@ -67,7 +67,7 @@ impl AccessLogBuffer {
             NormalizedPath::new(log_path, "", true)
         } else if self.default_log_path.is_some() {
             // Relative path, so we add the logs directory in front of it
-            NormalizedPath::new(&self.default_log_path.as_ref().unwrap(), log_path, true)
+            NormalizedPath::new(self.default_log_path.as_ref().unwrap(), log_path, true)
         } else {
             // Could not determine a valid log path
             Err(GruxiError::new(
@@ -209,6 +209,12 @@ impl AccessLogBuffer {
             tokio::task::yield_now().await;
         }
         access_log_buffer.flush_batch(remaining, true).await;
+    }
+}
+
+impl Default for AccessLogBuffer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

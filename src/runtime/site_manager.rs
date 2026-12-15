@@ -63,13 +63,12 @@ pub struct SiteManager {
 
 impl SiteManager {
     pub fn new() -> Self {
-        let site_manager = SiteManager {
+        Self {
             sites: DashMap::new(),
             update_lock: Mutex::new(()),
             binding_to_sites_lookup: ArcSwap::from_pointee(HashMap::new()),
             changes: watch::channel(0).0,
-        };
-        site_manager
+        }
     }
 
     pub fn get_sites(&self) -> Vec<Site> {
@@ -418,7 +417,7 @@ impl SiteManager {
     }
 
     fn load_sites_from_connection(&mut self, connection: &sqlite::Connection) -> Result<(), GruxiError> {
-        let mut sites = match load_sites_from_db(&connection) {
+        let mut sites = match load_sites_from_db(connection) {
             Ok(sites) => sites,
             Err(e) => {
                 return Err(GruxiError::new(
@@ -503,6 +502,12 @@ impl SiteManager {
             relationships.push(BindingSiteRelationship { binding_id, site_id });
         }
         Ok(relationships)
+    }
+}
+
+impl Default for SiteManager {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

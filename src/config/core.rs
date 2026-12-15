@@ -176,7 +176,7 @@ impl Core {
             ("logging_max_log_age_days", self.logging.max_log_age_days.to_string()),
         ];
         let db_error = |e: sqlite::Error| GruxiError::new(GruxiErrorKind::Database(DatabaseError::QueryFailed), format!("Failed to save core settings: {}", e));
-        connection.execute("BEGIN IMMEDIATE").map_err(&db_error)?;
+        connection.execute("BEGIN IMMEDIATE").map_err(db_error)?;
         let result = (|| -> Result<(), sqlite::Error> {
             for (key, value) in settings {
                 // Automatic TLS can update these paths independently of the editor's snapshot.
@@ -250,6 +250,12 @@ impl Core {
         }
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+}
+
+impl Default for Core {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

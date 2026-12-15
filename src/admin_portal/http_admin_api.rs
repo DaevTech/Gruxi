@@ -52,7 +52,7 @@ pub async fn handle_api_routes(gruxi_request: &mut GruxiRequest, site: &Site, _b
 
     // Expose API routes
     if path_cleaned.starts_with("/api") {
-        return crate::api::api_controller::handle_routes(gruxi_request, &path_cleaned).await;
+        return crate::api::api_controller::handle_routes(gruxi_request, path_cleaned).await;
     }
 
     // We only want to handle a few paths in the admin portal

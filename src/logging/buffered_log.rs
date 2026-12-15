@@ -15,13 +15,11 @@ impl BufferedLog {
     /// Use a file path; the file is opened or created when buffered entries are flushed.
     pub fn new(full_file_path: String, capacity: u64) -> Self {
         let (sender, receiver) = bounded(capacity as usize);
-        let buffered_log = BufferedLog {
+        Self {
             log_file_path: PathBuf::from(&full_file_path),
             sender,
             receiver,
-        };
-
-        buffered_log
+        }
     }
 
     /// Update the log file path for this buffered log

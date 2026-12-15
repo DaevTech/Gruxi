@@ -198,10 +198,16 @@ impl LogRotation {
     }
 }
 
+impl Default for LogRotation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 static LOG_ROTATION_SINGLETON: OnceLock<LogRotation> = OnceLock::new();
 
 pub fn get_log_rotation() -> &'static LogRotation {
-    LOG_ROTATION_SINGLETON.get_or_init(|| LogRotation::new())
+    LOG_ROTATION_SINGLETON.get_or_init(LogRotation::new)
 }
 
 #[cfg(test)]

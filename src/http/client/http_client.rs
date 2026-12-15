@@ -69,5 +69,5 @@ impl HttpClient {
 static HTTP_CLIENT_SINGLETON: OnceLock<HttpClient> = OnceLock::new();
 
 pub fn get_http_client() -> &'static HttpClient {
-    HTTP_CLIENT_SINGLETON.get_or_init(|| HttpClient::new())
+    HTTP_CLIENT_SINGLETON.get_or_init(HttpClient::new)
 }

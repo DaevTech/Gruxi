@@ -106,12 +106,11 @@ impl Site {
         self.sanitize();
 
         // Initialize the access logging (resolve path and notify the access log system)
-        if let Some(access_log) = &self.access_log_config {
-            if !access_log.file_path.is_empty()
-                && let Err(err) = get_access_logging().update_site_log_path(&self.id, &access_log.file_path)
-            {
-                error!("Failed to initialize access log for site {}: {:?}", self.id, err);
-            }
+        if let Some(access_log) = &self.access_log_config
+            && !access_log.file_path.is_empty()
+            && let Err(err) = get_access_logging().update_site_log_path(&self.id, &access_log.file_path)
+        {
+            error!("Failed to initialize access log for site {}: {:?}", self.id, err);
         }
     }
 
@@ -166,25 +165,25 @@ impl Site {
         let mut errors = Vec::new();
         let rewrite_functions = self.rewrite_config.as_ref().map_or(&[][..], |config| config.rewrite_functions.as_slice());
         let extra_headers = self.header_config.as_ref().map_or(&[][..], |config| config.extra_headers.as_slice());
-        if let Some(access_log) = &self.access_log_config {
-            if let Err(log_errors) = access_log.validate() {
-                errors.extend(log_errors);
-            }
+        if let Some(access_log) = &self.access_log_config
+            && let Err(log_errors) = access_log.validate()
+        {
+            errors.extend(log_errors);
         }
-        if let Some(short_caches) = &self.short_caches_config {
-            if let Err(caching_errors) = short_caches.validate() {
-                errors.extend(caching_errors.into_iter().map(|error| format!("Short caches: {}", error)));
-            }
+        if let Some(short_caches) = &self.short_caches_config
+            && let Err(caching_errors) = short_caches.validate()
+        {
+            errors.extend(caching_errors.into_iter().map(|error| format!("Short caches: {}", error)));
         }
-        if let Some(file_cache) = &self.file_cache_config {
-            if let Err(caching_errors) = file_cache.validate() {
-                errors.extend(caching_errors.into_iter().map(|error| format!("File cache: {}", error)));
-            }
+        if let Some(file_cache) = &self.file_cache_config
+            && let Err(caching_errors) = file_cache.validate()
+        {
+            errors.extend(caching_errors.into_iter().map(|error| format!("File cache: {}", error)));
         }
-        if let Some(http_caching) = &self.http_caching_config {
-            if let Err(caching_errors) = http_caching.validate() {
-                errors.extend(caching_errors.into_iter().map(|error| format!("HTTP caching : {}", error)));
-            }
+        if let Some(http_caching) = &self.http_caching_config
+            && let Err(caching_errors) = http_caching.validate()
+        {
+            errors.extend(caching_errors.into_iter().map(|error| format!("HTTP caching : {}", error)));
         }
 
         if self.id.is_empty() || self.id == "." || self.id == ".." || !self.id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)) {
@@ -342,11 +341,10 @@ impl Site {
                 ));
             }
         };
-        let sites = match load_sites_from_db(&connection) {
+        match load_sites_from_db(&connection) {
             Ok(sites) => Ok(sites),
             Err(e) => Err(database_error("Failed to load sites", e)),
-        };
-        sites
+        }
     }
 
     pub fn delete(connection: &Connection, id: &str) -> Result<(), GruxiError> {

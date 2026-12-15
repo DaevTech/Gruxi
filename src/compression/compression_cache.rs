@@ -50,5 +50,5 @@ impl Default for CompressionCache {
 static COMPRESSION_CACHE_SINGLETON: OnceLock<CompressionCache> = OnceLock::new();
 
 pub fn get_compression_cache() -> &'static CompressionCache {
-    COMPRESSION_CACHE_SINGLETON.get_or_init(|| CompressionCache::new())
+    COMPRESSION_CACHE_SINGLETON.get_or_init(CompressionCache::new)
 }
