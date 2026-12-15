@@ -28,42 +28,50 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 struct IdleConnection {
+    endpoint: String,
     stream: TcpStream,
     expires_at: Instant,
 }
 
 struct FastCgiPool {
-    idle: HashMap<String, IdleConnection>,
+    idle: Vec<IdleConnection>,
     cleanup: Option<JoinHandle<()>>,
 }
 
-static POOL: LazyLock<Mutex<FastCgiPool>> = LazyLock::new(|| Mutex::new(FastCgiPool { idle: HashMap::new(), cleanup: None }));
+static POOL: LazyLock<Mutex<FastCgiPool>> = LazyLock::new(|| Mutex::new(FastCgiPool { idle: Vec::new(), cleanup: None }));
 
 impl FastCgiPool {
     fn checkout(endpoint: &str) -> Option<TcpStream> {
-        let connection = POOL.lock().unwrap().idle.remove(endpoint)?;
-        if connection.expires_at <= Instant::now() {
-            return None;
-        }
-        // A readable idle socket has either closed or sent unexpected data.
-        match connection.stream.try_read(&mut [0]) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Some(connection.stream),
-            _ => None,
+        loop {
+            let connection = {
+                let mut pool = POOL.lock().unwrap();
+                let index = pool.idle.iter().rposition(|connection| connection.endpoint == endpoint)?;
+                pool.idle.swap_remove(index)
+            };
+            if connection.expires_at <= Instant::now() {
+                continue;
+            }
+            // A readable idle socket has either closed or sent unexpected data.
+            if let Err(error) = connection.stream.try_read(&mut [0])
+                && error.kind() == io::ErrorKind::WouldBlock
+            {
+                return Some(connection.stream);
+            }
         }
     }
 
-    fn put_back(endpoint: String, stream: TcpStream) {
+    fn put_back(endpoint: String, stream: TcpStream, has_worker_limit: bool) {
         let mut pool = POOL.lock().unwrap();
-        if pool.idle.len() >= MAX_IDLE_CONNECTIONS || pool.idle.contains_key(&endpoint) {
+        // For external backends the worker count is unknown. Keep at most one
+        // idle connection there so this server does not reserve several workers.
+        if pool.idle.len() >= MAX_IDLE_CONNECTIONS || (!has_worker_limit && pool.idle.iter().any(|connection| connection.endpoint == endpoint)) {
             return;
         }
-        pool.idle.insert(
+        pool.idle.push(IdleConnection {
             endpoint,
-            IdleConnection {
-                stream,
-                expires_at: Instant::now() + IDLE_TIMEOUT,
-            },
-        );
+            stream,
+            expires_at: Instant::now() + IDLE_TIMEOUT,
+        });
         if pool.cleanup.as_ref().is_none_or(JoinHandle::is_finished) {
             pool.cleanup = Some(tokio::spawn(Self::expire_idle_connections()));
         }
@@ -74,8 +82,8 @@ impl FastCgiPool {
             let next_expiry = {
                 let mut pool = POOL.lock().unwrap();
                 let now = Instant::now();
-                pool.idle.retain(|_, connection| connection.expires_at > now);
-                match pool.idle.values().map(|connection| connection.expires_at).min() {
+                pool.idle.retain(|connection| connection.expires_at > now);
+                match pool.idle.iter().map(|connection| connection.expires_at).min() {
                     Some(expiry) => expiry,
                     None => {
                         pool.cleanup = None;
@@ -127,7 +135,8 @@ impl FastCgiReader {
                 6 if !self.stdout_ended => return Ok(Some(record)),
                 7 if length != 0 => error!("FastCGI STDERR: {}", String::from_utf8_lossy(&record)),
                 7 => {}
-                3 if length == 8 && record[4] == 0 && self.stdout_ended => return Ok(None),
+                // PHP-CGI can end a request without an empty STDOUT record.
+                3 if length == 8 && record[4] == 0 => return Ok(None),
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected FastCGI response record")),
             }
         }
@@ -170,9 +179,9 @@ impl FastCgiReader {
         Ok((BytesMut::new(), data, true))
     }
 
-    fn recycle(self, endpoint: String) {
+    fn recycle(self, endpoint: String, has_worker_limit: bool) {
         if self.buffer.is_empty() {
-            FastCgiPool::put_back(endpoint, self.stream);
+            FastCgiPool::put_back(endpoint, self.stream, has_worker_limit);
         }
     }
 }
@@ -302,6 +311,7 @@ impl FastCgi {
             Some(semaphore) => Some(semaphore.acquire_owned().await.map_err(|_| FastCgiError::ConnectionPermitAcquisition)?),
             None => None,
         };
+        let has_worker_limit = permit.is_some();
 
         // Collect once so CONTENT_LENGTH matches the bytes sent for chunked and HTTP/2 requests.
         let body = gruxi_request.get_body_bytes().await;
@@ -348,7 +358,7 @@ impl FastCgi {
         let is_head = gruxi_request.get_http_method() == "HEAD";
         let omit_body = is_head || matches!(status.as_u16(), 100..=199 | 204 | 205 | 304);
         let mut response = if ended {
-            reader.recycle(endpoint);
+            reader.recycle(endpoint, has_worker_limit);
             GruxiResponse::new_with_bytes(status.as_u16(), first_body.freeze())
         } else if omit_body {
             // HTTP may never poll these bodies. Finish the exchange here so the socket can be reused.
@@ -356,7 +366,7 @@ impl FastCgi {
             while let Some(chunk) = reader.next_stdout().await.map_err(FastCgiError::Communication)? {
                 length += chunk.len() as u64;
             }
-            reader.recycle(endpoint);
+            reader.recycle(endpoint, has_worker_limit);
             if is_head && !matches!(status.as_u16(), 100..=199 | 204 | 205 | 304) && length != 0 {
                 headers.entry(http::header::CONTENT_LENGTH).or_insert_with(|| length.into());
             }
@@ -397,7 +407,7 @@ impl FastCgi {
                 .await;
                 let error = match result {
                     Ok(Ok(true)) => {
-                        reader.recycle(endpoint);
+                        reader.recycle(endpoint, has_worker_limit);
                         return;
                     }
                     Ok(Ok(false)) => return,
@@ -729,7 +739,8 @@ mod tests {
 
             read_request(&mut stream).await;
             write_stdout(&mut stream, b"Content-Type: text/plain\n\nagain").await;
-            finish_response(&mut stream).await;
+            // PHP-CGI can send END_REQUEST directly after its final STDOUT record.
+            stream.write_all(&FastCgi::create_fastcgi_records(3, &[0; 8])).await.unwrap();
         });
 
         let timeout = Duration::from_secs(3);
@@ -743,6 +754,33 @@ mod tests {
 
         let second = FastCgi::process_fastcgi_request(&mut second_request, timeout).await.unwrap();
         assert_eq!(second.into_hyper().into_body().collect().await.unwrap().to_bytes(), b"again"[..]);
+        backend.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reuses_both_connections_after_concurrent_managed_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let mut first_request = request_for_backend(&listener);
+        let mut second_request = request_for_backend(&listener);
+        first_request.set_connection_semaphore(permits.clone());
+        second_request.set_connection_semaphore(permits);
+        let backend = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            for _ in 0..2 {
+                tokio::join!(read_request(&mut first), read_request(&mut second));
+                tokio::join!(write_stdout(&mut first, b"Status: 204 No Content\r\n\r\n"), write_stdout(&mut second, b"Status: 204 No Content\r\n\r\n"));
+                tokio::join!(finish_response(&mut first), finish_response(&mut second));
+            }
+        });
+
+        for _ in 0..2 {
+            let timeout = Duration::from_secs(3);
+            let (first, second) = tokio::join!(FastCgi::process_fastcgi_request(&mut first_request, timeout), FastCgi::process_fastcgi_request(&mut second_request, timeout));
+            assert_eq!(first.unwrap().get_status(), 204);
+            assert_eq!(second.unwrap().get_status(), 204);
+        }
         backend.await.unwrap();
     }
 

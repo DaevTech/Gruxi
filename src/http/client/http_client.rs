@@ -12,13 +12,16 @@ use crate::http::request_handlers::processors::proxy_helpers::no_verifier::NoVer
 use crate::tls::tls_config::tls_config;
 
 pub struct HttpClient {
-    client_with_tls_verify: Client<HttpsConnector<HttpConnector>, GruxiRequestBody>,
-    client_without_tls_verify: Client<HttpsConnector<HttpConnector>, GruxiRequestBody>
+    client_with_tls_verify: UpstreamClient,
+    client_without_tls_verify: UpstreamClient,
+    http1_client_with_tls_verify: UpstreamClient,
+    http1_client_without_tls_verify: UpstreamClient,
 }
 
 // Request body type used by Gruxi's outbound HTTP client.
 // Note: responses are still Response<hyper::body::Incoming>.
 type GruxiRequestBody = BoxBody<Bytes, hyper::Error>;
+type UpstreamClient = Client<HttpsConnector<HttpConnector>, GruxiRequestBody>;
 
 impl Default for HttpClient {
     fn default() -> Self {
@@ -28,41 +31,37 @@ impl Default for HttpClient {
 
 impl HttpClient {
     pub fn new() -> Self {
-        // Client with TLS certificate verification, for streaming bodies
         let tls_config_with_verify = tls_config();
-        let https_with_verify = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config_with_verify)
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .build();
-
-        let client_with_tls_verify: Client<_, GruxiRequestBody> = Client::builder(TokioExecutor::new()).build(https_with_verify);
-
-        // Client without TLS certificate verification, for streaming bodies
         let mut tls_config_with_no_verify = tls_config();
         tls_config_with_no_verify.dangerous().set_certificate_verifier(Arc::new(NoVerifier));
 
-        let https_without_verify = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config_with_no_verify)
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .build();
-
-        let client_without_tls_verify: Client<_, GruxiRequestBody> = Client::builder(TokioExecutor::new()).build(https_without_verify);
-
         Self {
-            client_with_tls_verify,
-            client_without_tls_verify
+            client_with_tls_verify: Self::build_client(tls_config_with_verify.clone(), true),
+            client_without_tls_verify: Self::build_client(tls_config_with_no_verify.clone(), true),
+            http1_client_with_tls_verify: Self::build_client(tls_config_with_verify, false),
+            http1_client_without_tls_verify: Self::build_client(tls_config_with_no_verify, false),
         }
     }
 
-    pub fn get_client(&self, verify_tls: bool) -> Client<HttpsConnector<HttpConnector>, GruxiRequestBody> {
+    fn build_client(tls: rustls::ClientConfig, enable_http2: bool) -> UpstreamClient {
+        let connector = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(tls).https_or_http().enable_http1();
+        let connector = if enable_http2 { connector.enable_http2().build() } else { connector.build() };
+        Client::builder(TokioExecutor::new()).build(connector)
+    }
+
+    pub fn get_client(&self, verify_tls: bool) -> UpstreamClient {
         if verify_tls {
             self.client_with_tls_verify.clone()
         } else {
             self.client_without_tls_verify.clone()
+        }
+    }
+
+    pub(crate) fn get_http1_client(&self, verify_tls: bool) -> UpstreamClient {
+        if verify_tls {
+            self.http1_client_with_tls_verify.clone()
+        } else {
+            self.http1_client_without_tls_verify.clone()
         }
     }
 }

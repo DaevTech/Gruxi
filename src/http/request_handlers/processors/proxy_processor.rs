@@ -24,6 +24,7 @@ use hyper::Response;
 use hyper::Version;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
 use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -281,9 +282,6 @@ impl ProcessorTrait for ProxyProcessor {
             }
         };
 
-        // Get the client appropriate for TLS verification settings
-        let client = get_http_client().get_client(self.verify_tls_certificates);
-
         // Get the client-side upgrade on the request side
         let client_upgrade = gruxi_request.take_upgrade();
 
@@ -329,6 +327,14 @@ impl ProcessorTrait for ProxyProcessor {
         }
 
         trace!("Forwarding request to upstream server: {:?}", proxy_request);
+        // Setting the request version does not prevent TLS ALPN from selecting HTTP/2.
+        // A classic Upgrade handshake needs a separate HTTP/1.1 connection pool.
+        let http_client = get_http_client();
+        let client = if proxy_request.headers().contains_key(hyper::header::UPGRADE) {
+            http_client.get_http1_client(self.verify_tls_certificates)
+        } else {
+            http_client.get_client(self.verify_tls_certificates)
+        };
 
         let is_head = proxy_request.method() == http::Method::HEAD;
         let timeout_duration = Duration::from_secs(self.timeout_seconds as u64);
@@ -344,6 +350,7 @@ impl ProcessorTrait for ProxyProcessor {
 
                     match (client_upgrade, upstream_upgrade) {
                         (Some(client_upgrade), Some(upstream_upgrade)) => {
+                            let request_path = gruxi_request.get_path().to_owned();
                             // Spawn task to bridge the connections
                             tokio::spawn(async move {
                                 match tokio::try_join!(client_upgrade, upstream_upgrade) {
@@ -356,13 +363,17 @@ impl ProcessorTrait for ProxyProcessor {
                                             Ok((from_client, from_server)) => {
                                                 trace!("WebSocket closed. Client→Server: {} bytes, Server→Client: {} bytes", from_client, from_server);
                                             }
+                                            // Rustls reports a missing close_notify as UnexpectedEof with a message.
+                                            Err(e) if e.kind() == ErrorKind::UnexpectedEof && e.to_string().starts_with("peer closed connection without sending TLS close_notify:") => {
+                                                debug!("WebSocket TLS disconnect for {}: {}", request_path, e);
+                                            }
                                             Err(e) => {
-                                                error!("WebSocket proxy error: {}", e);
+                                                error!("WebSocket proxy error for {}: {}", request_path, e);
                                             }
                                         }
                                     }
                                     Err(e) => {
-                                        error!("Failed to upgrade connections: {}", e);
+                                        error!("Failed to upgrade WebSocket connections for {}: {}", request_path, e);
                                     }
                                 }
                             });
@@ -417,7 +428,15 @@ mod tests {
     use crate::config::binding::Binding;
     use crate::error::gruxi_error_enums::ProxyProcessorError;
     use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
+    use http_body_util::Empty;
     use hyper::body::Bytes;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioExecutor;
+    use std::{convert::Infallible, sync::Arc};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
 
     #[test]
     fn head_retains_upstream_content_length() {
@@ -451,5 +470,103 @@ mod tests {
         let mut gruxi_request = GruxiRequest::new(request);
         let error = proxy.handle_request(&mut gruxi_request, &site, &binding_runtime, &processors).await.unwrap_err();
         assert!(matches!(error.kind, GruxiErrorKind::ProxyProcessor(ProxyProcessorError::Internal)), "unexpected error: {:?}", error.kind);
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_uses_http1_even_with_a_pooled_http2_connection() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut tls = rustls::ServerConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())
+            .unwrap();
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut proxy = ProxyProcessor::new();
+        proxy.upstream_servers = vec![format!("https://{}", upstream.local_addr().unwrap())];
+        proxy.verify_tls_certificates = false;
+        proxy.health_check_path.clear();
+        let upstream_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = upstream.accept().await.unwrap();
+                let stream = acceptor.accept(stream).await.unwrap();
+                let service = service_fn(|mut request: hyper::Request<hyper::body::Incoming>| async move {
+                    let mut response = Response::builder();
+                    if request.uri().path() == "/ws" {
+                        assert_eq!(request.version(), Version::HTTP_11);
+                        assert_eq!(request.headers()[hyper::header::UPGRADE], "websocket");
+                        let upgrade = hyper::upgrade::on(&mut request);
+                        tokio::spawn(async move {
+                            let mut socket = TokioIo::new(upgrade.await.unwrap());
+                            let mut data = [0; 4];
+                            socket.read_exact(&mut data).await.unwrap();
+                            socket.write_all(&data).await.unwrap();
+                        });
+                        response = response.status(101)
+                            .header("connection", "Upgrade")
+                            .header("upgrade", "websocket")
+                            .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+                    } else {
+                        assert_eq!(request.version(), Version::HTTP_2);
+                        response = response.status(204);
+                    }
+                    Ok::<_, Infallible>(response.body(Empty::<Bytes>::new()).unwrap())
+                });
+                tokio::spawn(async move {
+                    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                    builder.serve_connection_with_upgrades(TokioIo::new(stream), service).await.unwrap();
+                });
+            }
+        });
+
+        let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(frontend.local_addr().unwrap()).await.unwrap();
+        let front_task = tokio::spawn(async move {
+            let mut site = Site::new();
+            let mut handler = RequestHandler::new();
+            handler.processor = Processor::Proxy(proxy.clone());
+            site.request_handlers = vec![handler];
+            let processors = ProcessorManager::from_site(&site);
+            let binding = BindingRuntime::new(Binding::new());
+            let (stream, _) = frontend.accept().await.unwrap();
+            let service = service_fn(|request| async {
+                let response = proxy.handle_request(&mut GruxiRequest::from_hyper(request), &site, &binding, &processors).await.unwrap();
+                Ok::<_, Infallible>(response.into_hyper())
+            });
+            hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades().await.unwrap();
+        });
+
+        timeout(Duration::from_secs(5), async {
+            let mut client = tokio::io::BufReader::new(&mut client);
+            client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            read_response_headers(&mut client, "HTTP/1.1 204").await;
+            client.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+            read_response_headers(&mut client, "HTTP/1.1 101").await;
+            client.write_all(b"ping").await.unwrap();
+            let mut echoed = [0; 4];
+            client.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"ping");
+        })
+        .await
+        .unwrap();
+        front_task.await.unwrap();
+        upstream_task.await.unwrap();
+    }
+
+    async fn read_response_headers(client: &mut (impl tokio::io::AsyncBufRead + Unpin), status: &str) {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with(status), "unexpected response: {line}");
+        loop {
+            line.clear();
+            assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
     }
 }

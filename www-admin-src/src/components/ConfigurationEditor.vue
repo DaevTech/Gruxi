@@ -1155,7 +1155,7 @@ onMounted(() => {
                                                 <label>
                                                     <input v-model="site.tls_automatic_enabled" type="checkbox" />
                                                     Enable Automatic TLS Certificates
-                                                    <span class="help-icon" data-tooltip="If enabled, Gruxi will automatically obtain and renew TLS certificates for this site. Requires listening on port 443, Core Settings → TLS Settings (account email), and hostnames must be publicly reachable.">?</span>
+                                                    <span class="help-icon" data-tooltip="If enabled, Gruxi will automatically obtain and renew TLS certificates for this site. Requires listening on port 443 and hostnames must be publicly reachable.">?</span>
                                                 </label>
 
                                                 <label>
@@ -1498,7 +1498,7 @@ onMounted(() => {
                                         <label>
                                             <input v-model="config.core.admin_portal.tls_automatic_enabled" type="checkbox" />
                                             Enable Automatic TLS (Let's Encrypt)
-                                            <span class="help-icon" data-tooltip="When enabled, Gruxi will automatically obtain and renew TLS certificates from Let's Encrypt for the admin portal. Requires a valid public domain name and proper DNS configuration. Also requires the TLS settings (email) to be configured in the TLS Settings section below.">?</span>
+                                            <span class="help-icon" data-tooltip="When enabled, Gruxi will automatically obtain and renew TLS certificates from Let's Encrypt for the admin portal. Requires a valid public domain name and proper DNS configuration.">?</span>
                                         </label>
                                     </div>
 

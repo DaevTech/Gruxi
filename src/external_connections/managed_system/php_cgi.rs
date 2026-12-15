@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::{
     process::{Child, Command},
     select,
@@ -12,7 +12,6 @@ use crate::file::normalized_path::NormalizedPath;
 use crate::{
     core::triggers::get_trigger_handler,
     error,
-    external_connections::fastcgi::FastCgi,
     network::port_manager::{PortManager, get_port_manager},
     trace, warn,
 };
@@ -35,8 +34,6 @@ pub struct PhpCgi {
     shared_port: Arc<AtomicU16>,
     #[serde(skip)]
     port_manager: PortManager,
-    #[serde(skip, default = "Instant::now")]
-    last_activity: Instant,
 }
 
 impl PhpCgi {
@@ -53,7 +50,6 @@ impl PhpCgi {
             restart_count: 0,
             shared_port: Arc::new(AtomicU16::new(0)),
             port_manager,
-            last_activity: Instant::now(),
         }
     }
 
@@ -167,7 +163,6 @@ impl PhpCgi {
             Ok(child) => {
                 self.process = Some(child);
                 self.restart_count += 1;
-                self.last_activity = Instant::now();
                 trace!("PHP-CGI process started successfully on port {} (restart count: {})", port, self.restart_count);
             }
             Err(e) => {
@@ -193,86 +188,41 @@ impl PhpCgi {
             Some(token) => token,
             None => {
                 error!("Failed to get shutdown token - PHP-CGI monitoring thread exiting - Please report a bug");
+                instance.stop().await;
                 return;
             }
         };
 
+        select! {
+            biased;
+            _ = shutdown_token.cancelled() => trace!("Shutdown signal received, stopping PHP processes if running"),
+            _ = stop_token.cancelled() => trace!("Managed system stop requested, stopping PHP process if running"),
+            _ = instance.monitor_process() => {},
+        }
+        instance.stop().await;
+    }
+
+    async fn monitor_process(&mut self) {
+        // A FastCGI probe can fail when workers or local sockets are saturated.
+        // Wait for the child process to exit before restarting it.
         loop {
-            select! {
-                _ = shutdown_token.cancelled() => {
-                    trace!("Shutdown signal received, stopping PHP processes if running");
-                    instance.stop().await;
-                    break;
-                },
-                _ = stop_token.cancelled() => {
-                    trace!("Managed system stop requested, stopping PHP process if running");
-                    instance.stop().await;
-                    break;
-                },
-                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                    if let Err(e) = instance.ensure_running().await {
-                        error!("Failed to ensure PHP-CGI process is running: {}", e);
+            if let Some(process) = self.process.as_mut() {
+                match process.wait().await {
+                    Ok(status) => {
+                        warn!("PHP-CGI process {} exited with {}; restarting", self.id, status);
+                        self.process = None;
                     }
+                    Err(e) => error!("Failed to wait for PHP-CGI process {}: {}", self.id, e),
                 }
             }
-        }
-    }
 
-    async fn is_alive(&mut self) -> bool {
-        if let Some(process) = self.process.as_mut() {
-            match process.try_wait() {
-                Ok(Some(_)) => {
-                    warn!("PHP-CGI process has exited");
-                    self.process = None;
-                    false
-                }
-                Ok(None) => true, // Process is still running
-                Err(e) => {
-                    error!("Error checking PHP-CGI process status: {}", e);
-                    self.process = None;
-                    false
-                }
-            }
-        } else {
-            false
-        }
-    }
-
-    async fn send_keep_alive(&mut self) -> bool {
-        let port = self.shared_port.load(Ordering::SeqCst);
-        if port == 0 {
-            return false;
-        }
-        let ip_and_port = format!("127.0.0.1:{}", port);
-        match FastCgi::send_fastcgi_keep_alive(&ip_and_port).await {
-            Ok(_) => {
-                self.last_activity = Instant::now();
-                true
-            }
-            Err(e) => {
-                error!("Keep-alive FastCGI request failed: {}", e);
-                false
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if self.process.is_none()
+                && let Err(e) = self.start().await
+            {
+                error!("Failed to restart PHP-CGI process {}: {}", self.id, e);
             }
         }
-    }
-
-    async fn ensure_running(&mut self) -> Result<(), String> {
-        if !self.is_alive().await {
-            warn!("PHP-CGI process is not running, restarting...");
-            // Wait a bit before restarting to avoid rapid restart loops
-            tokio::time::sleep(Duration::from_millis(1000)).await;
-            self.start().await?;
-        } else {
-            // Check if we need to send a keep-alive
-            let time_since_activity = self.last_activity.elapsed();
-            if time_since_activity >= Duration::from_secs(10) && !self.send_keep_alive().await {
-                warn!("Keep-alive failed, restarting PHP-CGI process");
-                self.stop().await;
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-                self.start().await?;
-            }
-        }
-        Ok(())
     }
 
     pub async fn stop(&mut self) {
@@ -284,10 +234,46 @@ impl PhpCgi {
         }
 
         // Release the assigned port
-        let port = self.shared_port.load(Ordering::SeqCst);
+        let port = self.shared_port.swap(0, Ordering::SeqCst);
         if port != 0 {
             self.port_manager.release_port(port).await;
-            self.shared_port.store(0, Ordering::SeqCst);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    #[tokio::test(start_paused = true)]
+    async fn monitor_keeps_port_while_child_is_alive_without_a_fastcgi_response() {
+        // Keep the child alive on stdin without answering any FastCGI probes.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut instance = PhpCgi::new("test".into(), "PHP".into(), 1, String::new());
+        instance.port_manager = PortManager::new(port, port);
+        assert_eq!(instance.port_manager.allocate_port(instance.id.clone()).await, Some(port));
+        let port_manager = instance.port_manager.clone();
+        instance.shared_port.store(port, Ordering::SeqCst);
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let _stdin = child.stdin.take().unwrap();
+        instance.process = Some(child);
+
+        let shared_port = instance.get_shared_port();
+        let stop = CancellationToken::new();
+        let monitor = tokio::spawn(PhpCgi::start_monitoring_thread(instance, stop.clone()));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(shared_port.load(Ordering::SeqCst), port);
+        stop.cancel();
+        monitor.await.unwrap();
+        assert_eq!(shared_port.load(Ordering::SeqCst), 0);
+        assert_eq!(port_manager.available_port_count().await, 1);
     }
 }
