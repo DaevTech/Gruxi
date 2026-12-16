@@ -10,7 +10,6 @@ use tokio::signal::unix::{SignalKind, signal};
 async fn handle_unix_signals() -> Result<(), Box<dyn std::error::Error>> {
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sighup = signal(SignalKind::hangup())?;
 
     tokio::select! {
         _ = async {
