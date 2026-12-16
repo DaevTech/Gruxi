@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+# Version 1.2.0 - December 2026
+
+### Added
+ - [MAJOR] Configuration is now real-time updated, allowing changes to take effect without restarting the server (such as adding a new site or updating site configurations)
+ - REST API for managing and monitoring the server programmatically (see README_API.md for details)
+ - Dashboard now shows binding level and site level traffic metrics, including cache stats and TLS status
+ - Add CPU/memory usage metrics to the dashboard
+ - Added FastCGI connection pooling for improved performance and resource management
+ - Added timeouts in connection handling and not have a hard cap when progress is being made
+ - Limit headers in HTTP2 to prevent excessive memory usage and potential DoS attacks
+
+### Changed
+ - Moved global file cache to individual site-level
+ - Moved HTTP cache header handling to individual site-level
+ - Moved short caches setting to individual site-level
+
+### Fixed
+ - Improve the TLS handling in multiple ways, such as preventing downtime during certificate renewals and handle problems more gracefully
+ - Fix issue with memory management for range requests
+ - Listen for certificate ALPN requests for the admin portal hostname on port 443, so admin portal hostname does not also need to be a site name
+ - Tighten TLS security by enforcing stricter certificate validation and handling edge cases more robustly
+ - Improve security in storage of certificates by storing them more securely with more restrictive permissions
+
+### Removed
+ - Removed the Letsencrypt email configuration option (since letsencrypt no longer send notifications to the email address, it is not needed anymore)
+
+
 # Version 1.1.6 - 04 November 2026
 
 ### Fixed
