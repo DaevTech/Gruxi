@@ -3,7 +3,7 @@
 ############################
 # Rust builder
 ############################
-FROM --platform=$BUILDPLATFORM rust:1.96.0-bookworm AS gruxi-builder
+FROM --platform=$BUILDPLATFORM rust:1.99-bookworm AS gruxi-builder
 
 ARG TARGETARCH
 

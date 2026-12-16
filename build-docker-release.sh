@@ -7,7 +7,7 @@ fi
 
 VERSION="$1"
 
-docker pull rust:1.96.0-bookworm
+docker pull rust:1.99-bookworm
 docker pull node:latest
 docker pull alpine:3.24
 
