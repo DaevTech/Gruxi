@@ -212,7 +212,7 @@ pub fn should_process_range(gruxi_request: &GruxiRequest, etag: Option<&str>, la
         if let Some(current_etag) = etag {
             // Strong comparison required for If-Range (RFC 9110 Section 13.1.5)
             let matches = !if_range.starts_with("W/") && !current_etag.starts_with("W/") && if_range == current_etag;
-            trace!("If-Range ETag comparison: {} vs {} = {}", if_range, current_etag, matches);
+            trace!("If-Range ETag matched: {}", matches);
             return matches;
         }
         return false; // No ETag to compare against
@@ -225,12 +225,12 @@ pub fn should_process_range(gruxi_request: &GruxiRequest, etag: Option<&str>, la
         let if_range_secs = if_range_time.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
 
         let matches = last_modified_secs == if_range_secs;
-        trace!("If-Range date comparison: {} == {} = {}", last_modified_secs, if_range_secs, matches);
+        trace!("If-Range date matched: {}", matches);
         return matches;
     }
 
     // Invalid If-Range value - ignore range request per RFC 9110
-    trace!("If-Range header has invalid value: {}", if_range);
+    trace!("If-Range header has an invalid value");
     false
 }
 

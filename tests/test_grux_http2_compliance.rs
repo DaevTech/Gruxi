@@ -14,7 +14,7 @@ use rustls::{
     DigitallySignedStruct,
     SignatureScheme,
     Error as TlsError,
-    crypto::CryptoProvider,
+    crypto::aws_lc_rs,
 };
 
 /// HTTP/2 Compliance Test Suite for Gruxi Web Server
@@ -249,11 +249,9 @@ struct Http2Connection {
 impl Http2Connection {
     /// Create a new HTTP/2 connection with TLS and ALPN
     async fn new(addr: SocketAddr) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        // Install the crypto provider (aws-lc-rs) if not already installed
-        let _ = CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider());
-
         // Create TLS configuration that accepts all certificates (for testing)
-        let mut config = ClientConfig::builder()
+        let mut config = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAllVerifier))
             .with_no_client_auth();

@@ -371,7 +371,7 @@ where
             // Add standard headers
             add_standard_headers_to_response(&mut response);
 
-            debug!("Responding with: {:?}", response);
+            debug!("Responding with: status={}, body_size_hint={}", response.get_status(), response.get_body_size());
 
             // Convert gruxi_response to hyper response
             Ok::<_, std::convert::Infallible>(response.into_hyper())

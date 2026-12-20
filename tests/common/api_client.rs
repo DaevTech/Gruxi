@@ -3,6 +3,7 @@
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::aws_lc_rs,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use serde_json::Value;
@@ -82,7 +83,6 @@ fn env_or(name: &str, default: &str) -> String {
 impl ApiClient {
     /// A client without any session. Useful for testing authentication failures.
     pub fn unauthenticated() -> Self {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider());
         Self {
             host: env_or("GRUXI_TEST_ADMIN_HOST", "127.0.0.1"),
             port: env_or("GRUXI_TEST_ADMIN_PORT", "8000").parse().expect("GRUXI_TEST_ADMIN_PORT must be a port number"),
@@ -171,7 +171,12 @@ impl ApiClient {
     }
 
     async fn exchange(&self, request: &[u8]) -> Vec<u8> {
-        let config = ClientConfig::builder().dangerous().with_custom_certificate_verifier(Arc::new(AcceptAllVerifier)).with_no_client_auth();
+        let config = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .expect("AWS-LC supports the default TLS protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAllVerifier))
+            .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(config));
 
         let tcp = timeout(IO_TIMEOUT, TcpStream::connect((self.host.as_str(), self.port)))

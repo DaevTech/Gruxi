@@ -98,7 +98,7 @@ pub async fn handle_login_request(gruxi_request: &mut GruxiRequest, _admin_site:
     let login_request: LoginRequest = match serde_json::from_slice(&body_bytes) {
         Ok(req) => req,
         Err(e) => {
-            error!("Failed to parse login request: {}", e);
+            error!("Failed to parse login request: {:?} at line {}, column {}", e.classify(), e.line(), e.column());
             let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::UNAUTHORIZED.as_u16(), bytes::Bytes::from(r#"{"error": "Invalid JSON format for login"}"#));
             response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
             return Ok(response);
@@ -743,7 +743,7 @@ pub async fn handle_password_change(gruxi_request: &mut GruxiRequest, _admin_sit
     let pwd_request: PasswordChangeRequest = match serde_json::from_slice(&body_bytes) {
         Ok(req) => req,
         Err(e) => {
-            error!("Failed to parse password change request: {}", e);
+            error!("Failed to parse password change request: {:?} at line {}, column {}", e.classify(), e.line(), e.column());
             let error_response = serde_json::json!({
                 "error": "Invalid JSON format",
                 "details": e.to_string()

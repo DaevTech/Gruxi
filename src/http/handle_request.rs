@@ -18,15 +18,12 @@ use std::sync::Arc;
 
 // Entry point to handle request, as we need to do post-processing, like access logging etc
 pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Arc<BindingRuntime>) -> Result<GruxiResponse, GruxiError> {
-    // Log the request details
     debug!(
-        "Received request: hostname={}, method={}, path={}, query={}, body_size={}, headers={:?}",
-        gruxi_request.get_hostname(),
+        "Received request: method={}, version={}, path={}, body_size_hint={}",
         gruxi_request.get_http_method(),
+        gruxi_request.get_http_version(),
         gruxi_request.get_path(),
-        gruxi_request.get_query(),
-        gruxi_request.get_body_size(),
-        gruxi_request.get_headers()
+        gruxi_request.get_body_size()
     );
 
     // Get site manager
@@ -65,7 +62,7 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
             response_size: 0,
             remote_ip: gruxi_request.get_remote_ip(),
             http_method: gruxi_request.get_http_method().to_string(),
-            path_and_query: gruxi_request.get_path_and_query().to_string(),
+            path: gruxi_request.get_path().to_string(),
             http_version: gruxi_request.get_http_version(),
         };
         response.log_access(entry);
@@ -77,7 +74,7 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
 async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: &Arc<BindingRuntime>, site_runtime: &SiteRuntime) -> GruxiResponse {
     let site = &site_runtime.site;
 
-    trace!("Matched site with request: {:?}", &site);
+    trace!("Matched site for binding {}: {:?}", binding_runtime.binding.id, site);
 
     // Validate the request
     if let Err(gruxi_response) = validate_request(gruxi_request, &binding_runtime.binding, site).await {
@@ -160,7 +157,7 @@ async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: 
             }
         }
         let Some(response) = response_result else {
-            trace!("No request handler matched for URL path: {}", gruxi_request.get_path_and_query());
+            trace!("No request handler matched for URL path: {}", gruxi_request.get_path());
             return GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16());
         };
         response

@@ -10,7 +10,7 @@ pub struct AccessLogEntry {
     pub response_size: u64,
     pub remote_ip: Option<SocketAddr>,
     pub http_method: String,
-    pub path_and_query: String,
+    pub path: String,
     pub http_version: &'static str,
 }
 
@@ -21,7 +21,7 @@ impl AccessLogEntry {
             self.get_remote_ip_pretty(),
             self.log_time.strftime(LOG_TIMESTAMP_FORMAT),
             self.http_method,
-            self.path_and_query,
+            self.path,
             self.http_version,
             self.status_code,
             self.response_size

@@ -301,7 +301,7 @@ mod tests {
                 response_size: 0,
                 remote_ip: None,
                 http_method: "GET".into(),
-                path_and_query: "/".into(),
+                path: "/".into(),
                 http_version: "HTTP/1.1",
             });
 

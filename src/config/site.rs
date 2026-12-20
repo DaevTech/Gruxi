@@ -21,10 +21,10 @@ use crate::http::request_handlers::processors::static_files_processor::StaticFil
 use crate::logging::access_logging::get_access_logging;
 use serde::{Deserialize, Serialize};
 use sqlite::Connection;
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[allow(unused)]
 pub struct Site {
     pub id: String,
@@ -56,6 +56,16 @@ pub struct Site {
     // Derived structures, started based on the configuration
     #[serde(skip)]
     pub file_cache: Arc<FileReaderCache>,
+}
+
+impl fmt::Debug for Site {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Site")
+            .field("id", &self.id)
+            .field("has_inline_tls_key", &!self.tls_key_content.is_empty())
+            .finish_non_exhaustive()
+    }
 }
 
 // Supported rewrite functions

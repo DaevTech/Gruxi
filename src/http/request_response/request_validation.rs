@@ -14,13 +14,13 @@ pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Bindin
     if gruxi_request.get_http_version() == "HTTP/1.1" {
         // [HTTP1.1] Requires a Host header
         if !gruxi_request.get_headers().contains_key("Host") {
-            debug!("Missing Host header for HTTP/1.1 request: {:?}", gruxi_request);
+            debug!("Missing Host header for HTTP/1.1 request");
             return Err(GruxiResponse::new_empty_with_status(hyper::StatusCode::BAD_REQUEST.as_u16()));
         }
 
         // [HTTP1.1] If there is multiple host headers, we return a 400 error
         if gruxi_request.get_headers().get_all("Host").iter().count() > 1 {
-            debug!("Multiple Host headers for HTTP/1.1 request: {:?}", gruxi_request);
+            debug!("Multiple Host headers for HTTP/1.1 request");
             return Err(GruxiResponse::new_empty_with_status(hyper::StatusCode::BAD_REQUEST.as_u16()));
         }
     }
@@ -38,7 +38,7 @@ pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Bindin
         && http_method != "PATCH"
     {
         // Return a error for unsupported method
-        debug!("Unsupported HTTP method for request: {:?}", gruxi_request);
+        debug!("Unsupported HTTP method for request");
         return Err(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_IMPLEMENTED.as_u16()));
     }
 
@@ -51,13 +51,13 @@ pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Bindin
             && let Ok(content_length) = content_length_str.parse::<u64>()
             && content_length > max_body_size
         {
-            debug!("Payload too large for request based on Content-Length header: {:?}", gruxi_request);
+            debug!("Content-Length {} exceeds request body limit {}", content_length, max_body_size);
             return Err(GruxiResponse::new_empty_with_status(hyper::StatusCode::PAYLOAD_TOO_LARGE.as_u16()));
         }
 
         // Also check the expected body size
         if gruxi_request.get_body_size() > max_body_size {
-            debug!("Payload too large for request based on expected body size: {:?}", gruxi_request);
+            debug!("Expected request body size {} exceeds limit {}", gruxi_request.get_body_size(), max_body_size);
             return Err(GruxiResponse::new_empty_with_status(hyper::StatusCode::PAYLOAD_TOO_LARGE.as_u16()));
         }
     }
@@ -90,7 +90,7 @@ pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Bindin
     if max_body_size > 0
         && let Err(status) = gruxi_request.buffer_unknown_length_body(max_body_size).await
     {
-        debug!("Failed to validate request body ({}): {:?}", status, gruxi_request);
+        debug!("Failed to validate request body: status={}", status);
         return Err(GruxiResponse::new_empty_with_status(status.as_u16()));
     }
 

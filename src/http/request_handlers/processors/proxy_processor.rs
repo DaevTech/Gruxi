@@ -253,7 +253,7 @@ impl ProcessorTrait for ProxyProcessor {
     }
 
     async fn handle_request(&self, gruxi_request: &mut GruxiRequest, _site: &Site, _binding_runtime: &BindingRuntime, processors: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
-        trace!("ProxyProcessor handling request - {:?}", &self);
+        trace!("Proxy processor {} handling request", self.id);
 
         let server_to_handle_request_option = processors.load_balancer_registry.get_next_server(self.id.as_str()).await;
         let server_to_handle_request = match server_to_handle_request_option {
@@ -277,7 +277,7 @@ impl ProcessorTrait for ProxyProcessor {
         let upstream_uri: hyper::Uri = match rewritten_url.parse() {
             Ok(uri) => uri,
             Err(e) => {
-                error!("Could not parse a rewritten URL '{}' for proxy processor with id: {} with error: {:?}", rewritten_url, self.id, e);
+                error!("Could not parse rewritten URL for proxy processor {}: {}", self.id, e);
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::Internal)));
             }
         };
@@ -297,7 +297,7 @@ impl ProcessorTrait for ProxyProcessor {
         let mut proxy_request = match gruxi_request.get_streaming_http_request() {
             Ok(req) => req,
             Err(_) => {
-                error!("Failed to get streaming HTTP request for request: {:?}", gruxi_request);
+                error!("Failed to get streaming HTTP request for proxy processor {}", self.id);
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::Internal)));
             }
         };
@@ -326,7 +326,7 @@ impl ProcessorTrait for ProxyProcessor {
             }
         }
 
-        trace!("Forwarding request to upstream server: {:?}", proxy_request);
+        trace!("Forwarding request to upstream server: processor={}, method={}", self.id, proxy_request.method());
         // Setting the request version does not prevent TLS ALPN from selecting HTTP/2.
         // A classic Upgrade handshake needs a separate HTTP/1.1 connection pool.
         let http_client = get_http_client();
@@ -399,13 +399,13 @@ impl ProcessorTrait for ProxyProcessor {
             }
             Ok(Err(e)) => {
                 log_upstream_failure("proxy", &self.id, || {
-                    warn!("Proxy processor {} could not reach upstream '{}': {:?}", self.id, server_to_handle_request, e);
+                    warn!("Proxy processor {} could not reach upstream: {:?}", self.id, e);
                 }).await;
                 Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::ConnectionFailed)))
             }
             Err(_) => {
                 log_upstream_failure("proxy", &self.id, || {
-                    warn!("Proxy processor {} timed out reaching upstream '{}' after {} seconds", self.id, server_to_handle_request, self.timeout_seconds);
+                    warn!("Proxy processor {} timed out reaching upstream after {} seconds", self.id, self.timeout_seconds);
                 }).await;
                 Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::UpstreamTimeout)))
             }

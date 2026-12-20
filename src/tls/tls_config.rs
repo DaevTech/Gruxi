@@ -1,8 +1,11 @@
 use crate::warn;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{
+    ClientConfig, RootCertStore,
+    crypto::{CryptoProvider, aws_lc_rs},
+};
 
 pub fn tls_config() -> ClientConfig {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = aws_lc_rs::default_provider().install_default();
 
     let mut roots = RootCertStore::empty();
 
@@ -19,5 +22,10 @@ pub fn tls_config() -> ClientConfig {
     // Extend with webpki-roots
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
+    let provider = CryptoProvider::get_default().expect("TLS crypto provider is installed");
+    ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("TLS crypto provider supports the default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
