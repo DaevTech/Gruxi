@@ -2,7 +2,7 @@ use crate::{
     error, info,
     logging::syslog::{LogType, format_log_entry},
 };
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp, tz::Offset};
 use random_password_generator::generate_password;
 use serde::{Deserialize, Serialize};
 use sqlite::Connection;
@@ -15,8 +15,8 @@ pub struct User {
     pub id: i64,
     pub username: String,
     pub password_hash: String,
-    pub created_at: DateTime<Utc>,
-    pub last_login: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub last_login: Option<Timestamp>,
     pub is_active: bool,
 }
 
@@ -26,8 +26,8 @@ pub struct Session {
     pub user_id: i64,
     pub username: String,
     pub token: String,
-    pub expires_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,6 +36,20 @@ pub struct LoginRequest {
     pub password: String,
 }
 
+pub(crate) fn format_admin_timestamp(timestamp: Timestamp) -> String {
+    // SQLite compares session expiry as text. Match the UTC offset and fractional precision of existing rows.
+    let nanos = timestamp.subsec_nanosecond();
+    let precision = if nanos == 0 {
+        0
+    } else if nanos % 1_000_000 == 0 {
+        3
+    } else if nanos % 1_000 == 0 {
+        6
+    } else {
+        9
+    };
+    format!("{:.*}", precision, timestamp.display_with_offset(Offset::UTC))
+}
 
 pub fn create_unauthenticated_admin_session() -> Option<Session> {
     // Fetch admin user from database
@@ -88,7 +102,7 @@ pub fn create_default_admin_user(connection: &Connection) -> Result<(), String> 
             }
         };
 
-        let created_at = Utc::now().to_rfc3339();
+        let created_at = format_admin_timestamp(Timestamp::now());
 
         let mut insert_stmt = connection
             .prepare("INSERT INTO users (username, password_hash, created_at, is_active) VALUES (?, ?, ?, 1)")
@@ -186,17 +200,15 @@ pub fn authenticate_user(username: &str, password: &str, should_check_password: 
             };
 
             if password_valid {
-                let created_at = DateTime::parse_from_rfc3339(&created_at_str)
-                    .map_err(|e| format!("Failed to parse created_at: {}", e))?
-                    .with_timezone(&Utc);
+                let created_at = created_at_str.parse::<Timestamp>().map_err(|e| format!("Failed to parse created_at: {}", e))?;
 
-                let last_login = match last_login_str {
-                    Some(login_str) => Some(DateTime::parse_from_rfc3339(&login_str).map_err(|e| format!("Failed to parse last_login: {}", e))?.with_timezone(&Utc)),
-                    None => None,
-                };
+                let last_login = last_login_str
+                    .map(|login_str| login_str.parse::<Timestamp>())
+                    .transpose()
+                    .map_err(|e| format!("Failed to parse last_login: {}", e))?;
 
                 // Update last login time
-                let now = Utc::now().to_rfc3339();
+                let now = format_admin_timestamp(Timestamp::now());
                 drop(statement);
                 let mut update_stmt = connection
                     .prepare("UPDATE users SET last_login = ? WHERE id = ?")
@@ -226,8 +238,8 @@ pub fn create_session(user: &User) -> Result<Session, String> {
 
     let session_id = Uuid::new_v4().to_string();
     let token = Uuid::new_v4().to_string();
-    let created_at = Utc::now();
-    let expires_at = created_at + Duration::hours(24); // Session expires in 24 hours
+    let created_at = Timestamp::now();
+    let expires_at = created_at + SignedDuration::from_hours(24);
 
     let session = Session {
         id: session_id.clone(),
@@ -238,8 +250,8 @@ pub fn create_session(user: &User) -> Result<Session, String> {
         created_at,
     };
 
-    let expires_at_str = session.expires_at.to_rfc3339();
-    let created_at_str = session.created_at.to_rfc3339();
+    let expires_at_str = format_admin_timestamp(session.expires_at);
+    let created_at_str = format_admin_timestamp(session.created_at);
 
     // Insert new session into database
     let mut stmt = connection
@@ -278,16 +290,11 @@ pub fn verify_session_token(token: &str) -> Result<Option<Session>, String> {
             let expires_at_str: String = statement.read(4).map_err(|e| format!("Failed to read expires_at: {}", e))?;
             let created_at_str: String = statement.read(5).map_err(|e| format!("Failed to read created_at: {}", e))?;
 
-            let expires_at = DateTime::parse_from_rfc3339(&expires_at_str)
-                .map_err(|e| format!("Failed to parse expires_at: {}", e))?
-                .with_timezone(&Utc);
-
-            let created_at = DateTime::parse_from_rfc3339(&created_at_str)
-                .map_err(|e| format!("Failed to parse created_at: {}", e))?
-                .with_timezone(&Utc);
+            let expires_at = expires_at_str.parse::<Timestamp>().map_err(|e| format!("Failed to parse expires_at: {}", e))?;
+            let created_at = created_at_str.parse::<Timestamp>().map_err(|e| format!("Failed to parse created_at: {}", e))?;
 
             // Check if session is still valid (not expired)
-            if expires_at > Utc::now() {
+            if expires_at > Timestamp::now() {
                 Ok(Some(Session {
                     id,
                     user_id,
@@ -362,7 +369,7 @@ pub fn change_user_password(username: &str, old_password: &str, new_password: &s
 }
 
 fn cleanup_expired_sessions(connection: &Connection) -> Result<(), String> {
-    let now = Utc::now().to_rfc3339();
+    let now = format_admin_timestamp(Timestamp::now());
     let mut stmt = connection
         .prepare("DELETE FROM sessions WHERE expires_at < ?")
         .map_err(|e| format!("Failed to prepare expired sessions cleanup statement: {}", e))?;
@@ -376,7 +383,7 @@ pub fn cleanup_all_expired_sessions() -> Result<u64, String> {
     let connection = get_database_connection()?;
 
     // First count the expired sessions
-    let now = Utc::now().to_rfc3339();
+    let now = format_admin_timestamp(Timestamp::now());
     let mut statement = connection
         .prepare("SELECT COUNT(*) FROM sessions WHERE expires_at < ?")
         .map_err(|e| format!("Failed to prepare expired sessions count statement: {}", e))?;
@@ -406,4 +413,26 @@ pub fn cleanup_all_expired_sessions() -> Result<u64, String> {
     }
 
     Ok(expired_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_timestamps_match_existing_database_values() {
+        let existing = [
+            "2026-01-02T03:04:05+00:00",
+            "2026-01-02T03:04:05.001+00:00",
+            "2026-01-02T03:04:05.001002+00:00",
+            "2026-01-02T03:04:05.001002003+00:00",
+            "2026-01-02T03:04:06+00:00",
+        ];
+        for value in existing {
+            assert_eq!(format_admin_timestamp(value.parse().unwrap()), value);
+        }
+        let cutoff = format_admin_timestamp("2026-01-02T03:04:05.001001Z".parse().unwrap());
+        assert!(existing[1] < cutoff.as_str());
+        assert!(existing[2] > cutoff.as_str());
+    }
 }

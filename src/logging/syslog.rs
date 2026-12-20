@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::Timestamp;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -269,15 +269,29 @@ fn init_log() -> SysLog {
 
 #[inline]
 pub fn format_log_entry(log_type: &LogType, log: String) -> String {
-    let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let ts = Timestamp::now();
 
     match tokio::task::try_id() {
         Some(task_id) => {
-            format!("{} - [{}][ID:{}] {}", ts, log_type, task_id, log)
+            format!("{ts:.6} - [{log_type}][ID:{task_id}] {log}")
         }
         None => {
-            format!("{} - [{}] {}", ts, log_type, log)
+            format!("{ts:.6} - [{log_type}] {log}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syslog_timestamp_has_six_fractional_digits_and_uses_utc() {
+        let entry = format_log_entry(&LogType::Info, "test".into());
+        let timestamp = entry.split_once(" - ").unwrap().0;
+        let fractional_seconds = timestamp.split_once('.').unwrap().1.strip_suffix('Z').unwrap();
+        assert_eq!(fractional_seconds.len(), 6);
+        assert!(timestamp.parse::<Timestamp>().is_ok());
     }
 }
 

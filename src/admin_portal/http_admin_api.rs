@@ -1,7 +1,7 @@
 use crate::admin_portal::login_rate_limiter::get_login_rate_limiter;
 use crate::compression::compression_cache::get_compression_cache;
 use crate::config::site::Site;
-use crate::core::admin_user::{LoginRequest, Session, authenticate_user, change_user_password, create_session, create_unauthenticated_admin_session, invalidate_session, verify_session_token};
+use crate::core::admin_user::{LoginRequest, Session, authenticate_user, change_user_password, create_session, create_unauthenticated_admin_session, format_admin_timestamp, invalidate_session, verify_session_token};
 use crate::core::monitoring::get_monitoring_state;
 use crate::core::operation_mode::{get_operation_mode_as_string, is_valid_operation_mode, set_new_operation_mode};
 use crate::error::gruxi_error::GruxiError;
@@ -13,7 +13,7 @@ use crate::http::request_response::gruxi_response::GruxiResponse;
 use crate::runtime::binding_manager::BindingRuntime;
 use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::{debug, error, info, trace};
-use chrono::Utc;
+use jiff::Timestamp;
 use http::HeaderValue;
 use hyper::header::SET_COOKIE;
 use serde::{Deserialize, Serialize};
@@ -164,12 +164,12 @@ pub async fn handle_login_request(gruxi_request: &mut GruxiRequest, _admin_site:
         "success": true,
         "message": "Login successful",
         "username": session.username,
-        "expires_at": session.expires_at.to_rfc3339()
+        "expires_at": format_admin_timestamp(session.expires_at)
     });
 
     let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::OK.as_u16(), bytes::Bytes::from(response_json.to_string()));
     response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-    attach_admin_auth_cookies(gruxi_request, &mut response, &session.token, &csrf_token, session.expires_at.timestamp())?;
+    attach_admin_auth_cookies(gruxi_request, &mut response, &session.token, &csrf_token, session.expires_at.as_second())?;
     Ok(response)
 }
 
@@ -356,7 +356,7 @@ pub async fn admin_get_basic_data_endpoint(gruxi_request: &mut GruxiRequest, _ad
 
     let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::OK.as_u16(), bytes::Bytes::from(response_json.to_string()));
     response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-    attach_admin_auth_cookies(gruxi_request, &mut response, &session.token, &csrf_token, session.expires_at.timestamp())?;
+    attach_admin_auth_cookies(gruxi_request, &mut response, &session.token, &csrf_token, session.expires_at.as_second())?;
     Ok(response)
 }
 
@@ -845,7 +845,7 @@ fn get_cookie_value(gruxi_request: &GruxiRequest, cookie_names: &[&str]) -> Opti
 }
 
 fn attach_admin_auth_cookies(_gruxi_request: &GruxiRequest, response: &mut GruxiResponse, session_token: &str, csrf_token: &str, expires_at_timestamp: i64) -> Result<(), GruxiError> {
-    let max_age = (expires_at_timestamp - Utc::now().timestamp()).max(0);
+    let max_age = (expires_at_timestamp - Timestamp::now().as_second()).max(0);
     append_set_cookie_header(response, build_cookie_header(ADMIN_SESSION_COOKIE_NAME, session_token, Some(max_age), true, true))?;
     append_set_cookie_header(response, build_cookie_header(ADMIN_CSRF_COOKIE_NAME, csrf_token, Some(max_age), false, true))?;
     Ok(())

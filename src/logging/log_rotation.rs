@@ -1,8 +1,12 @@
 use crate::{config::core::Core, error, file::app_paths::get_app_paths, info, runtime::configuration_manager::get_configuration_manager, trace, warn};
 use arc_swap::ArcSwap;
+use jiff::Zoned;
 use std::sync::Arc;
+use std::time::SystemTime;
 use std::{path::PathBuf, sync::OnceLock};
 use tokio::select;
+
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
 pub struct LogRotation {
     _log_thread: tokio::task::JoinHandle<()>,
@@ -136,10 +140,10 @@ impl LogRotation {
                     }
                 };
 
-                let age_duration = chrono::Duration::from_std(std::time::SystemTime::now().duration_since(created_time).unwrap_or_default()).unwrap_or_default();
+                let age_duration = SystemTime::now().duration_since(created_time).unwrap_or_default();
                 trace!("Log file {:?} age duration: {:?}", entry.path(), age_duration);
 
-                let should_rotate = age_duration.num_days() >= max_age;
+                let should_rotate = age_duration.as_secs() / SECONDS_PER_DAY >= max_age;
 
                 if should_rotate {
                     // Perform rotation
@@ -153,7 +157,7 @@ impl LogRotation {
 
     async fn rotate_file(file_path: &PathBuf) {
         // Perform rotation
-        let rotated_file_path = file_path.with_extension(format!("{}.rotated.log", chrono::Local::now().format("%Y%m%d.%H%M%S")));
+        let rotated_file_path = file_path.with_extension(format!("{}.rotated.log", Zoned::now().strftime("%Y%m%d.%H%M%S")));
         let rename_result = tokio::fs::rename(&file_path, &rotated_file_path).await;
         match rename_result {
             Ok(_) => {
@@ -183,12 +187,12 @@ impl LogRotation {
             }
         };
 
-        let age_duration = chrono::Duration::from_std(std::time::SystemTime::now().duration_since(modified_time).unwrap_or_default()).unwrap_or_default();
-        if age_duration.num_days() >= max_age_days as i64 {
+        let age_days = SystemTime::now().duration_since(modified_time).unwrap_or_default().as_secs() / SECONDS_PER_DAY;
+        if age_days >= u64::from(max_age_days) {
             let delete_result = tokio::fs::remove_file(file_path).await;
             match delete_result {
                 Ok(_) => {
-                    info!("Deleted old rotated log file {:?} (age: {} days)", file_path, age_duration.num_days());
+                    info!("Deleted old rotated log file {:?} (age: {} days)", file_path, age_days);
                 }
                 Err(e) => {
                     error!("Failed to delete old rotated log file {:?}: {}", file_path, e);

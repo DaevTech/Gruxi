@@ -1,4 +1,6 @@
+use jiff::Timestamp;
 use rustls::sign::CertifiedKey;
+use rustls_pki_types::pem::{Error as PemError, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -26,10 +28,11 @@ impl ServingCertificate {
     }
 
     pub(super) fn from_pem(pem: &[u8]) -> Result<Self, String> {
-        let mut cert_reader = pem;
-        let mut key_reader = pem;
-        let certs = rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
-        let key = rustls_pemfile::private_key(&mut key_reader).map_err(|error| error.to_string())?.ok_or("Missing private key")?;
+        let certs = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+        let key = PrivateKeyDer::from_pem_slice(pem).map_err(|error| match error {
+            PemError::NoItemsFound => "Missing private key".to_string(),
+            error => error.to_string(),
+        })?;
         Self::new(Arc::new(certified_key(certs, &key)?))
     }
 
@@ -42,7 +45,7 @@ impl ServingCertificate {
     }
 
     pub(super) fn current_key(&self) -> Option<Arc<CertifiedKey>> {
-        let now = chrono::Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         (self.not_before <= now && now <= self.not_after).then(|| Arc::clone(&self.key))
     }
 

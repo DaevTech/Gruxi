@@ -60,7 +60,7 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
     if site_runtime.site.access_log_config.is_some() {
         let entry = AccessLogEntry {
             site_id: site_runtime.site.id.clone(),
-            log_time: chrono::Utc::now(),
+            log_time: jiff::Timestamp::now(),
             status_code: response.get_status(),
             response_size: 0,
             remote_ip: gruxi_request.get_remote_ip(),

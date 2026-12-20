@@ -5,8 +5,9 @@ use crate::tls::certificate_cache::{ServingCertificate, cache_path, certified_ke
 use crate::tls::shared_acme_manager::{AcmeCertificate, get_acme_certificate, get_acme_certificate_health, get_acme_resolver_for_host, is_validation_binding, load_acme_certificate};
 use crate::{debug, warn};
 use rustls::crypto::aws_lc_rs;
+use rustls_pki_types::pem::{Error as PemError, PemObject};
 use rustls_pki_types::{CertificateDer, DnsName, PrivateKeyDer};
-use std::io::{self, BufReader};
+use std::io;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tls_listener::rustls as tokio_rustls;
@@ -560,10 +561,7 @@ fn get_certificates_from_config(site: &Site) -> Option<(Vec<CertificateDer<'stat
     }
 
     // Parse from content strings
-    let mut cert_cursor = std::io::Cursor::new(site.tls_cert_content.as_bytes());
-    let mut key_cursor = std::io::Cursor::new(site.tls_key_content.as_bytes());
-
-    let certs_result: Result<Vec<CertificateDer<'static>>, _> = rustls_pemfile::certs(&mut cert_cursor).collect();
+    let certs_result: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(site.tls_cert_content.as_bytes()).collect();
     let cert_chain = match certs_result {
         Ok(certs) if certs.is_empty() => {
             warn!("Site: '{}' Certificate content contains no valid certificates", site.id);
@@ -576,10 +574,10 @@ fn get_certificates_from_config(site: &Site) -> Option<(Vec<CertificateDer<'stat
         }
     };
 
-    let key_result = rustls_pemfile::private_key(&mut key_cursor);
+    let key_result = PrivateKeyDer::from_pem_slice(site.tls_key_content.as_bytes());
     let priv_key = match key_result {
-        Ok(Some(key)) => key,
-        Ok(None) => {
+        Ok(key) => key,
+        Err(PemError::NoItemsFound) => {
             warn!("Site: '{}' No private key found in PEM content", site.id);
             return None;
         }
@@ -623,21 +621,27 @@ fn read_certificates_from_disk(site: &Site) -> Result<(Vec<CertificateDer<'stati
 }
 
 fn read_certificate_files(cert_path: &Path, key_path: &Path) -> io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let parse_error = |error: PemError, file_type: &str, path: &Path| {
+        let kind = match &error {
+            PemError::Io(error) => error.kind(),
+            _ => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, format!("Failed to parse {file_type} '{}': {error}", path.display()))
+    };
     let cert_file = std::fs::File::open(cert_path)
         .map_err(|e| io::Error::new(e.kind(), format!("Failed to open certificate '{}': {}", cert_path.display(), e)))?;
     let key_file = std::fs::File::open(key_path)
         .map_err(|e| io::Error::new(e.kind(), format!("Failed to open private key '{}': {}", key_path.display(), e)))?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let mut key_reader = BufReader::new(key_file);
-    let cert_chain: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let cert_chain: Vec<_> = CertificateDer::pem_reader_iter(cert_file)
         .collect::<Result<_, _>>()
-        .map_err(|e| io::Error::new(e.kind(), format!("Failed to parse certificate '{}': {}", cert_path.display(), e)))?;
+        .map_err(|error| parse_error(error, "certificate", cert_path))?;
     if cert_chain.is_empty() {
         return Err(invalid_pem(format!("Certificate file '{}' contains no certificates", cert_path.display())));
     }
-    let priv_key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| io::Error::new(e.kind(), format!("Failed to parse private key '{}': {}", key_path.display(), e)))?
-        .ok_or_else(|| invalid_pem(format!("No private key found in '{}'", key_path.display())))?;
+    let priv_key = PrivateKeyDer::from_pem_reader(key_file).map_err(|error| match error {
+        PemError::NoItemsFound => invalid_pem(format!("No private key found in '{}'", key_path.display())),
+        error => parse_error(error, "private key", key_path),
+    })?;
     Ok((cert_chain, priv_key))
 }
 
@@ -737,8 +741,7 @@ mod tests {
             let mut statement = db.prepare("SELECT cert_path FROM generated_tls_certificates WHERE owner LIKE 'site:%'").unwrap();
             assert_eq!(statement.next().unwrap(), sqlite::State::Row);
             let cert_path: String = statement.read(0).unwrap();
-            let mut file = BufReader::new(std::fs::File::open(Path::new("certs").join(cert_path)).unwrap());
-            let cert = rustls_pemfile::certs(&mut file).next().unwrap().unwrap();
+            let cert = CertificateDer::from_pem_file(Path::new("certs").join(cert_path)).unwrap();
             assert_ne!(cert.as_ref(), std::fs::read("previous.der").unwrap());
             assert_eq!(handshake_certificate_for_host(acceptor(resolver), &[cert.clone()], "b.example").await, cert.as_ref());
             return;
@@ -807,8 +810,7 @@ mod tests {
                         }
                     };
                     if let Some(path) = path {
-                        let mut file = BufReader::new(std::fs::File::open(Path::new("certs").join(path)).unwrap());
-                        let cert = rustls_pemfile::certs(&mut file).next().unwrap().unwrap();
+                        let cert = CertificateDer::from_pem_file(Path::new("certs").join(path)).unwrap();
                         let mut roots = rustls::RootCertStore::empty();
                         roots.add(cert.clone()).unwrap();
                         let config = rustls::ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
@@ -1091,7 +1093,7 @@ mod tests {
         site.hostnames = vec![hostname.into()];
         if let Some(dir) = std::env::var_os(CHILD_DIR) {
             let dir = PathBuf::from(dir);
-            let trusted = rustls_pemfile::certs(&mut BufReader::new(std::fs::File::open(dir.join("trusted.pem")).unwrap()))
+            let trusted = CertificateDer::pem_file_iter(dir.join("trusted.pem")).unwrap()
                 .collect::<Result<Vec<_>, _>>().unwrap();
             site.tls_automatic_enabled = true;
             let other_certificate = rcgen::generate_simple_self_signed(vec!["other.example.com".into()]).unwrap();
@@ -1187,7 +1189,13 @@ mod tests {
         std::fs::write(&key_path, second.signing_key.serialize_pem()).unwrap();
         assert!(validate_admin_certificate(&admin).is_err());
         std::fs::write(&key_path, "invalid key").unwrap();
-        assert!(validate_admin_certificate(&admin).is_err());
+        let missing_key = read_certificate_files(&cert_path, &key_path).unwrap_err();
+        assert_eq!(missing_key.kind(), io::ErrorKind::InvalidData);
+        assert!(missing_key.to_string().contains("No private key found"));
+        std::fs::write(&key_path, "-----BEGIN PRIVATE KEY-----\n!\n-----END PRIVATE KEY-----\n").unwrap();
+        let malformed_key = read_certificate_files(&cert_path, &key_path).unwrap_err();
+        assert_eq!(malformed_key.kind(), io::ErrorKind::InvalidData);
+        assert!(malformed_key.to_string().contains("Failed to parse private key"));
         admin.tls_key_path = None;
         assert!(validate_admin_certificate(&admin).is_err());
         admin.tls_certificate_path = None;

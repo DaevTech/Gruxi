@@ -1,11 +1,11 @@
-use chrono::DateTime;
+use jiff::Timestamp;
 use std::net::SocketAddr;
 
 const LOG_TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%z";
 
 pub struct AccessLogEntry {
     pub site_id: String,
-    pub log_time: DateTime<chrono::Utc>,
+    pub log_time: Timestamp,
     pub status_code: u16,
     pub response_size: u64,
     pub remote_ip: Option<SocketAddr>,
@@ -19,7 +19,7 @@ impl AccessLogEntry {
         let log_entry = format!(
             "{} - - [{}] \"{} {} {}\" {} {}",
             self.get_remote_ip_pretty(),
-            self.log_time.format(LOG_TIMESTAMP_FORMAT),
+            self.log_time.strftime(LOG_TIMESTAMP_FORMAT),
             self.http_method,
             self.path_and_query,
             self.http_version,

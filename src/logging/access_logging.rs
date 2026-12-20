@@ -296,7 +296,7 @@ mod tests {
             ];
             let mut body = buffer.track_body(StreamBody::new(stream::iter(frames)).boxed(), AccessLogEntry {
                 site_id: "site".into(),
-                log_time: chrono::Utc::now(),
+                log_time: "2026-01-02T03:04:05.123456Z".parse().unwrap(),
                 status_code: 200,
                 response_size: 0,
                 remote_ip: None,
@@ -312,7 +312,9 @@ mod tests {
                 while body.frame().await.is_some() {}
             }
             drop(body);
-            assert_eq!(buffer.receiver.try_recv().unwrap().response_size, if drop_early { 5 } else { 11 });
+            let entry = buffer.receiver.try_recv().unwrap();
+            assert_eq!(entry.response_size, if drop_early { 5 } else { 11 });
+            assert!(entry.format_for_log().contains("[2026-01-02T03:04:05+0000]"));
             assert!(buffer.receiver.try_recv().is_err());
         }
     }
