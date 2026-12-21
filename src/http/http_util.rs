@@ -1,6 +1,6 @@
 use std::{borrow::Cow, sync::Arc};
 
-use http::HeaderValue;
+use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Bytes;
 use unicode_normalization::UnicodeNormalization;
@@ -73,28 +73,45 @@ pub fn add_standard_headers_to_response(resp: &mut GruxiResponse) {
     }
 }
 
-pub fn remove_hop_by_hop_headers(headers: &mut http::HeaderMap, is_websocket_upgrade: bool, preserve_content_length: bool) {
-    use http::header::{CONNECTION, CONTENT_LENGTH, HeaderName, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRANSFER_ENCODING, UPGRADE};
+pub fn remove_hop_by_hop_headers(headers: &mut HeaderMap, allow_upgrade: bool, preserve_content_length: bool) -> Vec<HeaderName> {
+    use http::header::{CONNECTION, CONTENT_LENGTH, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE};
 
-    const HOP_BY_HOP: [HeaderName; 6] = [
+    const HOP_BY_HOP: [HeaderName; 9] = [
+        CONNECTION,
         HeaderName::from_static("keep-alive"),
+        HeaderName::from_static("proxy-connection"),
         PROXY_AUTHENTICATE,
         PROXY_AUTHORIZATION,
         TE,
-        HeaderName::from_static("trailers"),
+        TRAILER,
         TRANSFER_ENCODING,
+        UPGRADE,
     ];
 
-    if !is_websocket_upgrade {
-        // Remove the Connection field first so we can borrow its tokens while mutating the map.
-        if let Some(connection) = headers.remove(CONNECTION)
-            && let Ok(connection) = connection.to_str()
-        {
-            for token in connection.split(',').map(str::trim).filter(|token| !token.is_empty()) {
-                headers.remove(token);
-            }
-        }
-        headers.remove(UPGRADE);
+    let connection_fields: Vec<_> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .filter_map(|token| HeaderName::from_bytes(token.trim_ascii()).ok())
+        .collect();
+    let upgrade: Vec<_> = if allow_upgrade && connection_fields.contains(&UPGRADE) {
+        headers
+            .get_all(UPGRADE)
+            .iter()
+            .filter(|value| {
+                value.as_bytes().split(|byte| *byte == b',').all(|protocol| {
+                    let mut parts = protocol.trim_ascii().splitn(2, |byte| *byte == b'/');
+                    parts.all(|part| HeaderName::from_bytes(part).is_ok())
+                })
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for name in &connection_fields {
+        headers.remove(name);
     }
 
     for name in &HOP_BY_HOP {
@@ -103,6 +120,13 @@ pub fn remove_hop_by_hop_headers(headers: &mut http::HeaderMap, is_websocket_upg
     if !preserve_content_length {
         headers.remove(CONTENT_LENGTH);
     }
+    if !upgrade.is_empty() {
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        for value in upgrade {
+            headers.append(UPGRADE, value);
+        }
+    }
+    connection_fields
 }
 
 // If it exists, we check for that trailing slash logic where if the path ends with a slash, it should be a directory, and if it does not end with a slash, it should not be a directory.

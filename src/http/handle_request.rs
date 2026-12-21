@@ -26,7 +26,12 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
         gruxi_request.get_body_size()
     );
 
-    // Get site manager
+    if !gruxi_request.has_valid_authority() {
+        debug!("Missing or invalid request authority");
+        get_monitoring_state().increment_requests_served(&binding_runtime.binding.id);
+        return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::BAD_REQUEST.as_u16()));
+    }
+
     let site_manager = get_site_manager();
     let hostname = gruxi_request.get_hostname();
 
@@ -38,10 +43,9 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
             if hostname.is_empty() {
                 trace!("No hostname provided in request on binding ID: '{}'", &binding_runtime.binding.id);
                 return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::BAD_REQUEST.as_u16()));
-            } else {
-                trace!("No matching site found for hostname: '{}' on binding ID: '{}'", &hostname, &binding_runtime.binding.id);
-                return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
             }
+            trace!("No matching site found for hostname: '{}' on binding ID: '{}'", &hostname, &binding_runtime.binding.id);
+            return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
         }
     };
 
@@ -186,4 +190,47 @@ async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: 
     }
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::binding::Binding;
+    use hyper::body::Bytes;
+    use hyper::{Request, Version};
+
+    #[tokio::test]
+    async fn http2_authority_disagreement_is_rejected_before_routing() {
+        let binding = Arc::new(BindingRuntime::new(Binding::new()));
+        for host in ["other.test", "routed.test:8443"] {
+            let request = Request::builder().version(Version::HTTP_2).uri("https://routed.test/").header("Host", host).body(Bytes::new()).unwrap();
+            let response = handle_request(GruxiRequest::new(request), binding.clone()).await.unwrap();
+            assert_eq!(response.get_status(), 400);
+        }
+
+        let request = Request::builder()
+            .version(Version::HTTP_2)
+            .uri("https://routed.test/")
+            .header("Host", "ROUTED.test:443")
+            .body(Bytes::new())
+            .unwrap();
+        let request = GruxiRequest::new(request);
+        assert!(request.has_valid_authority());
+        assert_eq!(request.get_hostname(), "routed.test");
+        assert_eq!(request.get_original_host(), "routed.test");
+    }
+
+    #[test]
+    fn validates_host_fields_before_using_an_http11_request_target() {
+        let build = || Request::builder().version(Version::HTTP_11).uri("http://routed.test/");
+        let missing = build().body(Bytes::new()).unwrap();
+        let duplicate = build().header("Host", "routed.test").header("Host", "routed.test").body(Bytes::new()).unwrap();
+        let invalid = build().header("Host", "[::1]suffix:80").body(Bytes::new()).unwrap();
+        for request in [missing, duplicate, invalid] {
+            assert!(!GruxiRequest::new(request).has_valid_authority());
+        }
+
+        let hostless = Request::builder().version(Version::HTTP_10).uri("/").body(Bytes::new()).unwrap();
+        assert!(GruxiRequest::new(hostless).has_valid_authority());
+    }
 }

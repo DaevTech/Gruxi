@@ -1498,6 +1498,15 @@ onMounted(() => {
                                             <TagInput v-model="config.core.server_settings.blocked_file_patterns" placeholder="Add pattern and press Enter... (e.g. .bak)" />
                                         </div>
                                     </div>
+                                    <div class="form-field full-width">
+                                        <div class="compact">
+                                            <label>
+                                                Trusted Proxy IPs
+                                                <span class="help-icon" data-tooltip="Exact IPv4 or IPv6 addresses. Gruxi preserves forwarding chains only from these socket peers. Add only proxies that sanitize forwarding headers from their clients.">?</span>
+                                            </label>
+                                            <TagInput v-model="config.core.server_settings.trusted_proxy_ips" placeholder="Add an IP address and press Enter (e.g. 192.0.2.10)" />
+                                        </div>
+                                    </div>
                                 </div>
                             </div>
                         </div>

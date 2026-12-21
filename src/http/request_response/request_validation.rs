@@ -10,21 +10,6 @@ use crate::{
 pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Binding, site: &Site) -> Result<(), GruxiResponse> {
     let core_config = get_configuration_manager().get_core().load();
 
-    // Validation for HTTP/1.1 only
-    if gruxi_request.get_http_version() == "HTTP/1.1" {
-        // [HTTP1.1] Requires a Host header
-        if !gruxi_request.get_headers().contains_key("Host") {
-            debug!("Missing Host header for HTTP/1.1 request");
-            return Err(GruxiResponse::new_empty_with_status(hyper::StatusCode::BAD_REQUEST.as_u16()));
-        }
-
-        // [HTTP1.1] If there is multiple host headers, we return a 400 error
-        if gruxi_request.get_headers().get_all("Host").iter().count() > 1 {
-            debug!("Multiple Host headers for HTTP/1.1 request");
-            return Err(GruxiResponse::new_empty_with_status(hyper::StatusCode::BAD_REQUEST.as_u16()));
-        }
-    }
-
     // [HTTP1.1 and later] Basic validation: check for valid method
     let http_method = gruxi_request.get_http_method();
     if http_method != "GET"

@@ -1,11 +1,11 @@
 use crate::error;
 use crate::http::client::http_client::get_http_client;
-use crate::http::request_response::{body_error::box_err, idle_body::IdleBody, request_upload::UploadState};
-use std::sync::Arc;
-use http_body_util::BodyExt;
+use crate::http::http_util::remove_hop_by_hop_headers;
 use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
+use crate::http::request_response::{body_error::box_err, idle_body::IdleBody, request_upload::UploadState};
 use crate::logging::logging_util::log_upstream_failure;
 use crate::runtime::binding_manager::BindingRuntime;
+use crate::runtime::configuration_manager::get_configuration_manager;
 use crate::{
     config::site::Site,
     debug,
@@ -22,25 +22,43 @@ use crate::{
     },
     trace, warn,
 };
-use http::HeaderValue;
+use http::{HeaderName, HeaderValue};
+use http_body_util::BodyExt;
 use hyper::Response;
 use hyper::Version;
+use hyper::body::{Bytes, Frame};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
+use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
 
 const UPSTREAM_BODY_IDLE: Duration = Duration::from_secs(30);
 
-fn streaming_proxy_response(response: Response<hyper::body::Incoming>, upload: Option<Arc<UploadState>>) -> GruxiResponse {
-    GruxiResponse::from_streaming(response.map(|body| {
-        let body = IdleBody::new(body, UPSTREAM_BODY_IDLE);
-        match upload {
-            Some(upload) => body.cancel_on(async move { box_err(upload.wait_failed().await) }).boxed(),
-            None => body.boxed(),
+fn clean_proxy_trailers(mut frame: Frame<Bytes>, connection_fields: &[HeaderName], is_request: bool) -> Frame<Bytes> {
+    if let Some(trailers) = frame.trailers_mut() {
+        remove_hop_by_hop_headers(trailers, false, false);
+        for name in connection_fields {
+            trailers.remove(name);
         }
+        if is_request {
+            trailers.remove(http::header::HOST);
+            GruxiRequest::strip_forwarding_headers(trailers);
+        }
+    }
+    frame
+}
+
+fn streaming_proxy_response(response: Response<hyper::body::Incoming>, upload: Option<Arc<UploadState>>, connection_fields: Vec<HeaderName>) -> GruxiResponse {
+    GruxiResponse::from_streaming(response.map(|body| {
+        let mut body = IdleBody::new(body, UPSTREAM_BODY_IDLE);
+        if let Some(upload) = upload {
+            body = body.cancel_on(async move { box_err(upload.wait_failed().await) });
+        }
+        body.map_frame(move |frame| clean_proxy_trailers(frame, &connection_fields, false)).boxed()
     }))
 }
 
@@ -145,10 +163,10 @@ impl ProxyProcessor {
         result
     }
 
-    fn clean_hop_by_hop_headers_in_response<B>(response: &mut Response<B>, is_websocket_upgrade: bool, is_head: bool) {
+    fn clean_hop_by_hop_headers_in_response<B>(response: &mut Response<B>, allow_upgrade: bool, is_head: bool) -> Vec<HeaderName> {
         let status = response.status();
         let preserve_content_length = (is_head && !status.is_informational() && status != hyper::StatusCode::NO_CONTENT) || status == hyper::StatusCode::NOT_MODIFIED;
-        crate::http::http_util::remove_hop_by_hop_headers(response.headers_mut(), is_websocket_upgrade, preserve_content_length);
+        remove_hop_by_hop_headers(response.headers_mut(), allow_upgrade, preserve_content_length)
     }
 
     pub fn get_load_balancer_service(&self) -> impl LoadBalancerImpl {
@@ -268,6 +286,27 @@ impl ProcessorTrait for ProxyProcessor {
     }
 
     async fn handle_request(&self, gruxi_request: &mut GruxiRequest, _site: &Site, binding_runtime: &BindingRuntime, processors: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
+        let core = get_configuration_manager().get_core().load_full();
+        self.forward_request(gruxi_request, binding_runtime, processors, &core.server_settings.trusted_proxy_ips).await
+    }
+
+    fn get_type(&self) -> String {
+        "proxy".to_string()
+    }
+
+    fn get_default_pretty_name(&self) -> String {
+        "Proxy Processor".to_string()
+    }
+}
+
+impl ProxyProcessor {
+    async fn forward_request(
+        &self,
+        gruxi_request: &mut GruxiRequest,
+        binding_runtime: &BindingRuntime,
+        processors: &ProcessorManager,
+        trusted_proxy_ips: &[IpAddr],
+    ) -> Result<GruxiResponse, GruxiError> {
         trace!("Proxy processor {} handling request", self.id);
 
         let server_to_handle_request_option = processors.load_balancer_registry.get_next_server(self.id.as_str()).await;
@@ -300,17 +339,14 @@ impl ProcessorTrait for ProxyProcessor {
         // Get the client-side upgrade on the request side
         let client_upgrade = gruxi_request.take_upgrade();
 
-        // Capture the client's original host (HTTP/2 has no Host header, only :authority)
-        let original_host = gruxi_request.get_original_host();
-
-        // Clean any hop by hop headers from the request and add forwarded headers
-        gruxi_request.clean_hop_by_hop_headers();
-        gruxi_request.add_forwarded_headers();
+        let allow_upgrade = client_upgrade.is_some() && gruxi_request.get_http_version() == "HTTP/1.1";
+        let connection_fields = gruxi_request.clean_hop_by_hop_headers(allow_upgrade);
+        gruxi_request.add_forwarded_headers(trusted_proxy_ips);
         gruxi_request.merge_cookie_headers();
 
         // Get the original request to extract headers and body
         let mut proxy_request = match gruxi_request.get_streaming_http_request() {
-            Ok(req) => req,
+            Ok(req) => req.map(|body| body.map_frame(move |frame| clean_proxy_trailers(frame, &connection_fields, true)).boxed()),
             Err(_) => {
                 error!("Failed to get streaming HTTP request for proxy processor {}", self.id);
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::Internal)));
@@ -328,7 +364,7 @@ impl ProcessorTrait for ProxyProcessor {
         if self.forced_host_header.is_empty() {
             if self.preserve_host_header {
                 // Explicitly set, as the header is absent for HTTP/2 clients and the client would otherwise use the upstream host
-                if let Ok(header_value) = HeaderValue::from_str(&original_host) {
+                if let Ok(header_value) = HeaderValue::from_str(&gruxi_request.get_original_host()) {
                     proxy_request.headers_mut().insert(hyper::header::HOST, header_value);
                 }
             } else {
@@ -347,7 +383,8 @@ impl ProcessorTrait for ProxyProcessor {
         // Setting the request version does not prevent TLS ALPN from selecting HTTP/2.
         // A classic Upgrade handshake needs a separate HTTP/1.1 connection pool.
         let http_client = get_http_client();
-        let client = if proxy_request.headers().contains_key(hyper::header::UPGRADE) {
+        let requested_upgrade = proxy_request.headers().contains_key(hyper::header::UPGRADE);
+        let client = if requested_upgrade {
             http_client.get_http1_client(self.verify_tls_certificates)
         } else {
             http_client.get_client(self.verify_tls_certificates)
@@ -373,8 +410,13 @@ impl ProcessorTrait for ProxyProcessor {
         match result {
             Ok(Ok(mut resp)) => {
                 // Check if this is a protocol upgrade
-                let mut is_websocket_upgrade = false;
-                if resp.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
+                let is_upgrade = resp.status() == hyper::StatusCode::SWITCHING_PROTOCOLS;
+                let connection_fields = Self::clean_hop_by_hop_headers_in_response(&mut resp, is_upgrade && requested_upgrade, is_head);
+                if is_upgrade {
+                    if !resp.headers().contains_key(hyper::header::UPGRADE) {
+                        debug!("Upstream returned HTTP 101 without a valid upgrade handshake for proxy processor: {}", self.id);
+                        return Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::Internal)));
+                    }
                     trace!("Detected WebSocket/protocol upgrade (HTTP 101)");
 
                     // Get the upstream upgrade from the response extensions
@@ -418,7 +460,6 @@ impl ProcessorTrait for ProxyProcessor {
                                     }
                                 }
                             });
-                            is_websocket_upgrade = true;
                         }
                         _ => {
                             debug!(
@@ -430,14 +471,11 @@ impl ProcessorTrait for ProxyProcessor {
                     }
                 }
 
-                // In the response, we make sure to update/clean the headers as needed
-                Self::clean_hop_by_hop_headers_in_response(&mut resp, is_websocket_upgrade, is_head);
-
                 // Wrap response in GruxiResponse
-                let gruxi_response = if is_websocket_upgrade {
+                let gruxi_response = if is_upgrade {
                     GruxiResponse::from_hyper(resp)
                 } else {
-                    streaming_proxy_response(resp, upload)
+                    streaming_proxy_response(resp, upload, connection_fields)
                 };
 
                 Ok(gruxi_response)
@@ -456,21 +494,14 @@ impl ProcessorTrait for ProxyProcessor {
             }
         }
     }
-
-    fn get_type(&self) -> String {
-        "proxy".to_string()
-    }
-
-    fn get_default_pretty_name(&self) -> String {
-        "Proxy Processor".to_string()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::request_handler::{Processor, RequestHandler};
     use crate::config::binding::Binding;
+    use crate::config::request_handler::{Processor, RequestHandler};
+    use crate::config::server_settings::ServerSettings;
     use crate::error::gruxi_error_enums::ProxyProcessorError;
     use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
     use http_body_util::Empty;
@@ -504,7 +535,7 @@ mod tests {
         let connection = tokio::spawn(connection);
         let request = hyper::Request::builder().uri("/").header("host", "localhost").body(Empty::<Bytes>::new()).unwrap();
         let upstream = client.send_request(request).await.unwrap();
-        let response = streaming_proxy_response(upstream, None);
+        let response = streaming_proxy_response(upstream, None, Vec::new());
         assert_eq!(response.get_status(), 200);
         let mut body = response.into_hyper().into_body();
         assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), "first");
@@ -553,6 +584,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recording_upstream_sees_consistent_authority_and_only_trusted_forwarding_chains() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut proxy = ProxyProcessor::new();
+        proxy.upstream_servers = vec![format!("http://{}", upstream.local_addr().unwrap())];
+        proxy.health_check_path.clear();
+        proxy.preserve_host_header = true;
+
+        let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+        let upstream_task = tokio::spawn(async move {
+            let (stream, _) = upstream.accept().await.unwrap();
+            let service = service_fn(|request: hyper::Request<hyper::body::Incoming>| {
+                record.send(request.into_parts().0.headers).unwrap();
+                async {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(204)
+                            .header("connection", "x-upstream-first")
+                            .header("connection", "X-Upstream-Second")
+                            .header("x-upstream-first", "local")
+                            .header("x-upstream-second", "local")
+                            .header("trailer", "x-checksum")
+                            .header("x-end-to-end", "preserved")
+                            .body(Empty::<Bytes>::new())
+                            .unwrap(),
+                    )
+                }
+            });
+            hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await.unwrap();
+        });
+
+        let mut site = Site::new();
+        let mut handler = RequestHandler::new();
+        handler.processor = Processor::Proxy(proxy.clone());
+        site.request_handlers = vec![handler];
+        let processors = ProcessorManager::from_site(&site);
+        let binding = BindingRuntime::new(Binding::new());
+
+        timeout(Duration::from_secs(5), async {
+            for (trusted_proxy_ips, trusted) in [(vec![], false), (vec!["192.0.2.99".parse().unwrap()], false), (vec!["127.0.0.1".parse().unwrap()], true)] {
+                let settings = ServerSettings {
+                    trusted_proxy_ips,
+                    ..ServerSettings::default()
+                };
+                let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut client = TcpStream::connect(frontend.local_addr().unwrap()).await.unwrap();
+                let (stream, peer) = frontend.accept().await.unwrap();
+                let service = service_fn(|request| async {
+                    let mut request = GruxiRequest::from_hyper(request);
+                    request.set_remote_ip(peer);
+                    request.set_tls_connection(false);
+                    assert_eq!(request.get_hostname(), "example.test");
+                    assert_eq!(request.get_server_port(), 8080);
+                    let response = proxy.forward_request(&mut request, &binding, &processors, &settings.trusted_proxy_ips).await.unwrap();
+                    Ok::<_, Infallible>(response.into_hyper())
+                });
+                let front = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+                let exchange = async {
+                    client
+                        .write_all(
+                            b"GET http://example.test:8080/ HTTP/1.1\r\nHost: other.test:9090\r\n\
+                        Connection: x-client-first, X-Forwarded-Port\r\nConnection: close, x-client-second\r\n\
+                        X-Client-First: local\r\nX-Client-Second: local\r\nTrailer: x-checksum\r\n\
+                        Forwarded: for=192.0.2.10\r\nForwarded: for=192.0.2.20\r\n\
+                        X-Forwarded-For: 192.0.2.10\r\nX-Forwarded-For: 192.0.2.20\r\n\
+                        X-Forwarded-Host: other.test\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Port: 9090\r\nX-Real-IP: 192.0.2.10\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    let headers = read_response_headers(&mut tokio::io::BufReader::new(&mut client), "HTTP/1.1 204").await;
+                    assert!(headers.contains("x-end-to-end: preserved"));
+                    assert!(!headers.contains("x-upstream-"));
+                    assert!(!headers.contains("\r\ntrailer:"));
+                };
+                let (result, ()) = tokio::join!(front, exchange);
+                result.unwrap();
+
+                let headers = recorded.recv().await.unwrap();
+                for name in ["connection", "x-client-first", "x-client-second", "trailer", "x-forwarded-port", "x-real-ip"] {
+                    assert!(!headers.contains_key(name), "unexpected upstream header: {name}");
+                }
+                assert_eq!(headers["host"], "example.test:8080");
+                assert_eq!(headers["x-forwarded-host"], "example.test:8080");
+                assert_eq!(headers["x-forwarded-proto"], "http");
+                let forwarded = "for=127.0.0.1;proto=http;host=\"example.test:8080\"";
+                if trusted {
+                    assert_eq!(headers["x-forwarded-for"], "192.0.2.10, 192.0.2.20, 127.0.0.1");
+                    assert_eq!(headers["forwarded"], format!("for=192.0.2.10, for=192.0.2.20, {forwarded}"));
+                } else {
+                    assert_eq!(headers["x-forwarded-for"], "127.0.0.1");
+                    assert_eq!(headers["forwarded"], forwarded);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
     async fn websocket_upgrade_uses_http1_even_with_a_pooled_http2_connection() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
@@ -578,6 +708,8 @@ mod tests {
                     if request.uri().path() == "/ws" {
                         assert_eq!(request.version(), Version::HTTP_11);
                         assert_eq!(request.headers()[hyper::header::UPGRADE], "websocket");
+                        assert_eq!(request.headers()[hyper::header::CONNECTION], "upgrade");
+                        assert!(!request.headers().contains_key("x-client-hop"));
                         let upgrade = hyper::upgrade::on(&mut request);
                         tokio::spawn(async move {
                             let mut socket = TokioIo::new(upgrade.await.unwrap());
@@ -587,6 +719,8 @@ mod tests {
                         });
                         response = response.status(101)
                             .header("connection", "Upgrade")
+                            .header("connection", "x-upstream-hop")
+                            .header("x-upstream-hop", "local")
                             .header("upgrade", "websocket")
                             .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
                     } else {
@@ -623,8 +757,11 @@ mod tests {
             let mut client = tokio::io::BufReader::new(&mut client);
             client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
             read_response_headers(&mut client, "HTTP/1.1 204").await;
-            client.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
-            read_response_headers(&mut client, "HTTP/1.1 101").await;
+            client.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nConnection: x-client-hop\r\nX-Client-Hop: local\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+            let headers = read_response_headers(&mut client, "HTTP/1.1 101").await;
+            assert!(headers.contains("connection: upgrade\r\n"));
+            assert!(headers.contains("upgrade: websocket\r\n"));
+            assert!(!headers.contains("x-upstream-hop"));
             client.write_all(b"ping").await.unwrap();
             let mut echoed = [0; 4];
             client.read_exact(&mut echoed).await.unwrap();
@@ -636,17 +773,19 @@ mod tests {
         upstream_task.await.unwrap();
     }
 
-    async fn read_response_headers(client: &mut (impl tokio::io::AsyncBufRead + Unpin), status: &str) {
+    async fn read_response_headers(client: &mut (impl tokio::io::AsyncBufRead + Unpin), status: &str) -> String {
         use tokio::io::AsyncBufReadExt;
         let mut line = String::new();
+        let mut headers = String::new();
         client.read_line(&mut line).await.unwrap();
         assert!(line.starts_with(status), "unexpected response: {line}");
         loop {
             line.clear();
             assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
             if line == "\r\n" {
-                break;
+                return headers;
             }
+            headers.push_str(&line);
         }
     }
 }

@@ -1,52 +1,116 @@
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
-use dashmap::DashMap;
 use tokio::time::Instant;
 
-// Login rate limiter: tracks failed login attempts per username
-const MAX_FAILED_ATTEMPTS: usize = 5;
-const RATE_LIMIT_WINDOW_SECS: u64 = 60;
+const MAX_ATTEMPTS: usize = 5;
+const WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_USERNAMES: usize = 4096;
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
+
+struct Attempt {
+    id: u64,
+    started: Instant,
+    pending: bool,
+}
+
+impl Attempt {
+    fn counts_at(&self, now: Instant) -> bool {
+        self.pending || now.duration_since(self.started) < WINDOW
+    }
+}
+
+pub struct Reservation<'a> {
+    limiter: &'a LoginRateLimiter,
+    username_key: u64,
+    id: u64,
+    authenticated: bool,
+}
+
+impl Reservation<'_> {
+    pub fn succeed(mut self) {
+        self.authenticated = true;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.limiter.finish(self);
+    }
+}
+
+struct State {
+    attempts: HashMap<u64, Vec<Attempt>>,
+    next_id: u64,
+    next_cleanup: Instant,
+}
 
 pub struct LoginRateLimiter {
-    attempts: DashMap<String, Vec<Instant>>,
+    // Store fixed-size keys so arbitrary usernames cannot increase the per-entry memory cost.
+    username_hasher: RandomState,
+    state: Mutex<State>,
 }
 
 impl LoginRateLimiter {
     fn new() -> Self {
-        Self { attempts: DashMap::new() }
+        Self {
+            username_hasher: RandomState::new(),
+            state: Mutex::new(State {
+                attempts: HashMap::new(),
+                next_id: 0,
+                next_cleanup: Instant::now(),
+            }),
+        }
     }
 
-    // Check if a username is currently rate-limited. Returns seconds remaining if limited.
-    pub async fn is_rate_limited(&self, username: &str) -> Option<u64> {
-        let window = std::time::Duration::from_secs(RATE_LIMIT_WINDOW_SECS);
-
-        if let Some(mut timestamps) = self.attempts.get_mut(username) {
-            let now = Instant::now();
-            // Remove attempts outside the window
-            timestamps.retain(|t| now.duration_since(*t) < window);
-
-            if timestamps.len() >= MAX_FAILED_ATTEMPTS {
-                // Find the oldest attempt in the window to calculate retry-after
-                if let Some(oldest) = timestamps.first() {
-                    let elapsed = now.duration_since(*oldest);
-                    let remaining = RATE_LIMIT_WINDOW_SECS.saturating_sub(elapsed.as_secs());
-                    return Some(remaining.max(1));
-                }
-            }
+    // Reserve a verification before it starts. On rejection return the Retry-After in seconds.
+    pub fn reserve(&self, username: &str) -> Result<Reservation<'_>, u64> {
+        let username_key = self.username_hasher.hash_one(username);
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        if now >= state.next_cleanup {
+            state.attempts.retain(|_, attempts| {
+                attempts.retain(|attempt| attempt.counts_at(now));
+                !attempts.is_empty()
+            });
+            state.next_cleanup = now + CLEANUP_INTERVAL;
         }
 
-        None
+        if state.attempts.len() >= MAX_TRACKED_USERNAMES && !state.attempts.contains_key(&username_key) {
+            return Err(CLEANUP_INTERVAL.as_secs());
+        }
+        state.next_id += 1;
+        let id = state.next_id;
+        let attempts = state.attempts.entry(username_key).or_default();
+        attempts.retain(|attempt| attempt.counts_at(now));
+        if attempts.len() >= MAX_ATTEMPTS {
+            let elapsed = now.duration_since(attempts[0].started);
+            return Err(WINDOW.as_secs().saturating_sub(elapsed.as_secs()).max(1));
+        }
+
+        attempts.push(Attempt { id, started: now, pending: true });
+        Ok(Reservation {
+            limiter: self,
+            username_key,
+            id,
+            authenticated: false,
+        })
     }
 
-    // Record a failed login attempt for a username.
-    pub async fn record_failed_attempt(&self, username: &str) {
-        let mut entry = self.attempts.entry(username.to_string()).or_default();
-        entry.push(Instant::now());
-    }
-
-    // Clear failed attempts on successful login.
-    pub async fn clear_attempts(&self, username: &str) {
-        self.attempts.remove(username);
+    fn finish(&self, reservation: &Reservation<'_>) {
+        let mut state = self.state.lock().unwrap();
+        let attempts = state.attempts.get_mut(&reservation.username_key).expect("pending attempts are retained");
+        if reservation.authenticated {
+            // Clear prior failures while preserving other running verifications and later attempts.
+            attempts.retain(|attempt| attempt.id != reservation.id && (attempt.id > reservation.id || attempt.pending));
+        } else if let Some(attempt) = attempts.iter_mut().find(|attempt| attempt.id == reservation.id) {
+            attempt.pending = false;
+        }
+        if attempts.is_empty() {
+            state.attempts.remove(&reservation.username_key);
+        }
     }
 }
 
@@ -59,37 +123,62 @@ pub fn get_login_rate_limiter() -> &'static LoginRateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
 
-    #[tokio::test]
-    async fn concurrent_attempts_are_counted_per_username_and_can_be_cleared() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_attempts_cannot_exceed_the_verification_budget() {
         let limiter = Arc::new(LoginRateLimiter::new());
-        let mut tasks = Vec::new();
-        for _ in 0..MAX_FAILED_ATTEMPTS {
-            let limiter = Arc::clone(&limiter);
-            tasks.push(tokio::spawn(async move { limiter.record_failed_attempt("alice").await }));
+        let start = Arc::new(Barrier::new(20));
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let limiter = limiter.clone();
+            let start = start.clone();
+            requests.spawn(async move {
+                start.wait().await;
+                let Ok(reservation) = limiter.reserve("admin") else { return false };
+                tokio::task::yield_now().await;
+                drop(reservation);
+                true
+            });
         }
-        for task in tasks {
-            task.await.unwrap();
+        let mut verified = 0;
+        while let Some(result) = requests.join_next().await {
+            verified += usize::from(result.unwrap());
         }
-
-        assert!(limiter.is_rate_limited("alice").await.is_some());
-        assert_eq!(limiter.is_rate_limited("bob").await, None);
-        limiter.clear_attempts("alice").await;
-        assert_eq!(limiter.is_rate_limited("alice").await, None);
+        assert_eq!(verified, MAX_ATTEMPTS);
+        assert!(limiter.reserve("another-user").is_ok());
     }
 
-    #[tokio::test]
-    async fn expired_attempts_do_not_count_toward_limit() {
+    #[tokio::test(start_paused = true)]
+    async fn expired_usernames_are_evicted_and_capacity_is_bounded() {
         let limiter = LoginRateLimiter::new();
-        limiter.attempts.insert(
-            "alice".into(),
-            vec![Instant::now() - Duration::from_secs(RATE_LIMIT_WINDOW_SECS); MAX_FAILED_ATTEMPTS],
-        );
-        assert_eq!(limiter.is_rate_limited("alice").await, None);
-        for _ in 0..MAX_FAILED_ATTEMPTS {
-            limiter.record_failed_attempt("alice").await;
+        let pending = limiter.reserve("pending").ok().unwrap();
+        for index in 1..MAX_TRACKED_USERNAMES {
+            assert!(limiter.reserve(&index.to_string()).is_ok());
         }
-        assert!(limiter.is_rate_limited("alice").await.is_some());
+        assert!(limiter.reserve("new").is_err());
+        tokio::time::advance(WINDOW).await;
+        assert!(limiter.reserve("new").is_ok());
+        assert_eq!(limiter.state.lock().unwrap().attempts.len(), 2);
+        pending.succeed();
+        assert_eq!(limiter.state.lock().unwrap().attempts.len(), 1);
+    }
+
+    #[test]
+    fn successful_login_clears_earlier_failures_and_keeps_other_reservations() {
+        let limiter = LoginRateLimiter::new();
+        let failure = limiter.reserve("admin").ok().unwrap();
+        drop(failure);
+        let prior_pending = limiter.reserve("admin").ok().unwrap();
+        let success = limiter.reserve("admin").ok().unwrap();
+        let later_failure = limiter.reserve("admin").ok().unwrap();
+        drop(later_failure);
+        success.succeed();
+        drop(prior_pending);
+        for _ in 0..MAX_ATTEMPTS - 2 {
+            assert!(limiter.reserve("admin").is_ok());
+        }
+        assert!(limiter.reserve("admin").is_err());
     }
 }

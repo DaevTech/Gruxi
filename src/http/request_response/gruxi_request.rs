@@ -1,13 +1,14 @@
 use http::HeaderValue;
 use http::header::HOST;
 use http::request::Parts;
+use http::uri::Authority;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, StreamBody};
 use hyper::body::{Body, Bytes, Frame};
 use hyper::{HeaderMap, Request};
 use std::fmt;
 use std::mem;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -60,15 +61,22 @@ pub struct GruxiRequest {
 #[derive(Debug)]
 struct GruxiRequestData {
     body_size_hint: u64,
+    authority: Result<Option<Authority>, ()>,
     hostname: String,
     remote_ip: Option<SocketAddr>,
     is_tls_connection: Option<bool>,
 }
 
 impl GruxiRequestData {
-    pub fn new(body_size_hint: u64, hostname: String) -> Self {
+    fn new(body_size_hint: u64, parts: &Parts) -> Self {
+        let authority = GruxiRequest::effective_authority(parts);
+        let hostname = match &authority {
+            Ok(Some(authority)) => authority.host().to_ascii_lowercase(),
+            _ => String::new(),
+        };
         GruxiRequestData {
             body_size_hint,
+            authority,
             hostname,
             remote_ip: None,
             is_tls_connection: None,
@@ -85,8 +93,7 @@ impl GruxiRequest {
         let upgrade_future = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
 
         let body_size_hint = body.len() as u64;
-        let hostname = Self::extract_hostname(&parts);
-        let data = GruxiRequestData::new(body_size_hint, hostname);
+        let data = GruxiRequestData::new(body_size_hint, &parts);
 
         Self {
             parts,
@@ -118,8 +125,7 @@ impl GruxiRequest {
         // Check if this request has the Upgrade header - if so, we need to extract the upgrade extensions
         let upgrade_future = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
 
-        let hostname = Self::extract_hostname(&parts);
-        let data = GruxiRequestData::new(body_size_hint, hostname);
+        let data = GruxiRequestData::new(body_size_hint, &parts);
 
         Self {
             parts,
@@ -141,33 +147,70 @@ impl GruxiRequest {
         self.processor_data.as_ref()
     }
 
-    // Extract hostname from request parts (Host header or URI authority)
-    fn extract_hostname(parts: &Parts) -> String {
-        if let Some(authority) = parts.uri.authority() {
-            return authority.host().to_lowercase();
+    fn effective_authority(parts: &Parts) -> Result<Option<Authority>, ()> {
+        let mut hosts = parts.headers.get_all(HOST).iter();
+        let host = match hosts.next() {
+            Some(value) => Some(Self::parse_authority(value.to_str().map_err(|_| ())?).ok_or(())?),
+            None if parts.version == http::Version::HTTP_11 => return Err(()),
+            None => None,
+        };
+        if hosts.next().is_some() {
+            return Err(());
         }
 
-        parts
-            .headers
-            .get(HOST)
-            .and_then(|host| host.to_str().ok())
-            .and_then(|host| host.parse::<http::uri::Authority>().ok())
-            .map(|authority| authority.host().to_lowercase())
-            .unwrap_or_default()
+        let Some(target) = parts.uri.authority() else {
+            return Ok(host);
+        };
+        if !Self::valid_authority(target) {
+            return Err(());
+        }
+        // HTTP/1.1 uses the absolute request-target. HTTP/2 requires Host to agree with :authority.
+        if matches!(parts.version, http::Version::HTTP_2 | http::Version::HTTP_3)
+            && let Some(host) = host
+        {
+            let default_port = match parts.uri.scheme_str() {
+                Some("http") => Some(80),
+                Some("https") => Some(443),
+                _ => None,
+            };
+            let ipv6 = |name: &str| name.strip_prefix('[')?.strip_suffix(']')?.parse::<Ipv6Addr>().ok();
+            let same_host = target.host().eq_ignore_ascii_case(host.host()) || ipv6(target.host()).is_some_and(|ip| Some(ip) == ipv6(host.host()));
+            if !same_host || target.port_u16().or(default_port) != host.port_u16().or(default_port) {
+                return Err(());
+            }
+        }
+        Ok(Some(target.clone()))
     }
 
-    // The host (including port, if any) as the client sent it: Host header (HTTP/1.x) or URI authority (HTTP/2 :authority)
+    fn parse_authority(value: &str) -> Option<Authority> {
+        let authority = value.parse().ok()?;
+        Self::valid_authority(&authority).then_some(authority)
+    }
+
+    fn valid_authority(authority: &Authority) -> bool {
+        let host = authority.host();
+        if host.is_empty() || authority.as_str().contains(['@', ',']) || (host.contains('[') && !host.starts_with('[')) {
+            return false;
+        }
+        match authority.as_str().strip_prefix(host) {
+            Some("" | ":") => true,
+            Some(suffix) => suffix
+                .strip_prefix(':')
+                .is_some_and(|port| port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok()),
+            None => false,
+        }
+    }
+
+    pub(crate) fn has_valid_authority(&self) -> bool {
+        self.data.authority.is_ok()
+    }
+
+    fn authority(&self) -> Option<&Authority> {
+        self.data.authority.as_ref().ok()?.as_ref()
+    }
+
     pub fn get_original_host(&self) -> String {
-        if let Some(host) = self.parts.headers.get(HOST)
-            && let Ok(host) = host.to_str()
-            && !host.is_empty()
-        {
-            return host.to_string();
-        }
-        if let Some(authority) = self.parts.uri.authority() {
-            return authority.as_str().to_string();
-        }
-        self.data.hostname.clone()
+        self.authority().map_or_else(String::new, ToString::to_string)
     }
 
     pub fn get_headers(&self) -> &HeaderMap {
@@ -273,24 +316,10 @@ impl GruxiRequest {
 
     // The port the client connected to, as given by the URI authority or the Host header, otherwise the default for the scheme
     pub fn get_server_port(&self) -> u16 {
-        if let Some(port) = self.parts.uri.port_u16() {
-            return port;
-        }
-        if let Some(host) = self.parts.headers.get(HOST).and_then(|h| h.to_str().ok())
-            && let Some(port) = Self::port_from_host(host)
-        {
+        if let Some(port) = self.authority().and_then(Authority::port_u16) {
             return port;
         }
         if self.is_https() { 443 } else { 80 }
-    }
-
-    fn port_from_host(host: &str) -> Option<u16> {
-        // For IPv6 literals ("[::1]:8080") only a colon after the closing bracket separates a port
-        let after_host = match host.rfind(']') {
-            Some(bracket) => &host[bracket + 1..],
-            None => &host[host.find(':')?..],
-        };
-        after_host.strip_prefix(':')?.parse().ok()
     }
     pub(super) async fn buffer_unknown_length_body(&mut self, max_body_size: u64) -> Result<(), RequestBodyError> {
         self.max_body_size = if max_body_size == 0 { u64::MAX } else { max_body_size };
@@ -377,19 +406,22 @@ impl GruxiRequest {
     }
 
     pub fn set_new_hostname(&mut self, new_hostname: &str) {
+        let Some(authority) = Self::parse_authority(new_hostname) else {
+            return;
+        };
         self.parts
             .headers
-            .insert(HOST, hyper::header::HeaderValue::from_str(new_hostname).unwrap_or(hyper::header::HeaderValue::from_static("")));
-        self.data.hostname = new_hostname.to_string();
+            .insert(HOST, HeaderValue::from_str(authority.as_str()).expect("validated authority is a valid header value"));
+        self.data.hostname = authority.host().to_ascii_lowercase();
+        self.data.authority = Ok(Some(authority));
     }
 
     pub fn remove_header(&mut self, header_name: &str) {
         self.parts.headers.remove(header_name);
     }
 
-    pub fn clean_hop_by_hop_headers(&mut self) {
-        let is_upgrade = self.parts.headers.contains_key(hyper::header::UPGRADE);
-        crate::http::http_util::remove_hop_by_hop_headers(&mut self.parts.headers, is_upgrade, false);
+    pub fn clean_hop_by_hop_headers(&mut self, allow_upgrade: bool) -> Vec<http::HeaderName> {
+        crate::http::http_util::remove_hop_by_hop_headers(&mut self.parts.headers, allow_upgrade, false)
     }
 
     // HTTP/2 clients may send each cookie as a separate "cookie" header. When forwarding as HTTP/1.1 or CGI, they must be
@@ -415,31 +447,60 @@ impl GruxiRequest {
         }
     }
 
-    pub fn add_forwarded_headers(&mut self) {
-        // Add X-Forwarded-For header
-        let remote_ip = self.get_remote_ip_string();
-        if !remote_ip.is_empty() {
-            let x_forwarded_for_value = if let Some(existing_xff) = self.parts.headers.get("X-Forwarded-For") {
-                format!("{}, {}", existing_xff.to_str().unwrap_or(""), remote_ip)
-            } else {
-                remote_ip.to_string()
-            };
-            self.parts
-                .headers
-                .insert("X-Forwarded-For", HeaderValue::from_str(&x_forwarded_for_value).unwrap_or(HeaderValue::from_static("")));
+    pub fn add_forwarded_headers(&mut self, trusted_proxy_ips: &[IpAddr]) {
+        let peer = self.get_remote_ip().map(|addr| addr.ip().to_canonical());
+        let trusted = peer.is_some_and(|ip| trusted_proxy_ips.iter().any(|trusted| trusted.to_canonical() == ip));
+        let scheme = if self.is_https() { "https" } else { "http" };
+        let authority = self.get_original_host();
+        let forwarded_host = HeaderValue::from_str(&authority).ok().filter(|value| !value.is_empty());
+        let node = match peer {
+            Some(IpAddr::V4(ip)) => ip.to_string(),
+            Some(IpAddr::V6(ip)) => format!("\"[{ip}]\""),
+            None => "unknown".to_string(),
+        };
+        let mut forwarded = format!("for={node};proto={scheme}");
+        if forwarded_host.is_some() {
+            forwarded.push_str(&format!(";host=\"{authority}\""));
         }
 
-        // Add X-Forwarded-Proto header
-        let scheme = self.get_scheme().to_string();
-        self.parts
-            .headers
-            .insert("X-Forwarded-Proto", HeaderValue::from_str(&scheme).unwrap_or(HeaderValue::from_static("http")));
+        let xff = peer.map(|peer| Self::forwarding_chain(&self.parts.headers, "x-forwarded-for", trusted, &peer.to_string()));
+        let forwarded = Self::forwarding_chain(&self.parts.headers, "forwarded", trusted, &forwarded);
+        let headers = &mut self.parts.headers;
+        Self::strip_forwarding_headers(headers);
+        if let Some(xff) = xff {
+            headers.insert("x-forwarded-for", xff);
+        }
+        headers.insert("forwarded", forwarded);
+        headers.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
+        if let Some(host) = forwarded_host {
+            headers.insert("x-forwarded-host", host);
+        }
+    }
 
-        // X-Forwarded-Host header
-        let hostname_port = self.get_original_host();
-        self.parts
-            .headers
-            .insert("X-Forwarded-Host", HeaderValue::from_str(&hostname_port).unwrap_or(HeaderValue::from_static("")));
+    fn forwarding_chain(headers: &HeaderMap, name: &'static str, trusted: bool, local: &str) -> HeaderValue {
+        let mut chain = String::new();
+        if trusted {
+            for value in headers.get_all(name).iter().filter_map(|value| value.to_str().ok()).map(str::trim).filter(|value| !value.is_empty()) {
+                chain.push_str(value);
+                chain.push_str(", ");
+            }
+        }
+        chain.push_str(local);
+        HeaderValue::from_str(&chain).expect("forwarding chain consists of valid header values")
+    }
+
+    pub(crate) fn strip_forwarding_headers(headers: &mut HeaderMap) {
+        let forwarding_fields: Vec<_> = headers
+            .keys()
+            .filter(|name| {
+                let name = name.as_str();
+                matches!(name, "forwarded" | "x-real-ip") || name.starts_with("x-forwarded-")
+            })
+            .cloned()
+            .collect();
+        for name in forwarding_fields {
+            headers.remove(name);
+        }
     }
 
     pub fn check_accepted_encoding(&self, encoding: &str) -> bool {

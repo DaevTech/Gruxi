@@ -78,6 +78,13 @@ impl Core {
                 "blocked_file_patterns" => {
                     core.server_settings.blocked_file_patterns = parse_comma_separated_list(&value, true);
                 }
+                "trusted_proxy_ips" => {
+                    core.server_settings.trusted_proxy_ips = parse_comma_separated_list(&value, true)
+                        .iter()
+                        .map(|ip| ip.parse())
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse trusted_proxy_ips: {e}")))?;
+                }
 
                 // Admin portal settings
                 "telemetry_bearer_token" => {
@@ -170,6 +177,10 @@ impl Core {
             ("max_body_size", self.server_settings.max_body_size.to_string()),
             ("global_request_body_buffer_size", self.server_settings.global_request_body_buffer_size.to_string()),
             ("blocked_file_patterns", self.server_settings.blocked_file_patterns.join(",")),
+            (
+                "trusted_proxy_ips",
+                self.server_settings.trusted_proxy_ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+            ),
             ("admin_portal_domain_name", self.admin_portal.domain_name.clone()),
             ("admin_portal_tls_automatic_enabled", self.admin_portal.tls_automatic_enabled.to_string()),
             ("admin_portal_tls_certificate_path", self.admin_portal.tls_certificate_path.clone().unwrap_or_default()),
@@ -296,11 +307,14 @@ mod tests {
     #[test]
     fn core_settings_round_trip_and_update() {
         let connection = database();
+        let legacy = Core::parse_from_database(Core::load_from_database(&connection).unwrap()).unwrap();
+        assert!(legacy.server_settings.trusted_proxy_ips.is_empty());
         let mut core = Core::new();
         core.gzip.is_enabled = false;
         core.server_settings.max_connections = 2500;
         core.server_settings.global_request_body_buffer_size = 96 * 1024 * 1024;
         core.server_settings.blocked_file_patterns = vec![".secret".to_string(), ".old".to_string()];
+        core.server_settings.trusted_proxy_ips = vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
         core.admin_portal.domain_name = "test'host".to_string();
         core.telemetry.bearer_token = Some("token'with quote".to_string());
         core.save_to_database(&connection).unwrap();
@@ -309,11 +323,12 @@ mod tests {
 
         core.telemetry.bearer_token = None;
         core.server_settings.global_request_body_buffer_size = 128 * 1024 * 1024;
+        core.server_settings.trusted_proxy_ips.clear();
         core.gzip.is_enabled = true;
         core.save_to_database(&connection).unwrap();
         let loaded = Core::parse_from_database(Core::load_from_database(&connection).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&loaded).unwrap(), serde_json::to_value(&core).unwrap());
-        assert_eq!(Core::load_from_database(&connection).unwrap().len(), 20);
+        assert_eq!(Core::load_from_database(&connection).unwrap().len(), 21);
     }
 
     #[test]

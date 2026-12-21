@@ -1,7 +1,9 @@
 use crate::admin_portal::login_rate_limiter::get_login_rate_limiter;
 use crate::compression::compression_cache::get_compression_cache;
 use crate::config::site::Site;
-use crate::core::admin_user::{LoginRequest, Session, authenticate_user, change_user_password, create_session, create_unauthenticated_admin_session, format_admin_timestamp, invalidate_session, verify_session_token};
+use crate::core::admin_user::{
+    LoginRequest, Session, authenticate_and_create_session, change_user_password, create_unauthenticated_admin_session, format_admin_timestamp, invalidate_session, verify_session_token,
+};
 use crate::core::monitoring::get_monitoring_state;
 use crate::core::operation_mode::{get_operation_mode_as_string, is_valid_operation_mode, set_new_operation_mode};
 use crate::error::gruxi_error::GruxiError;
@@ -19,6 +21,8 @@ use hyper::header::SET_COOKIE;
 use serde::{Deserialize, Serialize};
 use serde_json;
 use tokio::fs::read_to_string;
+use tokio::sync::Semaphore;
+use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
 use std::fs::{metadata, read_dir};
@@ -33,6 +37,15 @@ const ADMIN_SESSION_COOKIE_NAME: &str = "__Host-gruxi_admin_session";
 const ADMIN_CSRF_COOKIE_NAME: &str = "__Host-gruxi_admin_csrf";
 const ADMIN_CSRF_HEADER_NAME: &str = "X-CSRF-Token";
 const ADMIN_COOKIE_MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
+// Each blocking task owns its permit so it keeps its slot if the request is cancelled.
+static CREDENTIAL_WORKERS: Semaphore = Semaphore::const_new(4);
+
+fn credential_workers_busy() -> GruxiResponse {
+    let mut response = GruxiResponse::new_with_bytes(503, bytes::Bytes::from_static(br#"{"error": "Authentication service is busy. Please try again later."}"#));
+    response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
+    response.headers_mut().insert("Retry-After", HeaderValue::from_static("1"));
+    response
+}
 
 pub async fn handle_api_routes(gruxi_request: &mut GruxiRequest, site: &Site, _binding_runtime: &Arc<BindingRuntime>) -> Result<GruxiResponse, GruxiError> {
     let path = gruxi_request.get_path();
@@ -84,6 +97,10 @@ pub async fn handle_api_routes(gruxi_request: &mut GruxiRequest, site: &Site, _b
 }
 
 pub async fn handle_login_request(gruxi_request: &mut GruxiRequest, _admin_site: &Site) -> Result<GruxiResponse, GruxiError> {
+    handle_login(gruxi_request, authenticate_and_create_session).await
+}
+
+async fn handle_login(gruxi_request: &mut GruxiRequest, authenticate: impl FnOnce(&LoginRequest) -> Result<Option<Session>, String> + Send + 'static) -> Result<GruxiResponse, GruxiError> {
     // Check if this is a POST request
     if gruxi_request.get_http_method() != "POST" {
         trace!("Login request attempted with invalid method: {}", gruxi_request.get_http_method());
@@ -107,55 +124,60 @@ pub async fn handle_login_request(gruxi_request: &mut GruxiRequest, _admin_site:
 
     debug!("Login attempt for username: {}", login_request.username);
 
-    // Check rate limiting before attempting authentication
+    // Keep overload requests out of the blocking queue and out of the per-username budget.
+    let Ok(permit) = CREDENTIAL_WORKERS.try_acquire() else {
+        return Ok(credential_workers_busy());
+    };
     let rate_limiter = get_login_rate_limiter();
-    if let Some(retry_after) = rate_limiter.is_rate_limited(&login_request.username).await {
-        info!("Rate-limited login attempt for username: {}", login_request.username);
-        let error_response = serde_json::json!({
-            "error": "Too many failed login attempts. Please try again later."
-        });
-        let mut response = GruxiResponse::new_with_bytes(429, bytes::Bytes::from(error_response.to_string()));
-        response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-        response
-            .headers_mut()
-            .insert("Retry-After", HeaderValue::from_str(&retry_after.to_string()).unwrap_or(HeaderValue::from_static("60")));
-        return Ok(response);
-    }
+    let reservation = match rate_limiter.reserve(&login_request.username) {
+        Ok(reservation) => reservation,
+        Err(retry_after) => {
+            info!("Rate-limited login attempt for username: {}", login_request.username);
+            let error_response = serde_json::json!({
+                "error": "Too many failed login attempts. Please try again later."
+            });
+            let mut response = GruxiResponse::new_with_bytes(429, bytes::Bytes::from(error_response.to_string()));
+            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
+            response
+                .headers_mut()
+                .insert("Retry-After", HeaderValue::from_str(&retry_after.to_string()).unwrap_or(HeaderValue::from_static("60")));
+            return Ok(response);
+        }
+    };
 
-    // Authenticate user
-    let user = match authenticate_user(&login_request.username, &login_request.password, true) {
-        Ok(Some(user)) => user,
-        Ok(None) => {
-            rate_limiter.record_failed_attempt(&login_request.username).await;
+    let result = spawn_blocking(move || {
+        let _permit = permit;
+        let result = authenticate(&login_request);
+        if matches!(result, Ok(Some(_))) {
+            reservation.succeed();
+        } else {
+            drop(reservation);
+        }
+        if matches!(result, Ok(None)) {
             info!("Failed login attempt for username: {}", login_request.username);
+        }
+        result
+    })
+    .await
+    .map_err(|error| format!("Credential worker failed: {error}"))
+    .flatten();
+
+    let session = match result {
+        Ok(Some(session)) => session,
+        Ok(None) => {
             let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::UNAUTHORIZED.as_u16(), bytes::Bytes::from(r#"{"error": "Invalid username or password"}"#));
             response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
             return Ok(response);
         }
         Err(e) => {
-            error!("Database error during authentication: {}", e);
+            error!("Login authentication failed: {}", e);
             let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::INTERNAL_SERVER_ERROR.as_u16(), bytes::Bytes::from(r#"{"error": "Internal server error"}"#));
             response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
             return Ok(response);
         }
     };
 
-    // Clear rate limiting on successful login
-    rate_limiter.clear_attempts(&login_request.username).await;
-
-    // Create session
-    let session = match create_session(&user) {
-        Ok(session) => session,
-        Err(e) => {
-            error!("Failed to create session: {}", e);
-            let return_message = r#"{"error": "Failed to create session"}"#;
-            let mut response = GruxiResponse::new_with_bytes(hyper::StatusCode::INTERNAL_SERVER_ERROR.as_u16(), bytes::Bytes::from(return_message));
-            response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
-            return Ok(response);
-        }
-    };
-
-    info!("Successful login for user: {}", user.username);
+    info!("Successful login for user: {}", session.username);
 
     let csrf_token = generate_csrf_token();
 
@@ -763,7 +785,19 @@ pub async fn handle_password_change(gruxi_request: &mut GruxiRequest, _admin_sit
         return Ok(response);
     }
 
-    match change_user_password(&session.username, &pwd_request.old_password, &pwd_request.new_password) {
+    let Ok(permit) = CREDENTIAL_WORKERS.try_acquire() else {
+        return Ok(credential_workers_busy());
+    };
+    let username = session.username.clone();
+    let result = spawn_blocking(move || {
+        let _permit = permit;
+        change_user_password(&username, &pwd_request.old_password, &pwd_request.new_password)
+    })
+    .await
+    .map_err(|error| format!("Credential worker failed: {error}"))
+    .flatten();
+
+    match result {
         Ok(true) => {
             info!("Password changed for user: {}", session.username);
             let response_json = serde_json::json!({
@@ -884,4 +918,47 @@ fn build_cookie_header(name: &str, value: &str, max_age: Option<i64>, http_only:
     }
 
     cookie
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+    use tokio::sync::oneshot;
+
+    fn login_request() -> GruxiRequest {
+        GruxiRequest::new(
+            http::Request::builder()
+                .method("POST")
+                .uri("/login")
+                .body(bytes::Bytes::from_static(br#"{"username":"test-admin","password":"test-password"}"#))
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn login_verification_leaves_the_runtime_responsive_and_rejects_overload() {
+        let _other_workers = CREDENTIAL_WORKERS.try_acquire_many(3).unwrap();
+        let (entered, started) = oneshot::channel();
+        let (release, wait_for_release) = mpsc::channel();
+        let login = tokio::spawn(async move {
+            handle_login(&mut login_request(), move |_| {
+                entered.send(()).unwrap();
+                wait_for_release.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(None)
+            })
+            .await
+            .unwrap()
+        });
+        started.await.unwrap();
+
+        let health = admin_healthcheck_endpoint(&mut GruxiRequest::new(http::Request::new(bytes::Bytes::new())), &Site::new()).await.unwrap();
+        assert_eq!(health.get_status(), 200);
+        let overloaded = handle_login(&mut login_request(), |_| panic!("overload must not verify credentials")).await.unwrap();
+        assert_eq!(overloaded.get_status(), 503);
+        assert!(!login.is_finished());
+
+        release.send(()).unwrap();
+        assert_eq!(login.await.unwrap().get_status(), 401);
+    }
 }

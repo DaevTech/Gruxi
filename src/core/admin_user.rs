@@ -130,7 +130,7 @@ pub fn create_default_admin_user(connection: &Connection) -> Result<(), String> 
 
 fn invalidate_sessions_for_user(connection: &Connection, username: &str) -> Result<(), String> {
     let mut stmt = connection
-        .prepare("DELETE FROM sessions WHERE username = ?")
+        .prepare("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)")
         .map_err(|e| format!("Failed to prepare session invalidation statement for user {}: {}", username, e))?;
     stmt.bind((1, username)).map_err(|e| format!("Failed to bind username: {}", e))?;
     stmt.next().map_err(|e| format!("Failed to invalidate sessions for user {}: {}", username, e))?;
@@ -138,8 +138,6 @@ fn invalidate_sessions_for_user(connection: &Connection, username: &str) -> Resu
 }
 
 pub fn reset_admin_password() -> Result<String, String> {
-    let connection = get_database_connection()?;
-
     let random_password_result = get_random_hashed_password();
     let (random_password, password_hash) = match random_password_result {
         Ok(res) => res,
@@ -148,16 +146,11 @@ pub fn reset_admin_password() -> Result<String, String> {
         }
     };
 
-    let mut stmt = connection
-        .prepare("UPDATE users SET password_hash = ? WHERE username = 'admin'")
-        .map_err(|e| format!("Failed to prepare password reset statement: {}", e))?;
-    stmt.bind((1, password_hash.as_str())).map_err(|e| format!("Failed to bind password_hash: {}", e))?;
-    stmt.next().map_err(|e| format!("Failed to reset admin password: {}", e))?;
-
-    // Invalidate all existing sessions for admin user
-    invalidate_sessions_for_user(&connection, "admin")?;
-
-    Ok(random_password)
+    if replace_password(&get_database_connection()?, "admin", &password_hash, None)? {
+        Ok(random_password)
+    } else {
+        Err("Admin user not found".to_string())
+    }
 }
 
 fn get_random_hashed_password() -> Result<(String, String), ()> {
@@ -175,7 +168,10 @@ fn get_random_hashed_password() -> Result<(String, String), ()> {
 
 pub fn authenticate_user(username: &str, password: &str, should_check_password: bool) -> Result<Option<User>, String> {
     let connection = get_database_connection()?;
+    authenticate_user_on(&connection, username, password, should_check_password)
+}
 
+fn authenticate_user_on(connection: &Connection, username: &str, password: &str, should_check_password: bool) -> Result<Option<User>, String> {
     let mut statement = connection
         .prepare("SELECT id, username, password_hash, created_at, last_login, is_active FROM users WHERE username = ? AND is_active = 1")
         .map_err(|e| format!("Failed to prepare authentication statement: {}", e))?;
@@ -191,6 +187,7 @@ pub fn authenticate_user(username: &str, password: &str, should_check_password: 
             let last_login_str: Option<String> = statement.read(4).map_err(|e| format!("Failed to read last_login: {}", e))?;
             let is_active: i64 = statement.read(5).map_err(|e| format!("Failed to read is_active: {}", e))?;
             let is_active = is_active != 0;
+            drop(statement);
 
             // Verify password
             let password_valid = if should_check_password {
@@ -206,16 +203,6 @@ pub fn authenticate_user(username: &str, password: &str, should_check_password: 
                     .map(|login_str| login_str.parse::<Timestamp>())
                     .transpose()
                     .map_err(|e| format!("Failed to parse last_login: {}", e))?;
-
-                // Update last login time
-                let now = format_admin_timestamp(Timestamp::now());
-                drop(statement);
-                let mut update_stmt = connection
-                    .prepare("UPDATE users SET last_login = ? WHERE id = ?")
-                    .map_err(|e| format!("Failed to prepare last login update statement: {}", e))?;
-                update_stmt.bind((1, now.as_str())).map_err(|e| format!("Failed to bind last_login: {}", e))?;
-                update_stmt.bind((2, id)).map_err(|e| format!("Failed to bind user id: {}", e))?;
-                update_stmt.next().map_err(|e| format!("Failed to update last login: {}", e))?;
 
                 Ok(Some(User {
                     id,
@@ -235,38 +222,63 @@ pub fn authenticate_user(username: &str, password: &str, should_check_password: 
 
 pub fn create_session(user: &User) -> Result<Session, String> {
     let connection = get_database_connection()?;
+    create_session_if_current(&connection, user)?.ok_or_else(|| "Credentials changed before session creation".to_string())
+}
 
-    let session_id = Uuid::new_v4().to_string();
-    let token = Uuid::new_v4().to_string();
+pub(crate) fn authenticate_and_create_session(login: &LoginRequest) -> Result<Option<Session>, String> {
+    let connection = get_database_connection()?;
+    let Some(user) = authenticate_user_on(&connection, &login.username, &login.password, true)? else {
+        return Ok(None);
+    };
+    create_session_if_current(&connection, &user)
+}
+
+fn create_session_if_current(connection: &Connection, user: &User) -> Result<Option<Session>, String> {
     let created_at = Timestamp::now();
-    let expires_at = created_at + SignedDuration::from_hours(24);
-
     let session = Session {
-        id: session_id.clone(),
+        id: Uuid::new_v4().to_string(),
         user_id: user.id,
         username: user.username.clone(),
-        token: token.clone(),
-        expires_at,
+        token: Uuid::new_v4().to_string(),
+        expires_at: created_at + SignedDuration::from_hours(24),
         created_at,
     };
 
     let expires_at_str = format_admin_timestamp(session.expires_at);
     let created_at_str = format_admin_timestamp(session.created_at);
 
-    // Insert new session into database
-    let mut stmt = connection
-        .prepare("INSERT INTO sessions (id, user_id, username, token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-        .map_err(|e| format!("Failed to prepare session insert statement: {}", e))?;
-    stmt.bind((1, session.id.as_str())).map_err(|e| format!("Failed to bind session id: {}", e))?;
-    stmt.bind((2, session.user_id)).map_err(|e| format!("Failed to bind user_id: {}", e))?;
-    stmt.bind((3, session.username.as_str())).map_err(|e| format!("Failed to bind username: {}", e))?;
-    stmt.bind((4, session.token.as_str())).map_err(|e| format!("Failed to bind token: {}", e))?;
-    stmt.bind((5, expires_at_str.as_str())).map_err(|e| format!("Failed to bind expires_at: {}", e))?;
-    stmt.bind((6, created_at_str.as_str())).map_err(|e| format!("Failed to bind created_at: {}", e))?;
-    stmt.next().map_err(|e| format!("Failed to create session: {}", e))?;
+    let created = write_transaction(connection, || {
+        // Every password write generates a fresh salted hash. Compare the verified hash under the write lock.
+        let mut insert = connection
+            .prepare(
+                "INSERT INTO sessions (id, user_id, username, token, expires_at, created_at)
+             SELECT ?, id, username, ?, ?, ? FROM users WHERE id = ? AND username = ? AND password_hash = ? AND is_active = 1",
+            )
+            .map_err(|e| format!("Failed to prepare session insert: {e}"))?;
+        insert.bind((1, session.id.as_str())).map_err(|e| format!("Failed to bind session id: {e}"))?;
+        insert.bind((2, session.token.as_str())).map_err(|e| format!("Failed to bind token: {e}"))?;
+        insert.bind((3, expires_at_str.as_str())).map_err(|e| format!("Failed to bind expires_at: {e}"))?;
+        insert.bind((4, created_at_str.as_str())).map_err(|e| format!("Failed to bind created_at: {e}"))?;
+        insert.bind((5, user.id)).map_err(|e| format!("Failed to bind user id: {e}"))?;
+        insert.bind((6, user.username.as_str())).map_err(|e| format!("Failed to bind username: {e}"))?;
+        insert.bind((7, user.password_hash.as_str())).map_err(|e| format!("Failed to bind verified password hash: {e}"))?;
+        insert.next().map_err(|e| format!("Failed to create session: {e}"))?;
+        if connection.change_count() == 0 {
+            return Ok(false);
+        }
 
-    info!("Created session for user: {}", user.username);
-    Ok(session)
+        let mut update = connection
+            .prepare("UPDATE users SET last_login = ? WHERE id = ?")
+            .map_err(|e| format!("Failed to prepare last login update: {e}"))?;
+        update.bind((1, created_at_str.as_str())).map_err(|e| format!("Failed to bind last_login: {e}"))?;
+        update.bind((2, user.id)).map_err(|e| format!("Failed to bind user id: {e}"))?;
+        update.next().map_err(|e| format!("Failed to update last login: {e}"))?;
+        Ok(true)
+    })?;
+    if created {
+        info!("Created session for user: {}", user.username);
+    }
+    Ok(created.then_some(session))
 }
 
 pub fn verify_session_token(token: &str) -> Result<Option<Session>, String> {
@@ -343,29 +355,46 @@ pub fn invalidate_session(token: &str) -> Result<bool, String> {
 }
 
 pub fn change_user_password(username: &str, old_password: &str, new_password: &str) -> Result<bool, String> {
-    // Verify old password first
-    let user = match authenticate_user(username, old_password, true) {
-        Ok(Some(u)) => u,
-        Ok(None) => return Ok(false),
-        Err(e) => return Err(e),
-    };
-
-    let new_password_hash = bcrypt::hash(new_password, bcrypt::DEFAULT_COST).map_err(|e| format!("Failed to hash password: {}", e))?;
-
     let connection = get_database_connection()?;
+    let Some(user) = authenticate_user_on(&connection, username, old_password, true)? else {
+        return Ok(false);
+    };
+    let new_password_hash = bcrypt::hash(new_password, bcrypt::DEFAULT_COST).map_err(|e| format!("Failed to hash password: {}", e))?;
+    let changed = replace_password(&connection, username, &new_password_hash, Some(user.password_hash.as_str()))?;
+    if changed {
+        info!("Password changed for user: {}", username);
+    }
+    Ok(changed)
+}
 
-    let mut stmt = connection
-        .prepare("UPDATE users SET password_hash = ? WHERE id = ?")
-        .map_err(|e| format!("Failed to prepare password update statement: {}", e))?;
-    stmt.bind((1, new_password_hash.as_str())).map_err(|e| format!("Failed to bind new password hash: {}", e))?;
-    stmt.bind((2, user.id)).map_err(|e| format!("Failed to bind user id: {}", e))?;
-    stmt.next().map_err(|e| format!("Failed to update password: {}", e))?;
+fn replace_password(connection: &Connection, username: &str, new_hash: &str, expected_hash: Option<&str>) -> Result<bool, String> {
+    write_transaction(connection, || {
+        // A password change must still match the old credential. A CLI reset can replace the current one unconditionally.
+        let mut stmt = connection
+            .prepare("UPDATE users SET password_hash = ? WHERE username = ? AND (?3 IS NULL OR (password_hash = ?3 AND is_active = 1))")
+            .map_err(|e| format!("Failed to prepare password update: {e}"))?;
+        stmt.bind((1, new_hash)).map_err(|e| format!("Failed to bind new password hash: {e}"))?;
+        stmt.bind((2, username)).map_err(|e| format!("Failed to bind username: {e}"))?;
+        stmt.bind((3, expected_hash)).map_err(|e| format!("Failed to bind expected password hash: {e}"))?;
+        stmt.next().map_err(|e| format!("Failed to update password: {e}"))?;
+        if connection.change_count() == 0 {
+            return Ok(false);
+        }
+        invalidate_sessions_for_user(connection, username)?;
+        Ok(true)
+    })
+}
 
-    // Invalidate all existing sessions for this user
-    invalidate_sessions_for_user(&connection, username)?;
-
-    info!("Password changed for user: {}", username);
-    Ok(true)
+fn write_transaction<T>(connection: &Connection, operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    connection.execute("BEGIN IMMEDIATE").map_err(|e| format!("Failed to begin admin database transaction: {e}"))?;
+    let result = operation().and_then(|value| {
+        connection.execute("COMMIT").map_err(|e| format!("Failed to commit admin database transaction: {e}"))?;
+        Ok(value)
+    });
+    if result.is_err() {
+        let _ = connection.execute("ROLLBACK");
+    }
+    result
 }
 
 fn cleanup_expired_sessions(connection: &Connection) -> Result<(), String> {
@@ -418,6 +447,70 @@ pub fn cleanup_all_expired_sessions() -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::database_schema::DatabaseSchema;
+
+    fn seed_admin(connection: &Connection) -> String {
+        for sql in DatabaseSchema::new().init_sql {
+            if sql.starts_with("CREATE TABLE IF NOT EXISTS users ") || sql.starts_with("CREATE TABLE IF NOT EXISTS sessions ") {
+                connection.execute(sql).unwrap();
+            }
+        }
+        let hash = bcrypt::hash("old-password", 4).unwrap();
+        let mut insert = connection
+            .prepare("INSERT INTO users (username, password_hash, created_at) VALUES ('admin', ?, '2026-01-02T03:04:05+00:00')")
+            .unwrap();
+        insert.bind((1, hash.as_str())).unwrap();
+        insert.next().unwrap();
+        hash
+    }
+
+    fn session_count(connection: &Connection) -> i64 {
+        let mut stmt = connection.prepare("SELECT COUNT(*) FROM sessions").unwrap();
+        assert_eq!(stmt.next().unwrap(), sqlite::State::Row);
+        stmt.read(0).unwrap()
+    }
+
+    #[test]
+    fn reset_rejects_a_login_that_verified_before_the_password_changed() {
+        let path = std::env::temp_dir().join(format!("gruxi-credentials-{}.db", Uuid::new_v4()));
+        let login_connection = sqlite::open(&path).unwrap();
+        let reset_connection = sqlite::open(&path).unwrap();
+        let old_hash = seed_admin(&login_connection);
+        let verified = authenticate_user_on(&login_connection, "admin", "old-password", true).unwrap().unwrap();
+        assert!(create_session_if_current(&login_connection, &verified).unwrap().is_some());
+
+        // Complete the reset on another connection while the next login is paused after verification.
+        let new_hash = bcrypt::hash("new-password", 4).unwrap();
+        assert!(replace_password(&reset_connection, "admin", &new_hash, None).unwrap());
+        assert!(create_session_if_current(&login_connection, &verified).unwrap().is_none());
+        assert!(!replace_password(&login_connection, "admin", &old_hash, Some(&old_hash)).unwrap());
+        assert_eq!(session_count(&login_connection), 0);
+
+        let current = authenticate_user_on(&login_connection, "admin", "new-password", true).unwrap().unwrap();
+        assert!(create_session_if_current(&login_connection, &current).unwrap().is_some());
+        drop(reset_connection);
+        drop(login_connection);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn revocation_failure_rolls_back_password_change_and_reset() {
+        let connection = sqlite::open(":memory:").unwrap();
+        let old_hash = seed_admin(&connection);
+        let verified = authenticate_user_on(&connection, "admin", "old-password", true).unwrap().unwrap();
+        assert!(create_session_if_current(&connection, &verified).unwrap().is_some());
+        connection
+            .execute("CREATE TRIGGER reject_revocation BEFORE DELETE ON sessions BEGIN SELECT RAISE(FAIL, 'revocation failure'); END")
+            .unwrap();
+
+        let new_hash = bcrypt::hash("new-password", 4).unwrap();
+        for expected in [Some(old_hash.as_str()), None] {
+            let error = replace_password(&connection, "admin", &new_hash, expected).unwrap_err();
+            assert!(error.contains("revocation failure"));
+            assert!(authenticate_user_on(&connection, "admin", "old-password", true).unwrap().is_some());
+            assert_eq!(session_count(&connection), 1);
+        }
+    }
 
     #[test]
     fn admin_timestamps_match_existing_database_values() {

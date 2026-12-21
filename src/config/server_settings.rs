@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 8192;
@@ -15,6 +17,8 @@ pub struct ServerSettings {
     #[serde(default = "default_global_request_body_buffer_size")]
     pub global_request_body_buffer_size: u64, // in bytes
     pub blocked_file_patterns: Vec<String>,
+    #[serde(default)]
+    pub trusted_proxy_ips: Vec<IpAddr>,
 }
 
 impl Default for ServerSettings {
@@ -29,6 +33,7 @@ impl ServerSettings {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_body_size: DEFAULT_MAX_BODY_SIZE,
             global_request_body_buffer_size: DEFAULT_GLOBAL_REQUEST_BODY_BUFFER_SIZE,
+            trusted_proxy_ips: Vec::new(),
             blocked_file_patterns: vec![
                 ".tmp".to_string(),
                 ".config".to_string(),
