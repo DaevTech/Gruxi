@@ -16,10 +16,11 @@ pub struct RoundRobin {
     health_url_path: String,
     health_timeout_secs: u64,
     health_check_interval_secs: u64,
+    verify_tls_certificates: bool,
 }
 
 impl RoundRobin {
-    pub fn new(servers: Vec<String>, health_url_path: String, health_timeout_secs: u64, health_check_interval_secs: u64) -> Self {
+    pub fn new(servers: Vec<String>, health_url_path: String, health_timeout_secs: u64, health_check_interval_secs: u64, verify_tls_certificates: bool) -> Self {
         // All servers are healthy at start
         let health_state = servers.iter().map(|s| (s.clone(), Arc::new(AtomicBool::new(true)))).collect();
 
@@ -30,6 +31,7 @@ impl RoundRobin {
             health_url_path,
             health_timeout_secs,
             health_check_interval_secs,
+            verify_tls_certificates,
         }
     }
 }
@@ -71,7 +73,7 @@ impl LoadBalancerImpl for RoundRobin {
                 Some(s) => s.clone(),
                 None => continue,
             };
-            self.check_uri_health(&server_uri, healthy_state, self.health_timeout_secs);
+            self.check_uri_health(&server_uri, healthy_state, self.health_timeout_secs, self.verify_tls_certificates);
         }
     }
 

@@ -176,6 +176,7 @@ impl ProxyProcessor {
                 self.health_check_path.clone(),
                 self.health_check_timeout_seconds as u64,
                 self.health_check_interval_seconds as u64,
+                self.verify_tls_certificates,
             ),
             _ => {
                 error!(
@@ -187,6 +188,7 @@ impl ProxyProcessor {
                     self.health_check_path.clone(),
                     self.health_check_timeout_seconds as u64,
                     self.health_check_interval_seconds as u64,
+                    self.verify_tls_certificates,
                 )
             }
         }
@@ -582,6 +584,51 @@ mod tests {
         let mut gruxi_request = GruxiRequest::new(request);
         let error = proxy.handle_request(&mut gruxi_request, &site, &binding_runtime, &processors).await.unwrap_err();
         assert!(matches!(error.kind, GruxiErrorKind::ProxyProcessor(ProxyProcessorError::Internal)), "unexpected error: {:?}", error.kind);
+    }
+
+    #[tokio::test]
+    async fn proxy_health_checks_use_configured_tls_verification() {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let tls = rustls::ServerConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut proxy = ProxyProcessor::new();
+        proxy.upstream_servers = vec![format!("https://{}", upstream.local_addr().unwrap())];
+
+        timeout(Duration::from_secs(5), async {
+            {
+                let mut verified_balancer = proxy.get_load_balancer_service();
+                verified_balancer.check_health();
+                let (stream, _) = upstream.accept().await.unwrap();
+                assert!(acceptor.accept(stream).await.is_err(), "health check accepted an untrusted certificate");
+                while verified_balancer.get_next_server().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+
+            proxy.verify_tls_certificates = false;
+            let mut unverified_balancer = proxy.get_load_balancer_service();
+            unverified_balancer.check_health();
+            let (stream, _) = upstream.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            let service = service_fn(|request: hyper::Request<hyper::body::Incoming>| async move {
+                assert_eq!(request.uri().path(), "/health");
+                Ok::<_, Infallible>(Response::builder().status(204).body(Empty::<Bytes>::new()).unwrap())
+            });
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("HTTPS health checks did not complete");
     }
 
     #[tokio::test]

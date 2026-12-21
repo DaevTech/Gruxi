@@ -19,7 +19,7 @@ pub enum LoadBalancerCommand {
 pub trait LoadBalancerImpl: Send + 'static {
     fn get_next_server(&mut self) -> Option<String>;
     fn check_health(&mut self);
-    fn check_uri_health(&self, uri: &str, health_register: Arc<AtomicBool>, request_timeout_secs: u64) {
+    fn check_uri_health(&self, uri: &str, health_register: Arc<AtomicBool>, request_timeout_secs: u64, verify_tls_certificates: bool) {
         let uri_parsed_result: Result<Uri, _> = uri.parse();
         let server_uri = match uri_parsed_result {
             Ok(u) => u,
@@ -31,7 +31,7 @@ pub trait LoadBalancerImpl: Send + 'static {
         };
 
         tokio::spawn(async move {
-            let client = get_http_client().get_client(false);
+            let client = get_http_client().get_client(verify_tls_certificates);
 
             // Make the request and make sure it times out after X seconds
             let start_time = tokio::time::Instant::now();
