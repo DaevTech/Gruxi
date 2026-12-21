@@ -381,6 +381,10 @@ impl GruxiRequest {
                 let frames = data.into_iter().chain(trailers.map(Frame::trailers)).map(Ok);
                 StreamBody::new(futures::stream::iter(frames)).boxed()
             }
+            RequestBody::Failed(error) => {
+                self.body = RequestBody::Failed(error);
+                return Err(error.into());
+            }
             other => {
                 self.body = other;
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::GruxiRequest(GruxiRequestError::GetStreamingBodyError)));

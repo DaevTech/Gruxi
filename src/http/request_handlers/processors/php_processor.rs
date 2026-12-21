@@ -163,24 +163,23 @@ impl ProcessorTrait for PHPProcessor {
             }
         };
 
-        let mut path = gruxi_request.get_path().to_string();
+        let path = gruxi_request.get_path();
 
         // Get the file, if it exists
-        let normalized_path_result = NormalizedPath::new(local_web_root, &path, false);
+        let normalized_path_result = NormalizedPath::new(local_web_root, path, false);
         let mut normalized_path = match normalized_path_result {
             Ok(path) => path,
             Err(_) => {
-                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::PHPProcessor(PHPProcessorError::FileNotFound)));
+                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::HttpRequestValidation(404)));
             }
         };
 
         let file_reader_cache = &site.file_cache;
 
-        let file_data_result = file_reader_cache.get_file(normalized_path.get_full_path()).await;
-        let mut file_data = file_data_result;
+        let mut file_data = file_reader_cache.try_get_file_metadata(normalized_path.get_full_path()).await.map_err(php_path_error)?;
 
         // Make sure the trailing slash logic is correct
-        let trailing_slash_result = trailing_slash_check(file_data.clone(), &path);
+        let trailing_slash_result = trailing_slash_check(file_data.clone(), path);
         match trailing_slash_result {
             Ok(_) => {}
             Err(response) => {
@@ -194,28 +193,12 @@ impl ProcessorTrait for PHPProcessor {
             trace!("File does not exist: {}", normalized_path.get_full_path());
             if site.has_rewrite_function("OnlyWebRootIndexForSubdirs") {
                 trace!("[OnlyWebRootIndexForSubdirs] Rewriting request path {} to root dir due to rewrite function", path);
-                // We rewrite the path to just "/" which will make it serve the index file
-                path = "/index.php".to_string();
-
-                // Check if the index file exists
-                let normalized_path_result = normalized_path.set_path(&path, true);
-                match normalized_path_result {
-                    Ok(_) => {}
-                    Err(_) => {
-                        return Err(GruxiError::new_with_kind_only(GruxiErrorKind::PHPProcessor(PHPProcessorError::FileNotFound)));
-                    }
-                };
-
-                let file_data_result = file_reader_cache.get_file(normalized_path.get_full_path()).await;
-                file_data = match file_data_result.meta.exists {
-                    true => file_data_result,
-                    false => {
-                        return Err(GruxiError::new_with_kind_only(GruxiErrorKind::PHPProcessor(PHPProcessorError::FileNotFound)));
-                    }
-                };
-            } else {
-                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::PHPProcessor(PHPProcessorError::FileNotFound)));
+                normalized_path.set_path("/index.php", true)?;
+                file_data = file_reader_cache.try_get_file_metadata(normalized_path.get_full_path()).await.map_err(php_path_error)?;
             }
+        }
+        if !file_data.meta.exists {
+            return Err(GruxiError::new_with_kind_only(GruxiErrorKind::PHPProcessor(PHPProcessorError::FileNotFound)));
         }
 
         let mut uri_is_a_dir_with_index_file_inside = false;
@@ -225,27 +208,16 @@ impl ProcessorTrait for PHPProcessor {
             trace!("File is a directory: {}", normalized_path.get_full_path());
 
             // Take the path and add "/index.php" to it, and check if that file exists, if it does, we will serve that instead
-            let normalized_path_result = normalized_path.set_path(&format!("{}{}", normalized_path.get_path(), "/index.php"), true);
-            match normalized_path_result {
-                Ok(_) => {}
-                Err(_) => {
-                    return Err(GruxiError::new_with_kind_only(GruxiErrorKind::PHPProcessor(PHPProcessorError::FileNotFound)));
-                }
-            };
-
-            let file_data_result = file_reader_cache.get_file(normalized_path.get_full_path()).await;
-            match file_data_result.meta.exists {
-                true => file_data_result,
-                false => {
-                    trace!("Index files in dir does not exist: {}", normalized_path.get_full_path());
-                    return Err(GruxiError::new_with_kind_only(GruxiErrorKind::PHPProcessor(PHPProcessorError::FileNotFound)));
-                }
-            };
+            normalized_path.set_path(&format!("{}/index.php", normalized_path.get_path()), true)?;
+            let index = file_reader_cache.try_get_file_metadata(normalized_path.get_full_path()).await.map_err(php_path_error)?;
+            if !index.meta.exists || index.meta.is_directory {
+                trace!("No index file at: {}", normalized_path.get_full_path());
+                return Err(GruxiError::new_with_kind_only(GruxiErrorKind::PHPProcessor(PHPProcessorError::FileNotFound)));
+            }
 
             trace!("Found index file: {}", normalized_path.get_full_path());
             uri_is_a_dir_with_index_file_inside = true;
         }
-        drop(file_data);
 
         // Now get the IP and port to connect to
         let managed_systems_manager = get_managed_systems_manager().await.read().await;
@@ -312,6 +284,10 @@ impl ProcessorTrait for PHPProcessor {
     fn get_default_pretty_name(&self) -> String {
         "PHP Processor".to_string()
     }
+}
+
+fn php_path_error(error: std::io::Error) -> GruxiError {
+    GruxiError::new_with_kind_only(GruxiErrorKind::PHPProcessor(PHPProcessorError::PathError(error)))
 }
 
 impl PHPProcessor {

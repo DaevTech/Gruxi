@@ -347,6 +347,7 @@ impl ProxyProcessor {
         // Get the original request to extract headers and body
         let mut proxy_request = match gruxi_request.get_streaming_http_request() {
             Ok(req) => req.map(|body| body.map_frame(move |frame| clean_proxy_trailers(frame, &connection_fields, true)).boxed()),
+            Err(error @ GruxiError { kind: GruxiErrorKind::HttpRequestValidation(_), .. }) => return Err(error),
             Err(_) => {
                 error!("Failed to get streaming HTTP request for proxy processor {}", self.id);
                 return Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::Internal)));
@@ -415,7 +416,7 @@ impl ProxyProcessor {
                 if is_upgrade {
                     if !resp.headers().contains_key(hyper::header::UPGRADE) {
                         debug!("Upstream returned HTTP 101 without a valid upgrade handshake for proxy processor: {}", self.id);
-                        return Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::Internal)));
+                        return Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::InvalidResponse)));
                     }
                     trace!("Detected WebSocket/protocol upgrade (HTTP 101)");
 
@@ -466,7 +467,7 @@ impl ProxyProcessor {
                                 "Upstream returned HTTP 101 but WebSocket upgrade bridge could not be established (missing client or upstream upgrade handle) for proxy processor: {}",
                                 self.id
                             );
-                            return Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::Internal)));
+                            return Err(GruxiError::new_with_kind_only(GruxiErrorKind::ProxyProcessor(ProxyProcessorError::InvalidResponse)));
                         }
                     }
                 }

@@ -1,4 +1,4 @@
-use crate::admin_portal::http_admin_api::*;
+use crate::admin_portal::http_admin_api::handle_api_routes;
 use crate::compression::response_compression::maybe_compress_response;
 use crate::core::monitoring::get_monitoring_state;
 use crate::error::gruxi_error::GruxiError;
@@ -99,78 +99,13 @@ async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: 
         return resp;
     }
 
-    // Check if the request is for the telemetry endpoint - handle these first
-    let telemetry_response = if binding_runtime.binding.is_telemetry {
-        match handle_telemetry_routes(gruxi_request, site, binding_runtime).await {
-            Ok(response) => Some(response),
-            Err(e) => {
-                if let GruxiErrorKind::TelemetryApi(TelemetryApiError::NoRouteMatched) = e.kind {
-                    trace!("No matching telemetry API route found, continuing to normal request handling");
-                }
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    // Check if the request is for the admin portal - handle these first
-    let admin_response = if binding_runtime.binding.is_admin {
-        match handle_api_routes(gruxi_request, site, binding_runtime).await {
-            Ok(response) => Some(response),
-            Err(e) => {
-                // If the error is NoRouteMatched, we continue to normal processing
-                match e.kind {
-                    GruxiErrorKind::HttpRequestValidation(status) => return GruxiResponse::new_empty_with_status(status),
-                    GruxiErrorKind::AdminApi(AdminApiError::NoRouteMatched) => {
-                        trace!("No matching admin API route found, continuing to normal request handling");
-                    }
-                    _ => {
-                        // Current no other admin API errors are defined, but in case we add some later, we handle them here
-                    }
-                }
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let mut response = if let Some(telemetry_response) = telemetry_response {
-        telemetry_response
-    } else if let Some(admin_response) = admin_response {
-        admin_response
-    } else {
-        let uri = gruxi_request.get_uri_struct().clone();
-        let routing_path = normalize_routing_path(uri.path());
-        let mut response_result = None;
-        for handler in &site.request_handlers {
-            // Check if enabled
-            if !handler.is_enabled {
-                continue;
-            }
-
-            // Check that it matches
-            if handler.matches_url(&routing_path) {
-                // We call the handle request. If we get an error, we continue to the next one
-                let handler_response_result = handler.handle_request(gruxi_request, site, binding_runtime, &site_runtime.processors).await;
-                match handler_response_result {
-                    Ok(response) => {
-                        response_result = Some(response);
-                        break;
-                    }
-                    Err(_) => {
-                        // Some of the errors are not critical, so we just log and continue
-                        continue;
-                    }
-                }
-            }
-        }
-        let Some(response) = response_result else {
+    let mut response = match dispatch_site_request(gruxi_request, binding_runtime, site_runtime).await {
+        Ok(Some(response)) => response,
+        Ok(None) => {
             trace!("No request handler matched for URL path: {}", gruxi_request.get_path());
             return GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16());
-        };
-        response
+        }
+        Err(error) => GruxiResponse::new_empty_with_status(error.get_http_status_code()),
     };
 
     // Consider gzipping content if not already gzipped
@@ -192,12 +127,194 @@ async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: 
     response
 }
 
+async fn dispatch_site_request(
+    request: &mut GruxiRequest,
+    binding: &Arc<BindingRuntime>,
+    runtime: &SiteRuntime,
+) -> Result<Option<GruxiResponse>, GruxiError> {
+    let site = &runtime.site;
+    if binding.binding.is_telemetry {
+        match handle_telemetry_routes(request, site, binding).await {
+            Err(GruxiError { kind: GruxiErrorKind::TelemetryApi(TelemetryApiError::NoRouteMatched), .. }) => {}
+            result => return result.map(Some),
+        }
+    }
+
+    if binding.binding.is_admin {
+        match handle_api_routes(request, site, binding).await {
+            Err(GruxiError { kind: GruxiErrorKind::AdminApi(AdminApiError::NoRouteMatched), .. }) => {}
+            result => return result.map(Some),
+        }
+    }
+
+    let uri = request.get_uri_struct().clone();
+    let routing_path = normalize_routing_path(uri.path());
+    for handler in &site.request_handlers {
+        if handler.is_enabled
+            && handler.matches_url(&routing_path)
+            && let Some(response) = handler.handle_request(request, site, binding, &runtime.processors).await?
+        {
+            return Ok(Some(response));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::binding::Binding;
+    use crate::config::{
+        binding::Binding,
+        request_handler::{Processor, RequestHandler},
+        site::Site,
+    };
+    use crate::http::request_handlers::processors::{php_processor::PHPProcessor, proxy_processor::ProxyProcessor, static_files_processor::StaticFileProcessor};
+    use futures::FutureExt;
     use hyper::body::Bytes;
     use hyper::{Request, Version};
+    use hyper_util::rt::TokioIo;
+    use std::{convert::Infallible, path::PathBuf, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+        net::TcpListener,
+        time::timeout,
+    };
+
+    struct WebRoot {
+        dir: PathBuf,
+        file: PathBuf,
+    }
+
+    impl WebRoot {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("gruxi-dispatch-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join(name);
+            std::fs::write(&file, b"fixture").unwrap();
+            Self { dir, file }
+        }
+    }
+
+    impl Drop for WebRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.file);
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    fn php_handler(root: &std::path::Path, upstream: &TcpListener) -> Processor {
+        let mut processor = PHPProcessor::new();
+        processor.local_web_root = root.to_str().unwrap().to_string();
+        processor.fastcgi_ip_and_port = upstream.local_addr().unwrap().to_string();
+        processor.request_timeout = 1;
+        Processor::Php(processor)
+    }
+
+    fn site_with_processors(processors: impl IntoIterator<Item = Processor>) -> SiteRuntime {
+        let mut site = Site::new();
+        site.request_handlers = processors.into_iter().map(|processor| RequestHandler { processor, ..RequestHandler::new() }).collect();
+        SiteRuntime::new(site)
+    }
+
+    fn serve_site(runtime: SiteRuntime) -> (DuplexStream, tokio::task::JoinHandle<Result<(), hyper::Error>>) {
+        let (client, server) = tokio::io::duplex(4096);
+        let runtime = Arc::new(runtime);
+        let binding = Arc::new(BindingRuntime::new(Binding::new()));
+        let service = hyper::service::service_fn(move |request| {
+            let runtime = runtime.clone();
+            let binding = binding.clone();
+            async move {
+                let mut request = GruxiRequest::from_hyper(request);
+                let response = handle_site_request(&mut request, &binding, &runtime).await;
+                Ok::<_, Infallible>(response.into_hyper())
+            }
+        });
+        let server = tokio::spawn(hyper::server::conn::http1::Builder::new().half_close(true).serve_connection(TokioIo::new(server), service));
+        (client, server)
+    }
+
+    async fn assert_wire_status(client: &mut DuplexStream, status: u16) {
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut response)).await.unwrap().unwrap();
+        assert!(response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()), "{}", String::from_utf8_lossy(&response));
+    }
+
+    async fn reply_once(listener: TcpListener, response: &[u8]) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_ne!(stream.read(&mut [0; 1024]).await.unwrap(), 0);
+        stream.write_all(response).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_upload_never_connects_to_fastcgi() {
+        let web_root = WebRoot::new("index.php");
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, server) = serve_site(site_with_processors([php_handler(&web_root.dir, &upstream)]));
+        client.write_all(b"POST /index.php HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 8\r\n\r\na").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        assert_wire_status(&mut client, 400).await;
+        server.await.unwrap().unwrap();
+        assert!(upstream.accept().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_failures_never_connect_to_a_later_handler() {
+        let web_root = WebRoot::new("index.php");
+        let fallback = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let disconnected = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let disconnected_addr = disconnected.local_addr().unwrap();
+        let disconnected_server = tokio::spawn(reply_once(disconnected, b""));
+        let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let invalid = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let invalid_addr = invalid.local_addr().unwrap();
+        let invalid_server = tokio::spawn(reply_once(invalid, b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n"));
+
+        for (addr, status) in [(disconnected_addr, 502), (stalled.local_addr().unwrap(), 504), (invalid_addr, 502)] {
+            let mut proxy = ProxyProcessor::new();
+            proxy.upstream_servers = vec![format!("http://{addr}")];
+            proxy.health_check_path.clear();
+            proxy.timeout_seconds = 1;
+            let (mut client, server) = serve_site(site_with_processors([Processor::Proxy(proxy), php_handler(&web_root.dir, &fallback)]));
+            client.write_all(b"GET /index.php HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+
+            assert_wire_status(&mut client, status).await;
+            server.await.unwrap().unwrap();
+            assert!(fallback.accept().now_or_never().is_none(), "later handler connected after proxy failure at {addr}");
+        }
+        disconnected_server.await.unwrap();
+        invalid_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_files_fall_through_to_the_next_handler() {
+        let web_root = WebRoot::new("sample.txt");
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let missing_root = web_root.dir.join("missing");
+        let static_handler = |root: &std::path::Path| Processor::Static(StaticFileProcessor::new(root.to_str().unwrap().to_string(), vec![]));
+        let runtime = site_with_processors([static_handler(&missing_root), php_handler(&missing_root, &upstream), static_handler(&web_root.dir)]);
+        let binding = Arc::new(BindingRuntime::new(Binding::new()));
+        let request = Request::builder().uri("/sample.txt").header("Host", "localhost").body(Bytes::new()).unwrap();
+
+        let mut response = handle_site_request(&mut GruxiRequest::new(request), &binding, &runtime).await;
+        assert_eq!(response.get_status(), 200);
+        assert_eq!(response.get_body_bytes().await, Bytes::from_static(b"fixture"));
+        assert!(upstream.accept().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_blocked_static_file_ends_dispatch() {
+        let web_root = WebRoot::new("index.php");
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let static_handler = Processor::Static(StaticFileProcessor::new(web_root.dir.to_str().unwrap().to_string(), vec![]));
+        let runtime = site_with_processors([static_handler, php_handler(&web_root.dir, &upstream)]);
+        let binding = Arc::new(BindingRuntime::new(Binding::new()));
+        let request = Request::builder().uri("/index.php").header("Host", "localhost").body(Bytes::new()).unwrap();
+
+        let response = handle_site_request(&mut GruxiRequest::new(request), &binding, &runtime).await;
+        assert_eq!(response.get_status(), 404);
+        assert!(upstream.accept().now_or_never().is_none());
+    }
 
     #[tokio::test]
     async fn http2_authority_disagreement_is_rejected_before_routing() {

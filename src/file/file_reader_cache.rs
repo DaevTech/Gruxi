@@ -198,25 +198,52 @@ impl FileReaderCache {
     }
 
     pub async fn get_file_metadata(&self, file_path: &str) -> Arc<FileEntry> {
-        if self.is_caching_enabled {
+        self.try_get_file_metadata(file_path).await.unwrap_or_else(|_| self.get_empty_file_with_path(file_path))
+    }
+
+    pub(crate) async fn try_get_file_metadata(&self, file_path: &str) -> io::Result<Arc<FileEntry>> {
+        let error = if self.is_caching_enabled {
             if let Some(entry) = self.cache.get(file_path).await {
-                return entry.entry();
+                return Ok(entry.entry());
             }
             if self.cache_404.get(file_path).await.is_some() {
-                return self.get_empty_file_with_path(file_path);
+                return Ok(self.get_empty_file_with_path(file_path));
             }
-            return self
-                .cache
-                .optionally_get_with_by_ref(file_path, async { self.get_fresh_metadata(file_path).await.map(|metadata| Arc::new(CachedFile::new(metadata))) })
-                .await
-                .map_or_else(|| self.get_empty_file_with_path(file_path), |entry| entry.entry());
-        } else if let Some(cache) = &self.cache_short_lived
-            && let Some(entry) = cache.get(file_path).await
-        {
-            return entry;
-        }
 
-        self.get_fresh_metadata(file_path).await.unwrap_or_else(|| self.get_empty_file_with_path(file_path))
+            let result = self
+                .cache
+                .try_get_with_by_ref(file_path, async {
+                    match self.get_fresh_metadata(file_path).await {
+                        Ok(metadata) => Ok(Arc::new(CachedFile::new(metadata))),
+                        Err(error) => {
+                            if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) {
+                                self.cache_404.insert(file_path.to_string(), ()).await;
+                            }
+                            Err(error)
+                        }
+                    }
+                })
+                .await;
+            match result {
+                Ok(entry) => return Ok(entry.entry()),
+                Err(error) => io::Error::new(error.kind(), error),
+            }
+        } else {
+            if let Some(cache) = &self.cache_short_lived
+                && let Some(entry) = cache.get(file_path).await
+            {
+                return Ok(entry);
+            }
+            match self.get_fresh_metadata(file_path).await {
+                Ok(entry) => return Ok(entry),
+                Err(error) => error,
+            }
+        };
+
+        match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(self.get_empty_file_with_path(file_path)),
+            _ => Err(error),
+        }
     }
 
     pub async fn load_file_content(&self, entry: Arc<FileEntry>) -> Arc<FileEntry> {
@@ -240,20 +267,9 @@ impl FileReaderCache {
         entry
     }
 
-    async fn get_fresh_metadata(&self, file_path: &str) -> Option<Arc<FileEntry>> {
-        let metadata_result = tokio::fs::metadata(file_path).await;
-        let metadata = match metadata_result {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                // If file doesn't exist, we add to 404 cache and return an empty result, to avoid unnecessary disk reads for non-existent files in the future
-                if self.is_caching_enabled {
-                    self.cache_404.insert(file_path.to_string(), ()).await;
-                }
-                return None;
-            }
-        };
-
-        Some(Arc::new(FileEntry {
+    async fn get_fresh_metadata(&self, file_path: &str) -> io::Result<Arc<FileEntry>> {
+        let metadata = tokio::fs::metadata(file_path).await?;
+        Ok(Arc::new(FileEntry {
             meta: self.build_file_meta(file_path, &metadata, metadata.len()),
             content: ContentCache { raw: None, gzip: None },
         }))
@@ -471,6 +487,15 @@ mod tests {
 
         cache.clear_cache().await;
         assert!(!cache.get_file_metadata(path).await.meta.exists);
+    }
+
+    #[tokio::test]
+    async fn metadata_failures_are_never_cached_as_missing_files() {
+        let cache = FileReaderCache::from_settings(Some(&FileCache::new()), None, false, &Gzip::new());
+        for _ in 0..2 {
+            let error = cache.try_get_file_metadata("invalid\0path").await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[tokio::test]

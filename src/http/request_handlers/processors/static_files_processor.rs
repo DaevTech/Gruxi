@@ -104,13 +104,13 @@ impl ProcessorTrait for StaticFileProcessor {
     async fn handle_request(&self, gruxi_request: &mut GruxiRequest, site: &Site, _binding_runtime: &BindingRuntime, _processors: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
         let Some(web_root) = self.normalized_web_root.as_ref() else {
             error!("StaticFileProcessor web root is not initialized as expected for id: '{}'", self.id);
-            return Err(static_file_not_found());
+            return Err(GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::Internal)));
         };
         let web_root = web_root.get_full_path();
         let path = gruxi_request.get_path();
         let mut normalized_path = NormalizedPath::new(web_root, path, false).map_err(|_| {
             trace!("Failed or rejected to normalize request path: {}", path);
-            static_file_not_found()
+            GruxiError::new_with_kind_only(GruxiErrorKind::HttpRequestValidation(404))
         })?;
 
         let core_config = get_configuration_manager().get_core().load();
@@ -122,7 +122,7 @@ impl ProcessorTrait for StaticFileProcessor {
         }
 
         let file_reader_cache = &site.file_cache;
-        let mut file_data = file_reader_cache.get_file_metadata(normalized_path.get_full_path()).await;
+        let mut file_data = file_reader_cache.try_get_file_metadata(normalized_path.get_full_path()).await.map_err(static_file_path_error)?;
 
         if let Err(response) = trailing_slash_check(file_data.clone(), path) {
             return Ok(response);
@@ -130,8 +130,8 @@ impl ProcessorTrait for StaticFileProcessor {
 
         if !file_data.meta.exists && site.has_rewrite_function("OnlyWebRootIndexForSubdirs") {
             trace!("[OnlyWebRootIndexForSubdirs] Rewriting request path {} to root dir due to rewrite function", path);
-            normalized_path.set_path("/", true).map_err(|_| static_file_not_found())?;
-            file_data = file_reader_cache.get_file_metadata(normalized_path.get_full_path()).await;
+            normalized_path.set_path("/", true)?;
+            file_data = file_reader_cache.try_get_file_metadata(normalized_path.get_full_path()).await.map_err(static_file_path_error)?;
         }
 
         if !file_data.meta.exists {
@@ -149,7 +149,7 @@ impl ProcessorTrait for StaticFileProcessor {
                     continue;
                 }
 
-                let candidate = file_reader_cache.get_file_metadata(normalized_path.get_full_path()).await;
+                let candidate = file_reader_cache.try_get_file_metadata(normalized_path.get_full_path()).await.map_err(static_file_path_error)?;
                 if candidate.meta.exists && !candidate.meta.is_directory {
                     file_data = candidate;
                     break;
@@ -217,7 +217,7 @@ impl ProcessorTrait for StaticFileProcessor {
             ContentResult::Error => {
                 // If there was an error getting the content, we return a 404 Not Found to avoid revealing information
                 trace!("Error getting content stream for file: {}", normalized_path.get_full_path());
-                return Err(static_file_not_found());
+                return Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::NOT_FOUND.as_u16()));
             }
         };
 
@@ -275,6 +275,10 @@ impl ProcessorTrait for StaticFileProcessor {
 
 fn static_file_not_found() -> GruxiError {
     GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::FileNotFound))
+}
+
+fn static_file_path_error(error: std::io::Error) -> GruxiError {
+    GruxiError::new_with_kind_only(GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::PathError(error)))
 }
 
 fn conditional_response(request: &GruxiRequest, meta: &FileMeta) -> Option<GruxiResponse> {
