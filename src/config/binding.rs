@@ -11,6 +11,9 @@ use crate::{
     trace, error
 };
 
+pub const DEFAULT_BINDING_MAX_CONNECTIONS: u32 = 4096;
+
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[allow(unused)]
 pub struct Binding {
@@ -21,6 +24,7 @@ pub struct Binding {
     pub is_telemetry: bool,
     pub is_tls: bool,
     pub protocol: Protocol,
+    pub max_connections: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +49,7 @@ impl Binding {
             is_telemetry: false,
             is_tls: false,
             protocol: Protocol::Tcp,
+            max_connections: DEFAULT_BINDING_MAX_CONNECTIONS,
         }
     }
 
@@ -65,6 +70,10 @@ impl Binding {
         // Validate port
         if self.port == 0 {
             errors.push("Port cannot be 0".to_string());
+        }
+
+        if self.max_connections == 0 {
+            errors.push("Max connections must be at least 1".to_string());
         }
 
         // Validate common TLS port usage
@@ -115,14 +124,15 @@ impl Binding {
 
     fn save_to_db(&self, connection: &Connection) -> Result<(), sqlite::Error> {
         let mut insert_statement = connection.prepare(
-            "INSERT INTO bindings (id, ip, port, is_tls, protocol) VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET ip=excluded.ip, port=excluded.port, is_tls=excluded.is_tls, protocol=excluded.protocol",
+            "INSERT INTO bindings (id, ip, port, is_tls, protocol, max_connections) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET ip=excluded.ip, port=excluded.port, is_tls=excluded.is_tls, protocol=excluded.protocol, max_connections=excluded.max_connections",
         )?;
         insert_statement.bind((1, self.id.as_str()))?;
         insert_statement.bind((2, self.ip.as_str()))?;
         insert_statement.bind((3, self.port as i64))?;
         insert_statement.bind((4, if self.is_tls { 1 } else { 0 }))?;
         insert_statement.bind((5, if self.protocol == Protocol::Tcp { "tcp" } else { "udp" }))?;
+        insert_statement.bind((6, i64::from(self.max_connections)))?;
         insert_statement.next()?;
         Ok(())
     }
@@ -173,6 +183,7 @@ pub fn save_default_bindings() {
         is_telemetry: false,
         is_tls: false,
         protocol: Protocol::Tcp,
+        max_connections: DEFAULT_BINDING_MAX_CONNECTIONS,
     };
 
     let default_binding_tls = Binding {
@@ -183,6 +194,7 @@ pub fn save_default_bindings() {
         is_telemetry: false,
         is_tls: true,
         protocol: Protocol::Tcp,
+        max_connections: DEFAULT_BINDING_MAX_CONNECTIONS,
     };
 
     match default_binding.save() {
@@ -220,11 +232,13 @@ mod tests {
         statement.next().unwrap();
         drop(statement);
         binding.port = 8080;
+        binding.max_connections = 2500;
         binding.save_to_db(&connection).unwrap();
         let mut statement = connection
-            .prepare("SELECT b.port FROM bindings b JOIN binding_sites bs ON b.id = bs.binding_id WHERE bs.site_id = 'site-1'")
+            .prepare("SELECT b.port, b.max_connections FROM bindings b JOIN binding_sites bs ON b.id = bs.binding_id WHERE bs.site_id = 'site-1'")
             .unwrap();
         assert_eq!(statement.next().unwrap(), sqlite::State::Row);
         assert_eq!(statement.read::<i64, _>(0).unwrap(), 8080);
+        assert_eq!(statement.read::<i64, _>(1).unwrap(), 2500);
     }
 }

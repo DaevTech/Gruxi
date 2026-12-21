@@ -1,4 +1,4 @@
-use crate::{core::monitoring::get_monitoring_state, info, runtime::binding_manager::BindingRuntime, tls::http_tls::build_tls_acceptor_update};
+use crate::{info, network::connection_limit::ConnectionPermit, runtime::binding_manager::BindingRuntime, tls::http_tls::build_tls_acceptor_update};
 use std::{
     future::Future,
     io::{self, IoSlice},
@@ -42,11 +42,12 @@ const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(5);
 struct WriteTimeoutIo<S> {
     stream: S,
     stall_timer: Option<Pin<Box<Sleep>>>,
+    _permits: Option<(ConnectionPermit, ConnectionPermit)>,
 }
 
 impl<S> WriteTimeoutIo<S> {
-    fn new(stream: S) -> Self {
-        Self { stream, stall_timer: None }
+    fn new(stream: S, permits: Option<(ConnectionPermit, ConnectionPermit)>) -> Self {
+        Self { stream, stall_timer: None, _permits: permits }
     }
 
     fn track_write(&mut self, cx: &mut Context<'_>, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
@@ -225,13 +226,16 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                     match result {
                         Ok((tcp_stream, remote_socket)) => {
                             accept_backoff = INITIAL_ACCEPT_BACKOFF;
+                            let Some(permits) = local_binding_runtime.try_admit_connection() else {
+                                continue;
+                            };
                             let acceptor = tls_acceptor.borrow().acceptor.clone();
                             let local_binding_runtime = local_binding_runtime.clone();
 
                             tokio::spawn(async move {
                                 let handshake = select! {
                                     _ = local_binding_runtime.stop_binding_token.cancelled() => return,
-                                    result = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(WriteTimeoutIo::new(tcp_stream))) => result,
+                                    result = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(WriteTimeoutIo::new(tcp_stream, Some(permits)))) => result,
                                 };
                                 let tls_stream = match handshake {
                                     Ok(Ok(tls_stream)) => tls_stream,
@@ -251,18 +255,8 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                                 }
 
                                 let io = TokioIo::new(tls_stream);
-                                // Increment connections in queue when connection is ready to be served
-                                if local_binding_runtime.should_be_monitored {
-                                    get_monitoring_state().increment_connections_in_queue(&local_binding_runtime.binding.id);
-                                }
-
                                 if let Err(panic) = std::panic::AssertUnwindSafe(serve_connection(io, local_binding_runtime.clone(), remote_socket)).catch_unwind().await {
                                     handle_connection_panic(panic);
-                                }
-
-                                // Decrement when connection is fully handled
-                                if local_binding_runtime.should_be_monitored {
-                                    get_monitoring_state().decrement_connections_in_queue(&local_binding_runtime.binding.id);
                                 }
                             });
                         }
@@ -290,22 +284,15 @@ pub async fn tcp_connection_handler(binding_runtime: Arc<BindingRuntime>, listen
                     match result {
                         Ok((tcp_stream, remote_socket)) => {
                             accept_backoff = INITIAL_ACCEPT_BACKOFF;
-                            let io = TokioIo::new(WriteTimeoutIo::new(tcp_stream));
+                            let Some(permits) = local_binding_runtime.try_admit_connection() else {
+                                continue;
+                            };
+                            let io = TokioIo::new(WriteTimeoutIo::new(tcp_stream, Some(permits)));
                             let local_binding_runtime = local_binding_runtime.clone();
 
                             tokio::spawn(async move {
-                                // Increment connections in queue when connection is ready to be served
-                                if local_binding_runtime.should_be_monitored {
-                                    get_monitoring_state().increment_connections_in_queue(&local_binding_runtime.binding.id);
-                                }
-
                                 if let Err(panic) = std::panic::AssertUnwindSafe(serve_connection(io, local_binding_runtime.clone(), remote_socket)).catch_unwind().await {
                                     handle_connection_panic(panic);
-                                }
-
-                                // Decrement when connection is fully handled
-                                if local_binding_runtime.should_be_monitored {
-                                    get_monitoring_state().decrement_connections_in_queue(&local_binding_runtime.binding.id);
                                 }
                             });
                         }
@@ -437,6 +424,7 @@ mod tests {
             ip: addr.ip().to_string(),
             port: addr.port(),
             is_tls: true,
+            max_connections: 1,
             ..Binding::new()
         };
         let runtime = Arc::new(BindingRuntime::new(binding));
@@ -445,11 +433,38 @@ mod tests {
         let mut buffer = [0];
 
         assert!(timeout(Duration::from_millis(100), client.read(&mut buffer)).await.is_err());
+        assert!(runtime.try_admit_connection().is_none());
         let bytes_read = timeout(TLS_HANDSHAKE_TIMEOUT + Duration::from_secs(5), client.read(&mut buffer)).await.unwrap().unwrap();
         assert_eq!(bytes_read, 0);
+        assert!(runtime.try_admit_connection().is_some());
 
         runtime.stop_binding_token.cancel();
         timeout(Duration::from_secs(1), listener_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upgraded_transport_holds_its_connection_permits_until_drop() {
+        let runtime = BindingRuntime::new(Binding { max_connections: 1, ..Binding::new() });
+        let permits = runtime.try_admit_connection().unwrap();
+        let (mut client, server) = tokio::io::duplex(512);
+        let (send_upgrade, mut upgrades) = tokio::sync::mpsc::channel(1);
+        let service = service_fn(move |mut request: Request<Incoming>| {
+            let send_upgrade = send_upgrade.clone();
+            async move {
+                send_upgrade.send(hyper::upgrade::on(&mut request)).await.unwrap();
+                let mut response = GruxiResponse::new_empty_with_status(101);
+                response.headers_mut().insert(hyper::header::CONNECTION, http::HeaderValue::from_static("upgrade"));
+                response.headers_mut().insert(hyper::header::UPGRADE, http::HeaderValue::from_static("websocket"));
+                Ok::<_, std::convert::Infallible>(response.into_hyper())
+            }
+        });
+        let mut connection = std::pin::pin!(runtime.http_builder.serve_connection_with_upgrades(TokioIo::new(WriteTimeoutIo::new(server, Some(permits))), service));
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+        timeout(Duration::from_secs(2), &mut connection).await.unwrap().unwrap();
+        let transport = upgrades.recv().await.unwrap().await.unwrap();
+        assert!(runtime.try_admit_connection().is_none());
+        drop(transport);
+        assert!(runtime.try_admit_connection().is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -464,7 +479,7 @@ mod tests {
         let mut client = BufReader::new(client);
         let task = tokio::spawn(async move {
             let service = service_fn(|_: Request<Incoming>| async { Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(&[b'x'; 1024])))) });
-            runtime.http_builder.serve_connection_with_upgrades(TokioIo::new(WriteTimeoutIo::new(server)), service).await
+            runtime.http_builder.serve_connection_with_upgrades(TokioIo::new(WriteTimeoutIo::new(server, None)), service).await
         });
 
         let started = Instant::now();
@@ -499,7 +514,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn blocked_downstream_write_times_out() {
         let (_client, server) = tokio::io::duplex(1);
-        let mut server = WriteTimeoutIo::new(server);
+        let mut server = WriteTimeoutIo::new(server, None);
         server.write_all(b"x").await.unwrap();
 
         let mut write = std::pin::pin!(server.write_all(b"y"));

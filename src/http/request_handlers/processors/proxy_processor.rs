@@ -1,5 +1,8 @@
 use crate::error;
 use crate::http::client::http_client::get_http_client;
+use crate::http::request_response::{body_error::box_err, idle_body::IdleBody, request_upload::UploadState};
+use std::sync::Arc;
+use http_body_util::BodyExt;
 use crate::http::request_handlers::processors::processor_manager::ProcessorManager;
 use crate::logging::logging_util::log_upstream_failure;
 use crate::runtime::binding_manager::BindingRuntime;
@@ -28,6 +31,18 @@ use std::io::ErrorKind;
 use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
+
+const UPSTREAM_BODY_IDLE: Duration = Duration::from_secs(30);
+
+fn streaming_proxy_response(response: Response<hyper::body::Incoming>, upload: Option<Arc<UploadState>>) -> GruxiResponse {
+    GruxiResponse::from_streaming(response.map(|body| {
+        let body = IdleBody::new(body, UPSTREAM_BODY_IDLE);
+        match upload {
+            Some(upload) => body.cancel_on(async move { box_err(upload.wait_failed().await) }).boxed(),
+            None => body.boxed(),
+        }
+    }))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProxyProcessorRewrite {
@@ -252,7 +267,7 @@ impl ProcessorTrait for ProxyProcessor {
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
-    async fn handle_request(&self, gruxi_request: &mut GruxiRequest, _site: &Site, _binding_runtime: &BindingRuntime, processors: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
+    async fn handle_request(&self, gruxi_request: &mut GruxiRequest, _site: &Site, binding_runtime: &BindingRuntime, processors: &ProcessorManager) -> Result<GruxiResponse, GruxiError> {
         trace!("Proxy processor {} handling request", self.id);
 
         let server_to_handle_request_option = processors.load_balancer_registry.get_next_server(self.id.as_str()).await;
@@ -302,6 +317,8 @@ impl ProcessorTrait for ProxyProcessor {
             }
         };
 
+        let upload = gruxi_request.forwarded_upload();
+
         // Update the URI to point to the upstream server (with full URL including scheme/host/port)
         *proxy_request.uri_mut() = upstream_uri;
         // Set the default HTTP version to 1.1 for the upstream request, we can consider making this configurable in the future if needed
@@ -338,7 +355,22 @@ impl ProcessorTrait for ProxyProcessor {
 
         let is_head = proxy_request.method() == http::Method::HEAD;
         let timeout_duration = Duration::from_secs(self.timeout_seconds as u64);
-        match timeout(timeout_duration, client.request(proxy_request)).await {
+        let response = timeout(timeout_duration, client.request(proxy_request));
+        let result = if let Some(upload) = &upload {
+            tokio::select! {
+                biased;
+                error = upload.wait_failed() => return Err(error.into()),
+                result = response => {
+                    if let Some(error) = upload.error() {
+                        return Err(error.into());
+                    }
+                    result
+                }
+            }
+        } else {
+            response.await
+        };
+        match result {
             Ok(Ok(mut resp)) => {
                 // Check if this is a protocol upgrade
                 let mut is_websocket_upgrade = false;
@@ -352,14 +384,23 @@ impl ProcessorTrait for ProxyProcessor {
                         (Some(client_upgrade), Some(upstream_upgrade)) => {
                             let request_path = gruxi_request.get_path().to_owned();
                             // Spawn task to bridge the connections
+                            let stop = binding_runtime.stop_binding_token.clone();
                             tokio::spawn(async move {
-                                match tokio::try_join!(client_upgrade, upstream_upgrade) {
+                                let upgrades = tokio::select! {
+                                    _ = stop.cancelled() => return,
+                                    result = async { tokio::try_join!(client_upgrade, upstream_upgrade) } => result,
+                                };
+                                match upgrades {
                                     Ok((client, upstream)) => {
                                         trace!("WebSocket upgrade successful, bridging connections");
                                         // Wrap the upgraded connections with TokioIo to make them compatible with tokio::io
                                         let mut client = TokioIo::new(client);
                                         let mut upstream = TokioIo::new(upstream);
-                                        match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+                                        let result = tokio::select! {
+                                            _ = stop.cancelled() => return,
+                                            result = tokio::io::copy_bidirectional(&mut client, &mut upstream) => result,
+                                        };
+                                        match result {
                                             Ok((from_client, from_server)) => {
                                                 trace!("WebSocket closed. Client→Server: {} bytes, Server→Client: {} bytes", from_client, from_server);
                                             }
@@ -393,7 +434,11 @@ impl ProcessorTrait for ProxyProcessor {
                 Self::clean_hop_by_hop_headers_in_response(&mut resp, is_websocket_upgrade, is_head);
 
                 // Wrap response in GruxiResponse
-                let gruxi_response = GruxiResponse::from_hyper(resp);
+                let gruxi_response = if is_websocket_upgrade {
+                    GruxiResponse::from_hyper(resp)
+                } else {
+                    streaming_proxy_response(resp, upload)
+                };
 
                 Ok(gruxi_response)
             }
@@ -437,6 +482,41 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_proxy_body_releases_the_upstream_exchange_after_headers() {
+        use http_body_util::StreamBody;
+        use hyper::body::Frame;
+        use std::sync::Mutex;
+        use tokio::sync::mpsc;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let (client, origin) = tokio::io::duplex(512);
+        let (frames, source) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(1);
+        frames.send(Ok(Frame::data(Bytes::from_static(b"first")))).await.unwrap();
+        let source = Mutex::new(Some(source));
+        let service = service_fn(move |_| {
+            let body = StreamBody::new(ReceiverStream::new(source.lock().unwrap().take().unwrap()));
+            async move { Ok::<_, Infallible>(Response::new(body)) }
+        });
+        let origin = tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(origin), service));
+        let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client)).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let request = hyper::Request::builder().uri("/").header("host", "localhost").body(Empty::<Bytes>::new()).unwrap();
+        let upstream = client.send_request(request).await.unwrap();
+        let response = streaming_proxy_response(upstream, None);
+        assert_eq!(response.get_status(), 200);
+        let mut body = response.into_hyper().into_body();
+        assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), "first");
+
+        let start = tokio::time::Instant::now();
+        let failure = body.frame().await.unwrap().unwrap_err();
+        assert_eq!(failure.downcast_ref::<std::io::Error>().unwrap().kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() >= UPSTREAM_BODY_IDLE);
+        timeout(Duration::from_secs(1), frames.closed()).await.unwrap();
+        let _ = timeout(Duration::from_secs(1), connection).await.unwrap().unwrap();
+        let _ = timeout(Duration::from_secs(1), origin).await.unwrap().unwrap();
+    }
 
     #[test]
     fn head_retains_upstream_content_length() {

@@ -51,6 +51,11 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
     }
 
     let mut response = handle_site_request(&mut gruxi_request, &binding_runtime, &site_runtime).await;
+    if matches!(gruxi_request.get_http_version(), "HTTP/1.0" | "HTTP/1.1")
+        && (gruxi_request.body_failed() || response.get_status() == 413)
+    {
+        response.headers_mut().insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+    }
     if gruxi_request.get_http_method() == "HEAD" {
         response.omit_head_body();
     }
@@ -112,6 +117,7 @@ async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: 
             Err(e) => {
                 // If the error is NoRouteMatched, we continue to normal processing
                 match e.kind {
+                    GruxiErrorKind::HttpRequestValidation(status) => return GruxiResponse::new_empty_with_status(status),
                     GruxiErrorKind::AdminApi(AdminApiError::NoRouteMatched) => {
                         trace!("No matching admin API route found, continuing to normal request handling");
                     }

@@ -23,7 +23,7 @@ pub(super) async fn read_site(request: &mut GruxiRequest) -> Result<Site, GruxiR
     if request.get_path() != "/api/sites" {
         return Err(json_error(StatusCode::NOT_FOUND, "Site not found"));
     }
-    let body = request.get_body_bytes().await;
+    let body = request.get_body_bytes().await.map_err(|error| error.response())?;
     let mut site: Site = serde_json::from_slice(&body).map_err(|_| json_error(StatusCode::BAD_REQUEST, "Invalid JSON"))?;
     site.sanitize();
     site.validate().map_err(|errors| json_error(StatusCode::BAD_REQUEST, &errors.join(", ")))?;

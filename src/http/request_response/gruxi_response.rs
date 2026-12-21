@@ -74,6 +74,11 @@ impl GruxiResponse {
         Self { parts, body, data }
     }
 
+    pub(crate) fn from_streaming(response: Response<BoxBody<Bytes, BodyError>>) -> Self {
+        let (parts, body) = response.into_parts();
+        Self { parts, body: GruxiBody::StreamingBoxed(body), data: GruxiResponseData { resource_id: None } }
+    }
+
     // Created new streaming response from hyper Response<Incoming>
     pub async fn from_hyper_bytes(hyper_response: Response<BoxBody<hyper::body::Bytes, hyper::Error>>) -> Self {
         let (parts, body) = hyper_response.into_parts();

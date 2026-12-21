@@ -1,3 +1,5 @@
+use crate::http::request_response::request_upload::RequestBodyError;
+
 #[derive(Debug)]
 pub enum GruxiErrorKind {
     ProxyProcessor(ProxyProcessorError),
@@ -69,6 +71,7 @@ pub enum PHPProcessorError {
 
 #[derive(Debug)]
 pub enum FastCgiError {
+    RequestBody(RequestBodyError),
     Initialization,
     Connection(std::io::Error),
     Communication(std::io::Error),

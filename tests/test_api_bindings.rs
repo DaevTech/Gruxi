@@ -123,12 +123,14 @@ async fn update_binding_persists_changes() {
 
     let mut updated = created.payload.clone();
     updated["port"] = json!(common::api_fixtures::free_port());
+    updated["max_connections"] = json!(1024);
     let response = client.put(BINDINGS, Some(&updated)).await;
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(response.json, updated);
 
     let fetched = client.get(created.path()).await;
     assert_eq!(fetched.json["port"], updated["port"]);
+    assert_eq!(fetched.json["max_connections"], updated["max_connections"]);
 }
 
 #[tokio::test]

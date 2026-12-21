@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
-use crate::core::monitoring::get_monitoring_state;
+use crate::core::monitoring::{connection_snapshot, get_monitoring_state};
+use opentelemetry::KeyValue;
 use opentelemetry::metrics::{AsyncInstrument, MeterProvider};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use prometheus::{Encoder, TextEncoder};
@@ -45,10 +46,36 @@ impl MetricsExporter {
 
         let _active_connections = meter
             .u64_observable_gauge("gruxi_active_connections")
-            .with_description("Number of currently active connections")
+            .with_description("Number of admitted client connections across all bindings")
             .with_callback(|observer: &dyn AsyncInstrument<u64>| {
                 let monitoring = get_monitoring_state();
                 observer.observe(monitoring.get_active_connections() as u64, &[]);
+            })
+            .build();
+
+        let _max_connections = meter
+            .u64_observable_gauge("gruxi_max_connections")
+            .with_description("Configured global client connection limit")
+            .with_callback(|observer| observer.observe(u64::from(connection_snapshot().global.limit), &[]))
+            .build();
+
+        let _binding_active_connections = meter
+            .u64_observable_gauge("gruxi_binding_active_connections")
+            .with_description("Number of admitted client connections per public binding")
+            .with_callback(|observer| {
+                for (id, usage) in connection_snapshot().bindings {
+                    observer.observe(u64::from(usage.active), &[KeyValue::new("binding_id", id)]);
+                }
+            })
+            .build();
+
+        let _binding_max_connections = meter
+            .u64_observable_gauge("gruxi_binding_max_connections")
+            .with_description("Configured client connection limit per public binding")
+            .with_callback(|observer| {
+                for (id, usage) in connection_snapshot().bindings {
+                    observer.observe(u64::from(usage.limit), &[KeyValue::new("binding_id", id)]);
+                }
             })
             .build();
 

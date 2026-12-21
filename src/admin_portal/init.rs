@@ -1,4 +1,4 @@
-use crate::config::binding::Protocol;
+use crate::config::binding::{DEFAULT_BINDING_MAX_CONNECTIONS, Protocol};
 use crate::config::header::{HeaderConfig, HeaderKV};
 use crate::config::{access_log::AccessLogConfig, file_cache::FileCache, http_caching::HttpCaching};
 use crate::error;
@@ -60,6 +60,7 @@ pub fn get_admin_portal_binding() -> Binding {
         is_telemetry: false,
         is_tls: true,
         protocol: Protocol::Tcp,
+        max_connections: DEFAULT_BINDING_MAX_CONNECTIONS,
     }
 }
 

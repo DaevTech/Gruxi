@@ -9,6 +9,7 @@ use http_body_util::combinators::BoxBody;
 use hyper::body::Bytes;
 
 use crate::http::request_handlers::processors::proxy_helpers::no_verifier::NoVerifier;
+use crate::http::request_response::body_error::BodyError;
 use crate::tls::tls_config::tls_config;
 
 pub struct HttpClient {
@@ -20,7 +21,7 @@ pub struct HttpClient {
 
 // Request body type used by Gruxi's outbound HTTP client.
 // Note: responses are still Response<hyper::body::Incoming>.
-type GruxiRequestBody = BoxBody<Bytes, hyper::Error>;
+type GruxiRequestBody = BoxBody<Bytes, BodyError>;
 type UpstreamClient = Client<HttpsConnector<HttpConnector>, GruxiRequestBody>;
 
 impl Default for HttpClient {

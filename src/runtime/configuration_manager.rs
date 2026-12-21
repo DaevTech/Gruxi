@@ -5,6 +5,7 @@ use arc_swap::ArcSwap;
 use crate::config::{binding::Binding, core::Core};
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::GruxiErrorKind;
+use crate::http::request_response::request_upload::set_body_buffer_budget;
 use crate::runtime::binding_manager::{BindingManager, get_binding_manager};
 use crate::runtime::site_manager::{SiteManager, get_site_manager};
 use crate::telemetry::init::get_telemetry_binding;
@@ -26,6 +27,7 @@ impl ConfigurationManager {
 
     pub fn init(&self) -> Result<(), GruxiError> {
         let new_core = Arc::new(Core::load()?);
+        set_body_buffer_budget(new_core.server_settings.global_request_body_buffer_size);
         self.core.store(new_core);
         Ok(())
     }
@@ -63,6 +65,11 @@ impl ConfigurationManager {
     }
 
     pub(crate) fn apply_core_diff(&self, old_core: &Core, new_core: &Core, sites: &SiteManager, bindings: &Mutex<BindingManager>, telemetry_binding: Binding) -> Result<(), GruxiError> {
+        if old_core.server_settings.max_connections != new_core.server_settings.max_connections {
+            bindings.lock()
+                .map_err(|_| GruxiError::new_with_kind_only(GruxiErrorKind::Internal("Binding manager lock poisoned")))?
+                .set_global_connection_limit(new_core.server_settings.max_connections);
+        }
         if old_core.tls_settings != new_core.tls_settings {
             sites.notify_bindings_changed();
         }

@@ -300,11 +300,13 @@ impl FastCgi {
     }
 
     pub async fn process_fastcgi_request(gruxi_request: &mut GruxiRequest, timeout: Duration) -> Result<GruxiResponse, FastCgiError> {
+        // Collect before acquiring an upstream permit or starting its deadline.
+        let body = gruxi_request.get_body_bytes().await.map_err(FastCgiError::RequestBody)?;
         let deadline = Instant::now() + timeout;
-        timeout_at(deadline, Self::exchange(gruxi_request, deadline)).await.map_err(|_| FastCgiError::Timeout)?
+        timeout_at(deadline, Self::exchange(gruxi_request, body, deadline)).await.map_err(|_| FastCgiError::Timeout)?
     }
 
-    async fn exchange(gruxi_request: &mut GruxiRequest, deadline: Instant) -> Result<GruxiResponse, FastCgiError> {
+    async fn exchange(gruxi_request: &mut GruxiRequest, body: hyper::body::Bytes, deadline: Instant) -> Result<GruxiResponse, FastCgiError> {
         let PhpProcessorFastCgi(data) = gruxi_request.get_processor_data().ok_or(FastCgiError::Initialization)?;
         let endpoint = data.connect_ip_and_port.clone();
         let permit = match gruxi_request.get_connection_semaphore() {
@@ -313,8 +315,6 @@ impl FastCgi {
         };
         let has_worker_limit = permit.is_some();
 
-        // Collect once so CONTENT_LENGTH matches the bytes sent for chunked and HTTP/2 requests.
-        let body = gruxi_request.get_body_bytes().await;
         let params = Self::generate_fast_cgi_params(gruxi_request, body.len()).map_err(|_| FastCgiError::Initialization)?;
         let mut stream = match FastCgiPool::checkout(&endpoint) {
             Some(stream) => stream,
@@ -617,7 +617,7 @@ mod tests {
 
         gruxi_request.set_processor_data(GruxiRequestProcessorData::PhpProcessorFastCgi(processor_data));
 
-        let body_bytes = gruxi_request.get_body_bytes().await;
+        let body_bytes = gruxi_request.get_body_bytes().await.unwrap();
         let params_result = FastCgi::generate_fast_cgi_params(&mut gruxi_request, body_bytes.len());
 
         assert!(params_result.is_ok());

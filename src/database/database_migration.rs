@@ -21,6 +21,7 @@ const MIGRATIONS: &[Migration] = &[
     (15, 16, migrate_db_15_to_16),
     (16, 17, migrate_db_16_to_17),
     (17, 18, migrate_db_17_to_18),
+    (18, 19, migrate_db_18_to_19),
 ];
 
 pub fn migrate_database() -> i32 {
@@ -221,6 +222,11 @@ fn migrate_db_17_to_18(connection: &Connection) -> Result<(), sqlite::Error> {
     drop(statement);
     connection.execute("DELETE FROM server_settings WHERE setting_key = 'tls_account_email'")
 }
+
+fn migrate_db_18_to_19(connection: &Connection) -> Result<(), sqlite::Error> {
+    connection.execute("ALTER TABLE bindings ADD COLUMN max_connections INTEGER NOT NULL DEFAULT 4096 CHECK(max_connections BETWEEN 1 AND 4294967295);")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,11 +267,13 @@ mod tests {
             .unwrap();
         connection.execute("INSERT INTO sites (id, tls_cert_path, tls_key_path) VALUES ('site-1', './certs/site.pem', 'certs/key.pem');").unwrap();
 
-        assert_eq!(apply_migrations(&connection, 2), 18);
+        connection.execute("INSERT INTO bindings (id) VALUES ('binding-1');").unwrap();
+
+        assert_eq!(apply_migrations(&connection, 2), 19);
 
         let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
         assert_eq!(version.next().unwrap(), sqlite::State::Row);
-        assert_eq!(version.read::<String, _>(0).unwrap(), "18");
+        assert_eq!(version.read::<String, _>(0).unwrap(), "19");
         let mut settings = connection.prepare("SELECT setting_key, setting_value FROM server_settings").unwrap();
         assert_eq!(settings.next().unwrap(), sqlite::State::Row);
         assert_eq!(settings.read::<String, _>(0).unwrap(), "max_body_size");
@@ -278,7 +286,10 @@ mod tests {
         assert_eq!(site.read::<i64, _>(2).unwrap(), 443);
         for index in 3..=5 { assert_eq!(site.read::<i64, _>(index).unwrap(), 1); }
         assert!(connection.prepare("SELECT server_software_spoof FROM php_processors").is_ok());
-        assert!(connection.prepare("SELECT protocol FROM bindings").is_ok());
+        let mut binding = connection.prepare("SELECT protocol, max_connections FROM bindings WHERE id = 'binding-1'").unwrap();
+        assert_eq!(binding.next().unwrap(), sqlite::State::Row);
+        assert_eq!(binding.read::<String, _>(0).unwrap(), "tcp");
+        assert_eq!(binding.read::<i64, _>(1).unwrap(), 4096);
         assert!(connection.prepare("SELECT is_admin FROM bindings").is_err());
         assert!(connection.prepare("SELECT is_telemetry FROM bindings").is_err());
         assert!(connection.prepare("SELECT request_timeout FROM php_cgi_handlers").is_err());
@@ -288,7 +299,7 @@ mod tests {
     fn migrations_leave_unmatched_versions_unchanged() {
         let connection = sqlite::open(":memory:").unwrap();
         assert_eq!(apply_migrations(&connection, 1), 1);
-        assert_eq!(apply_migrations(&connection, 18), 18);
+        assert_eq!(apply_migrations(&connection, 19), 19);
     }
 
     #[test]

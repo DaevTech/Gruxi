@@ -7,7 +7,7 @@ use crate::runtime::configuration_manager::get_configuration_manager;
 use hyper::StatusCode;
 
 pub async fn handle(request: &mut GruxiRequest) -> Result<GruxiResponse, GruxiError> {
-    let body = request.get_body_bytes().await;
+    let body = request.get_body_bytes().await?;
     let mut core: Core = match parse_body(&body) {
         Ok(core) => core,
         Err(response) => return Ok(response),

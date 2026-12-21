@@ -10,7 +10,7 @@ pub(super) async fn read_managed_system(request: &mut GruxiRequest) -> Result<Ph
     if request.get_path() != "/api/managed-systems" {
         return Err(json_error(StatusCode::NOT_FOUND, "Managed system not found"));
     }
-    let body = request.get_body_bytes().await;
+    let body = request.get_body_bytes().await.map_err(|error| error.response())?;
     let mut system: PhpCgi = serde_json::from_slice(&body).map_err(|_| json_error(StatusCode::BAD_REQUEST, "Invalid JSON"))?;
     system.sanitize();
     system.validate().map_err(|errors| json_error(StatusCode::BAD_REQUEST, &errors.join(", ")))?;

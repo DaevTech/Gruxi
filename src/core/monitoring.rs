@@ -1,7 +1,8 @@
 use crate::admin_portal::init::ADMIN_PORTAL_SITE_ID;
-use crate::config::binding::Protocol::{self};
+use crate::config::binding::{DEFAULT_BINDING_MAX_CONNECTIONS, Protocol};
 use crate::config::site::Site;
-use crate::runtime::binding_manager::{BindingRuntime, get_binding_manager};
+use crate::network::connection_limit::ConnectionUsage;
+use crate::runtime::binding_manager::{BindingManager, BindingRuntime, get_binding_manager};
 use crate::runtime::site_manager::get_site_manager;
 use crate::telemetry::init::TELEMETRY_SITE_ID;
 use crate::tls::shared_acme_manager::{MISSING_VALIDATION_BINDING, acme_error, is_validation_binding};
@@ -21,7 +22,6 @@ pub struct MonitoringState {
     requests_served: AtomicUsize,
     requests_served_last: AtomicUsize,
     requests_served_per_sec: AtomicUsize,
-    active_connections: AtomicUsize,
     server_start_time: SystemTime,
     // Binding and sites states
     binding_states: DashMap<String, BindingState>,
@@ -40,7 +40,7 @@ pub struct BindingState {
     ip: String,
     port: u16,
     protocol: &'static str,
-    active_connections: AtomicUsize,
+    max_connections: u32,
     requests_served: AtomicUsize,
     requests_served_last: AtomicUsize,
     requests_served_per_sec: AtomicUsize,
@@ -53,7 +53,7 @@ impl Default for BindingState {
             ip: String::new(),
             port: 0,
             protocol: "tcp",
-            active_connections: AtomicUsize::new(0),
+            max_connections: DEFAULT_BINDING_MAX_CONNECTIONS,
             requests_served: AtomicUsize::new(0),
             requests_served_last: AtomicUsize::new(0),
             requests_served_per_sec: AtomicUsize::new(0),
@@ -133,7 +133,6 @@ impl MonitoringState {
             requests_served: AtomicUsize::new(0),         // Updated from http server
             requests_served_last: AtomicUsize::new(0),    // Updated from monitoring thread
             requests_served_per_sec: AtomicUsize::new(0), // Calculated in monitoring thread
-            active_connections: AtomicUsize::new(0),      // Updated from http server
             server_start_time: SystemTime::now(),         // Server start time is set when the monitoring state is initialized
             binding_states: DashMap::new(),
             site_states: DashMap::new(),
@@ -181,6 +180,7 @@ impl MonitoringState {
             if let Some(mut binding_state) = self.binding_states.get_mut(&binding.id) {
                 binding_state.ip = binding.ip.clone();
                 binding_state.port = binding.port;
+                binding_state.max_connections = binding.max_connections;
                 binding_state.protocol = if binding.protocol == Protocol::Tcp { "tcp" } else { "udp" };
             }
         }
@@ -368,22 +368,8 @@ impl MonitoringState {
         self.requests_served.load(Ordering::Relaxed)
     }
 
-    pub fn increment_connections_in_queue(&self, binding_id: &str) {
-        self.active_connections.fetch_add(1, Ordering::Relaxed);
-        if let Some(binding_state) = self.binding_states.get(binding_id) {
-            binding_state.active_connections.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub fn decrement_connections_in_queue(&self, binding_id: &str) {
-        self.active_connections.fetch_sub(1, Ordering::Relaxed);
-        if let Some(binding_state) = self.binding_states.get(binding_id) {
-            binding_state.active_connections.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
     pub fn get_active_connections(&self) -> usize {
-        self.active_connections.load(Ordering::Relaxed)
+        get_binding_manager().lock().unwrap_or_else(|error| error.into_inner()).global_connection_usage().active as usize
     }
 
     pub fn get_requests_per_sec(&self) -> usize {
@@ -395,11 +381,10 @@ impl MonitoringState {
     }
 
     pub async fn get_json(&self) -> serde_json::Value {
-        let monitoring_state = get_monitoring_state();
+        self.json_with_connection_usage(connection_snapshot())
+    }
 
-        // Get the active connections minus one to account for the current monitoring request
-        let active_connections = monitoring_state.active_connections.load(Ordering::Relaxed);
-
+    fn json_with_connection_usage(&self, connections: ConnectionSnapshot) -> serde_json::Value {
         let site_states: serde_json::Map<String, serde_json::Value> = self
             .site_states
             .iter()
@@ -432,12 +417,15 @@ impl MonitoringState {
             .iter()
             .map(|entry| {
                 let state = entry.value();
+                let usage = connections.bindings.get(entry.key()).copied().unwrap_or(ConnectionUsage { active: 0, limit: state.max_connections });
                 (
                     entry.key().clone(),
                     serde_json::json!({
                         "ip": state.ip,
                         "port": state.port,
                         "protocol": state.protocol,
+                        "active_connections": usage.active,
+                        "max_connections": usage.limit,
                         "requests_served": state.requests_served.load(Ordering::Relaxed),
                         "requests_per_sec": state.requests_served_per_sec.load(Ordering::Relaxed),
                         "uptime_seconds": state.start_time.elapsed().unwrap_or_default().as_secs(),
@@ -447,18 +435,43 @@ impl MonitoringState {
             .collect();
 
         serde_json::json!({
-            "requests_served": monitoring_state.get_requests_served(),
-            "requests_per_sec": monitoring_state.requests_served_per_sec.load(Ordering::Relaxed),
-            "active_connections": active_connections,
-            "uptime_seconds": monitoring_state.server_start_time.elapsed().unwrap_or_default().as_secs(),
+            "requests_served": self.get_requests_served(),
+            "requests_per_sec": self.requests_served_per_sec.load(Ordering::Relaxed),
+            "active_connections": connections.global.active,
+            "max_connections": connections.global.limit,
+            "uptime_seconds": self.server_start_time.elapsed().unwrap_or_default().as_secs(),
             "site_states": site_states,
             "binding_states": binding_states,
-            "memory_usage": monitoring_state.memory_usage.load(Ordering::Relaxed),
-            "total_memory": monitoring_state.total_memory,
-            "cpu_usage": monitoring_state.cpu_usage.load(Ordering::Relaxed),
-            "self_used_memory": monitoring_state.self_used_memory.load(Ordering::Relaxed),
+            "memory_usage": self.memory_usage.load(Ordering::Relaxed),
+            "total_memory": self.total_memory,
+            "cpu_usage": self.cpu_usage.load(Ordering::Relaxed),
+            "self_used_memory": self.self_used_memory.load(Ordering::Relaxed),
         })
     }
+}
+
+pub(crate) struct ConnectionSnapshot {
+    pub global: ConnectionUsage,
+    pub bindings: HashMap<String, ConnectionUsage>,
+}
+
+impl ConnectionSnapshot {
+    fn from_binding_manager(manager: &BindingManager) -> Self {
+        Self {
+            global: manager.global_connection_usage(),
+            bindings: manager
+                .get_binding_runtimes()
+                .iter()
+                .filter(|runtime| runtime.should_be_monitored)
+                .map(|runtime| (runtime.binding.id.clone(), runtime.connection_usage()))
+                .collect(),
+        }
+    }
+}
+
+pub(crate) fn connection_snapshot() -> ConnectionSnapshot {
+    let manager = get_binding_manager().lock().unwrap_or_else(|error| error.into_inner());
+    ConnectionSnapshot::from_binding_manager(&manager)
 }
 
 fn site_tls_health(site: &Site, bindings: &[(u16, Option<&Arc<BindingRuntime>>)], has_validation_binding: bool) -> Option<SiteTlsHealth> {
@@ -537,6 +550,45 @@ pub fn get_monitoring_state() -> &'static MonitoringState {
 mod tests {
     use super::*;
     use crate::config::binding::Binding;
+
+    #[tokio::test]
+    async fn monitoring_reports_live_connection_usage_and_limits() {
+        let mut manager = BindingManager::new();
+        manager.set_global_connection_limit(4);
+        let mut binding = Binding { ip: "127.0.0.1".into(), port: 0, max_connections: 3, ..Binding::new() };
+        let admin = Binding { ip: "127.0.0.1".into(), port: 0, is_admin: true, ..Binding::new() };
+        manager.add_binding(binding.clone()).unwrap();
+        manager.add_binding(admin.clone()).unwrap();
+
+        let state = MonitoringState::new();
+        // Metadata may still have the previous limit after a live update.
+        state.binding_states.insert(binding.id.clone(), BindingState { max_connections: 3, ..BindingState::default() });
+        state.binding_states.insert("offline".into(), BindingState { max_connections: 6, ..BindingState::default() });
+        let public_runtime = manager.get_binding_runtimes()[0].clone();
+        let first = public_runtime.try_admit_connection().unwrap();
+        let second = public_runtime.try_admit_connection().unwrap();
+        let admin_connection = manager.get_binding_runtimes()[1].try_admit_connection().unwrap();
+        binding.max_connections = 1;
+        manager.add_binding(binding.clone()).unwrap();
+        manager.set_global_connection_limit(2);
+
+        let json = state.json_with_connection_usage(ConnectionSnapshot::from_binding_manager(&manager));
+        assert_eq!(json["active_connections"], 3);
+        assert_eq!(json["max_connections"], 2);
+        let bindings = &json["binding_states"];
+        assert_eq!(bindings[&binding.id]["active_connections"], 2);
+        assert_eq!(bindings[&binding.id]["max_connections"], 1);
+        assert_eq!(bindings["offline"]["active_connections"], 0);
+        assert_eq!(bindings["offline"]["max_connections"], 6);
+        assert!(bindings.get(&admin.id).is_none());
+
+        drop((first, second, admin_connection));
+        let json = state.json_with_connection_usage(ConnectionSnapshot::from_binding_manager(&manager));
+        assert_eq!(json["active_connections"], 0);
+        assert_eq!(json["binding_states"][&binding.id]["active_connections"], 0);
+        manager.remove_binding(&binding.id);
+        manager.remove_binding(&admin.id);
+    }
 
     #[test]
     fn tls_health_reports_missing_bindings_and_listener_errors() {

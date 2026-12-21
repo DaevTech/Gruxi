@@ -12,6 +12,8 @@ services:
       - ./logs:/app/logs
       - ./certs:/app/certs
 #      - ./www-default:/app/www-default
+    ulimits:
+      nofile: 32768
     restart: unless-stopped
     depends_on:
       - php-fpm

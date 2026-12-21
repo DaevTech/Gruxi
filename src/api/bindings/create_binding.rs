@@ -8,7 +8,7 @@ use crate::runtime::site_manager::get_site_manager;
 use hyper::StatusCode;
 
 pub async fn handle(gruxi_request: &mut GruxiRequest) -> Result<GruxiResponse, GruxiError> {
-    let body = gruxi_request.get_body_bytes().await;
+    let body = gruxi_request.get_body_bytes().await?;
 
     // Map from json to Binding
     let binding: Result<Binding, _> = serde_json::from_slice(&body);

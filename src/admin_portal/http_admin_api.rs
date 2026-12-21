@@ -92,7 +92,7 @@ pub async fn handle_login_request(gruxi_request: &mut GruxiRequest, _admin_site:
     }
 
     // Read the request body
-    let body_bytes = gruxi_request.get_body_bytes().await;
+    let body_bytes = gruxi_request.get_body_bytes().await?;
 
     // Parse JSON body
     let login_request: LoginRequest = match serde_json::from_slice(&body_bytes) {
@@ -630,7 +630,7 @@ pub async fn admin_post_operation_mode_endpoint(gruxi_request: &mut GruxiRequest
         response.headers_mut().insert("Content-Type", JSON_HEADER_VALUE);
         return Ok(response);
     }
-    let body_bytes = gruxi_request.get_body_bytes().await;
+    let body_bytes = gruxi_request.get_body_bytes().await?;
 
     // Parse JSON body
     let mode_request: OperationModeRequest = match serde_json::from_slice(&body_bytes) {
@@ -739,7 +739,7 @@ pub async fn handle_password_change(gruxi_request: &mut GruxiRequest, _admin_sit
         return Ok(response);
     }
 
-    let body_bytes = gruxi_request.get_body_bytes().await;
+    let body_bytes = gruxi_request.get_body_bytes().await?;
     let pwd_request: PasswordChangeRequest = match serde_json::from_slice(&body_bytes) {
         Ok(req) => req,
         Err(e) => {

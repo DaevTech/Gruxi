@@ -171,6 +171,8 @@ impl RequestHandler {
                     // Static file errors that we want to convey directly
                     GruxiErrorKind::StaticFileProcessor(StaticFileProcessorError::PathError(_)) => Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::INTERNAL_SERVER_ERROR.as_u16())),
 
+                    GruxiErrorKind::HttpRequestValidation(status) => Ok(GruxiResponse::new_empty_with_status(*status)),
+
                     // Proxy errors that we want to convey directly
                     GruxiErrorKind::ProxyProcessor(ProxyProcessorError::UpstreamUnavailable) => Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::BAD_GATEWAY.as_u16())),
                     GruxiErrorKind::ProxyProcessor(ProxyProcessorError::UpstreamTimeout) => Ok(GruxiResponse::new_empty_with_status(hyper::StatusCode::GATEWAY_TIMEOUT.as_u16())),
@@ -194,6 +196,7 @@ impl RequestHandler {
 
 fn fastcgi_error_response(error: &FastCgiError) -> GruxiResponse {
     let status = match error {
+        FastCgiError::RequestBody(error) => error.status(),
         FastCgiError::Timeout => hyper::StatusCode::GATEWAY_TIMEOUT,
         FastCgiError::Connection(_) | FastCgiError::Communication(_) | FastCgiError::ConnectionPermitAcquisition | FastCgiError::InvalidResponse => hyper::StatusCode::BAD_GATEWAY,
         FastCgiError::Initialization | FastCgiError::Internal => hyper::StatusCode::INTERNAL_SERVER_ERROR,

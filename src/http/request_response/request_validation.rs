@@ -87,11 +87,9 @@ pub async fn validate_request(gruxi_request: &mut GruxiRequest, binding: &Bindin
         return Err(resp);
     }
 
-    if max_body_size > 0
-        && let Err(status) = gruxi_request.buffer_unknown_length_body(max_body_size).await
-    {
-        debug!("Failed to validate request body: status={}", status);
-        return Err(GruxiResponse::new_empty_with_status(status.as_u16()));
+    if let Err(error) = gruxi_request.buffer_unknown_length_body(max_body_size).await {
+        debug!("Failed to validate request body: {}", error);
+        return Err(error.response());
     }
 
     Ok(())

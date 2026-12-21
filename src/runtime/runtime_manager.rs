@@ -39,6 +39,7 @@ impl RuntimeManager {
 
     fn init_bindings(&mut self) {
         let mut binding_manager = get_binding_manager().lock().expect("binding manager lock poisoned");
+        binding_manager.set_global_connection_limit(get_configuration_manager().get_core().load().server_settings.max_connections);
         let bindings = binding_manager.get_configuration_bindings().unwrap_or_default();
 
         for binding in bindings {

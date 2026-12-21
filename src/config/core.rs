@@ -64,8 +64,16 @@ impl Core {
                 }
 
                 // Server settings
+                "max_connections" => {
+                    core.server_settings.max_connections = value.parse::<u32>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse max_connections: {}", e)))?;
+                }
                 "max_body_size" => {
                     core.server_settings.max_body_size = value.parse::<u64>().map_err(|e| GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse max_body_size: {}", e)))?;
+                }
+                "global_request_body_buffer_size" => {
+                    core.server_settings.global_request_body_buffer_size = value.parse::<u64>().map_err(|e| {
+                        GruxiError::new(GruxiErrorKind::Database(DatabaseError::ParseError), format!("Failed to parse global_request_body_buffer_size: {e}"))
+                    })?;
                 }
                 "blocked_file_patterns" => {
                     core.server_settings.blocked_file_patterns = parse_comma_separated_list(&value, true);
@@ -158,7 +166,9 @@ impl Core {
         let settings = [
             ("gzip_is_enabled", self.gzip.is_enabled.to_string()),
             ("gzip_compressible_content_types", self.gzip.compressible_content_types.join(",")),
+            ("max_connections", self.server_settings.max_connections.to_string()),
             ("max_body_size", self.server_settings.max_body_size.to_string()),
+            ("global_request_body_buffer_size", self.server_settings.global_request_body_buffer_size.to_string()),
             ("blocked_file_patterns", self.server_settings.blocked_file_patterns.join(",")),
             ("admin_portal_domain_name", self.admin_portal.domain_name.clone()),
             ("admin_portal_tls_automatic_enabled", self.admin_portal.tls_automatic_enabled.to_string()),
@@ -288,6 +298,8 @@ mod tests {
         let connection = database();
         let mut core = Core::new();
         core.gzip.is_enabled = false;
+        core.server_settings.max_connections = 2500;
+        core.server_settings.global_request_body_buffer_size = 96 * 1024 * 1024;
         core.server_settings.blocked_file_patterns = vec![".secret".to_string(), ".old".to_string()];
         core.admin_portal.domain_name = "test'host".to_string();
         core.telemetry.bearer_token = Some("token'with quote".to_string());
@@ -296,11 +308,12 @@ mod tests {
         assert_eq!(serde_json::to_value(&loaded).unwrap(), serde_json::to_value(&core).unwrap());
 
         core.telemetry.bearer_token = None;
+        core.server_settings.global_request_body_buffer_size = 128 * 1024 * 1024;
         core.gzip.is_enabled = true;
         core.save_to_database(&connection).unwrap();
         let loaded = Core::parse_from_database(Core::load_from_database(&connection).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&loaded).unwrap(), serde_json::to_value(&core).unwrap());
-        assert_eq!(Core::load_from_database(&connection).unwrap().len(), 18);
+        assert_eq!(Core::load_from_database(&connection).unwrap().len(), 20);
     }
 
     #[test]

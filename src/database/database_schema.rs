@@ -105,7 +105,8 @@ fn get_init_sql() -> Vec<String> {
         ip TEXT NOT NULL,
         port INTEGER NOT NULL,
         is_tls BOOLEAN NOT NULL DEFAULT 0,
-        protocol TEXT NOT NULL DEFAULT 'tcp'
+        protocol TEXT NOT NULL DEFAULT 'tcp',
+        max_connections INTEGER NOT NULL DEFAULT 4096 CHECK(max_connections BETWEEN 1 AND 4294967295)
     );"
         .to_string(),
         // Sites table

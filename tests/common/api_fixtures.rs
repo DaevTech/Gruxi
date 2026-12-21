@@ -98,6 +98,7 @@ pub fn binding_payload() -> Value {
         "is_telemetry": false,
         "is_tls": false,
         "protocol": "Tcp",
+        "max_connections": 4096,
     })
 }
 

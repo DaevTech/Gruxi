@@ -346,6 +346,7 @@ const addBinding = () => {
         is_admin: false,
         is_telemetry: false,
         is_tls: false,
+        max_connections: 4096,
         protocol: 'Tcp',
     });
 };
@@ -648,6 +649,15 @@ const mbToBytes = (mb) => {
     return Math.round(mb * 1024 * 1024);
 };
 
+const globalRequestBodyBufferMiB = computed({
+    get: () => bytesToMb(config.value?.core?.server_settings?.global_request_body_buffer_size ?? 0),
+    set: (value) => {
+        if (config.value?.core?.server_settings) {
+            config.value.core.server_settings.global_request_body_buffer_size = mbToBytes(value);
+        }
+    },
+});
+
 const serverMaxBodySizeMb = computed({
     get: () => (config.value?.core?.server_settings?.max_body_size ? bytesToMb(config.value.core.server_settings.max_body_size) : 0),
     set: (value) => {
@@ -785,6 +795,12 @@ onMounted(() => {
                                         <div class="form-field small-field">
                                             <label>Port</label>
                                             <input v-model.number="binding.port" type="number" min="1" max="65535" />
+                                        </div>
+                                    </div>
+                                    <div class="compact half-width">
+                                        <div class="form-field small-field">
+                                            <label>Max Connections</label>
+                                            <input v-model.number="binding.max_connections" type="number" min="1" max="4294967295" step="1" />
                                         </div>
                                     </div>
                                 </div>
@@ -1453,10 +1469,24 @@ onMounted(() => {
                                 <div class="form-grid compact">
                                     <div class="form-field">
                                         <label>
+                                            Global Max Connections
+                                            <span class="help-icon" data-tooltip="Maximum concurrent client connections across all bindings.">?</span>
+                                        </label>
+                                        <input v-model.number="config.core.server_settings.max_connections" type="number" min="1" max="4294967295" step="1" />
+                                    </div>
+                                    <div class="form-field">
+                                        <label>
                                             Max Body Size (MB)
                                             <span class="help-icon" data-tooltip="Maximum allowed HTTP request body size, in megabytes. This is applied server-wide.">?</span>
                                         </label>
                                         <input v-model.number="serverMaxBodySizeMb" type="number" min="0.01" step="0.01" />
+                                    </div>
+                                    <div class="form-field">
+                                        <label>
+                                            Global Request Body Buffer (MiB)
+                                            <span class="help-icon" data-tooltip="Total memory Gruxi can use to buffer request bodies across all connections. Buffered uploads (such as chunked and PHP/FastCGI uploads) can receive HTTP 503 when this budget is full, even below the per-request size limit. Changes apply immediately. Existing buffers keep their space until released.">?</span>
+                                        </label>
+                                        <input v-model.number="globalRequestBodyBufferMiB" type="number" min="0.01" step="0.01" />
                                     </div>
 
                                     <div class="form-field full-width">

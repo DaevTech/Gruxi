@@ -1,8 +1,19 @@
 use serde::{Deserialize, Serialize};
 
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 8192;
+pub const DEFAULT_MAX_BODY_SIZE: u64 = 10 * 1024 * 1024;
+pub(crate) const DEFAULT_GLOBAL_REQUEST_BODY_BUFFER_SIZE: u64 = 64 * 1024 * 1024;
+
+fn default_global_request_body_buffer_size() -> u64 {
+    DEFAULT_GLOBAL_REQUEST_BODY_BUFFER_SIZE
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ServerSettings {
+    pub max_connections: u32,
     pub max_body_size: u64, // in bytes
+    #[serde(default = "default_global_request_body_buffer_size")]
+    pub global_request_body_buffer_size: u64, // in bytes
     pub blocked_file_patterns: Vec<String>,
 }
 
@@ -15,7 +26,9 @@ impl Default for ServerSettings {
 impl ServerSettings {
     pub fn new() -> Self {
         ServerSettings {
-            max_body_size: 10 * 1024 * 1024, // 10 MB
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_body_size: DEFAULT_MAX_BODY_SIZE,
+            global_request_body_buffer_size: DEFAULT_GLOBAL_REQUEST_BODY_BUFFER_SIZE,
             blocked_file_patterns: vec![
                 ".tmp".to_string(),
                 ".config".to_string(),
@@ -51,9 +64,17 @@ impl ServerSettings {
             }
         }
 
+        if self.max_connections == 0 {
+            errors.push("Max connections must be at least 1".to_string());
+        }
+
         // Validate max_body_size
         if self.max_body_size == 0 {
             errors.push("Max body size cannot be 0".to_string());
+        }
+
+        if self.global_request_body_buffer_size == 0 {
+            errors.push("Global request body buffer must be greater than zero".to_string());
         }
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }

@@ -2,23 +2,29 @@ use http::HeaderValue;
 use http::header::HOST;
 use http::request::Parts;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, LengthLimitError, Limited, StreamBody};
-use hyper::body::{Body, Bytes, Frame, Incoming};
-use hyper::{HeaderMap, Request, StatusCode};
+use http_body_util::{BodyExt, Empty, StreamBody};
+use hyper::body::{Body, Bytes, Frame};
+use hyper::{HeaderMap, Request};
 use std::fmt;
 use std::mem;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 
+use crate::config::server_settings::DEFAULT_MAX_BODY_SIZE;
 use crate::error::gruxi_error::GruxiError;
+use super::body_error::BodyError;
+use super::request_upload::{BodyBufferBudget, RequestBodyError, UPLOAD_IDLE, UPLOAD_TOTAL, UploadBody, UploadState, body_budget, collect};
 use crate::error::gruxi_error_enums::GruxiErrorKind;
 use crate::error::gruxi_error_enums::GruxiRequestError;
 use crate::http::request_response::gruxi_request_processor_data::GruxiRequestProcessorData;
 
 enum RequestBody {
     Buffered(Bytes),
-    Incoming(Incoming),
+    EmptyIncoming,
+    Incoming(UploadBody),
+    Failed(RequestBodyError),
     Collected { bytes: Bytes, trailers: Option<HeaderMap> },
 }
 
@@ -26,6 +32,8 @@ impl fmt::Debug for RequestBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Buffered(bytes) | Self::Collected { bytes, .. } => write!(f, "RequestBody::Buffered(len={})", bytes.len()),
+            Self::EmptyIncoming => f.write_str("RequestBody::EmptyIncoming"),
+            Self::Failed(error) => write!(f, "RequestBody::Failed({error})"),
             Self::Incoming(_) => f.write_str("RequestBody::Incoming(..)"),
         }
     }
@@ -37,6 +45,8 @@ pub struct GruxiRequest {
     // Parts of the original request
     parts: Parts,
     body: RequestBody,
+    max_body_size: u64,
+    forwarded_upload: Option<Arc<UploadState>>,
     // Additional computed request data, primarily derived from request data
     data: GruxiRequestData,
     // Optional connection semaphore for limiting concurrent requests, such as towards PHP
@@ -82,6 +92,8 @@ impl GruxiRequest {
             parts,
             body: RequestBody::Buffered(body),
             data,
+            max_body_size: DEFAULT_MAX_BODY_SIZE,
+            forwarded_upload: None,
             connection_semaphore: None,
             upgrade_future,
             processor_data: None,
@@ -90,10 +102,18 @@ impl GruxiRequest {
 
     // Created new streaming request from hyper Request<Incoming>
     pub fn from_hyper(hyper_request: Request<hyper::body::Incoming>) -> Self {
+        Self::from_hyper_with_deadlines(hyper_request, UPLOAD_IDLE, UPLOAD_TOTAL)
+    }
+
+    fn from_hyper_with_deadlines(hyper_request: Request<hyper::body::Incoming>, idle: Duration, total: Duration) -> Self {
         let body_size_hint = hyper_request.body().size_hint().upper().unwrap_or(0);
 
         let (mut parts, body) = hyper_request.into_parts();
-        let body = RequestBody::Incoming(body);
+        let body = if body.is_end_stream() {
+            RequestBody::EmptyIncoming
+        } else {
+            RequestBody::Incoming(UploadBody::new(body, idle, total, DEFAULT_MAX_BODY_SIZE))
+        };
 
         // Check if this request has the Upgrade header - if so, we need to extract the upgrade extensions
         let upgrade_future = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
@@ -105,6 +125,8 @@ impl GruxiRequest {
             parts,
             body,
             data,
+            max_body_size: DEFAULT_MAX_BODY_SIZE,
+            forwarded_upload: None,
             connection_semaphore: None,
             upgrade_future,
             processor_data: None,
@@ -270,42 +292,60 @@ impl GruxiRequest {
         };
         after_host.strip_prefix(':')?.parse().ok()
     }
-    pub(super) async fn buffer_unknown_length_body(&mut self, max_body_size: u64) -> Result<(), StatusCode> {
-        // Hyper enforces its known framing lengths. Unknown-length bodies must be read
-        // before dispatch so an oversized body can be rejected without reaching a handler.
-        if let RequestBody::Incoming(body) = &mut self.body
-            && body.size_hint().upper().is_none()
-        {
-            let limit = usize::try_from(max_body_size).unwrap_or(usize::MAX);
-            let collected = Limited::new(body, limit)
-                .collect()
-                .await
-                .map_err(|err| if err.is::<LengthLimitError>() { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST })?;
-            let trailers = collected.trailers().cloned();
-            let bytes = collected.to_bytes();
-            self.data.body_size_hint = bytes.len() as u64;
-            self.body = RequestBody::Collected { bytes, trailers };
+    pub(super) async fn buffer_unknown_length_body(&mut self, max_body_size: u64) -> Result<(), RequestBodyError> {
+        self.max_body_size = if max_body_size == 0 { u64::MAX } else { max_body_size };
+        if let RequestBody::Incoming(body) = &mut self.body {
+            body.set_limit(self.max_body_size);
+            if max_body_size > 0 && body.size_hint().upper().is_none() {
+                self.get_body_bytes().await?;
+            }
         }
         Ok(())
     }
 
-    // Returns the full body bytes, consuming the stream if the body was not already buffered.
-    pub async fn get_body_bytes(&mut self) -> Bytes {
-        match &mut self.body {
-            RequestBody::Buffered(bytes) | RequestBody::Collected { bytes, .. } => bytes.clone(),
-            RequestBody::Incoming(incoming_body) => {
-                let body = incoming_body.collect().await;
-                match body {
-                    Ok(bytes) => bytes.to_bytes(),
-                    Err(_) => Bytes::new(),
-                }
+    pub async fn get_body_bytes(&mut self) -> Result<Bytes, RequestBodyError> {
+        self.collect_body(body_budget()).await
+    }
+
+    async fn collect_body(&mut self, budget: &Arc<BodyBufferBudget>) -> Result<Bytes, RequestBodyError> {
+        match &self.body {
+            RequestBody::Buffered(bytes) | RequestBody::Collected { bytes, .. } => return Ok(bytes.clone()),
+            RequestBody::EmptyIncoming => return Ok(Bytes::new()),
+            RequestBody::Failed(error) => return Err(*error),
+            RequestBody::Incoming(_) => {}
+        }
+        let RequestBody::Incoming(upload) = mem::replace(&mut self.body, RequestBody::Failed(RequestBodyError::Invalid)) else {
+            unreachable!("checked incoming body")
+        };
+        match collect(upload, self.max_body_size, budget).await {
+            Ok((bytes, trailers)) => {
+                self.data.body_size_hint = bytes.len() as u64;
+                self.body = RequestBody::Collected { bytes: bytes.clone(), trailers };
+                Ok(bytes)
+            }
+            Err(error) => {
+                self.body = RequestBody::Failed(error);
+                Err(error)
             }
         }
     }
 
-    pub fn get_streaming_http_request(&mut self) -> Result<Request<BoxBody<Bytes, hyper::Error>>, GruxiError> {
+    pub(crate) fn forwarded_upload(&self) -> Option<Arc<UploadState>> {
+        self.forwarded_upload.clone()
+    }
+
+    pub(crate) fn body_failed(&self) -> bool {
+        matches!(self.body, RequestBody::Failed(_)) || self.forwarded_upload.as_ref().is_some_and(|upload| upload.error().is_some())
+    }
+
+    pub fn get_streaming_http_request(&mut self) -> Result<Request<BoxBody<Bytes, BodyError>>, GruxiError> {
         let body = match mem::replace(&mut self.body, RequestBody::Buffered(Bytes::new())) {
-            RequestBody::Incoming(incoming_body) => incoming_body.boxed(),
+            RequestBody::EmptyIncoming => Empty::<Bytes>::new().map_err(|never| match never {}).boxed(),
+            RequestBody::Incoming(upload) => {
+                self.forwarded_upload = Some(upload.state());
+                upload.enforce_deadline_while_forwarding();
+                upload.boxed()
+            }
             RequestBody::Collected { bytes, trailers } => {
                 // Keep the size hint unknown on replay so HTTP/1.1 can forward trailers.
                 let data = (!bytes.is_empty()).then_some(Frame::data(bytes));
@@ -431,6 +471,7 @@ mod tests {
     use std::{convert::Infallible, time::Duration};
 
     use http_body_util::Empty;
+    use hyper::StatusCode;
     use hyper_util::rt::TokioIo;
 
     use super::*;
@@ -460,10 +501,10 @@ mod tests {
                 assert_eq!(request.get_body_size(), 0);
 
                 let status = match request.buffer_unknown_length_body(limit).await {
-                    Err(status) => status,
+                    Err(error) => error.status(),
                     Ok(()) => {
                         assert_eq!(request.get_body_size(), 6);
-                        assert_eq!(request.get_body_bytes().await, Bytes::from_static(b"abcdef"));
+                        assert_eq!(request.get_body_bytes().await.unwrap(), Bytes::from_static(b"abcdef"));
                         let replay = request.get_streaming_http_request().unwrap().into_body().collect().await.unwrap();
                         assert_eq!(replay.trailers().unwrap()["x-upload-result"], "ok");
                         assert_eq!(replay.to_bytes(), Bytes::from_static(b"abcdef"));
@@ -492,6 +533,130 @@ mod tests {
             client.await.unwrap().unwrap();
             server.await.unwrap().unwrap();
         }
+    }
+
+    async fn assert_budget_usage(budget: &BodyBufferBudget, available: u64) {
+        for _ in 0..100 {
+            if budget.available_bytes() == available {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(budget.available_bytes(), available);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_idle_and_total_deadlines_release_buffer_capacity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{Instant, advance};
+
+        for (headers, trickle) in [("Transfer-Encoding: chunked", false), ("Content-Length: 8", false), ("Content-Length: 8", true)] {
+            let budget = Arc::new(BodyBufferBudget::new(8));
+            let (mut client, server) = tokio::io::duplex(512);
+            let service = hyper::service::service_fn({
+                let budget = budget.clone();
+                move |request| {
+                    let budget = budget.clone();
+                    async move {
+                        let mut request = GruxiRequest::from_hyper_with_deadlines(request, Duration::from_secs(5), Duration::from_secs(12));
+                        let error = request.collect_body(&budget).await.unwrap_err();
+                        assert_eq!(error, RequestBodyError::Timeout);
+                        Ok::<_, Infallible>(http::Response::builder().status(error.status()).body(Empty::<Bytes>::new()).unwrap())
+                    }
+                }
+            });
+            let connection = tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server), service));
+            let first_data = if headers.starts_with("Transfer") { "1\r\na\r\n" } else { "a" };
+            client.write_all(format!("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n\r\n{first_data}").as_bytes()).await.unwrap();
+            assert_budget_usage(&budget, 7).await;
+            let start = Instant::now();
+            if trickle {
+                for remaining in [6, 4] {
+                    advance(Duration::from_secs(4)).await;
+                    client.write_all(b"b").await.unwrap();
+                    assert_budget_usage(&budget, remaining).await;
+                    assert!(!connection.is_finished());
+                }
+            }
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(15), client.read_to_end(&mut response)).await.unwrap().unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 408"));
+            let expected = Duration::from_secs(if trickle { 12 } else { 5 });
+            assert!((expected..expected + Duration::from_millis(10)).contains(&start.elapsed()));
+            assert_eq!(budget.available_bytes(), 8);
+            connection.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_body_budget_leaves_other_http2_streams_available() {
+        use hyper_util::rt::TokioExecutor;
+        use tokio::sync::mpsc;
+        use tokio_stream::wrappers::ReceiverStream;
+        use http_body_util::Full;
+
+        let budget = Arc::new(BodyBufferBudget::new(4));
+        let (client, server) = tokio::io::duplex(1024);
+        let service = hyper::service::service_fn({
+            let budget = budget.clone();
+            move |request| {
+                let budget = budget.clone();
+                async move {
+                    let mut request = GruxiRequest::from_hyper(request);
+                    let status = request.collect_body(&budget).await.map_or_else(RequestBodyError::status, |_| StatusCode::OK);
+                    Ok::<_, Infallible>(http::Response::builder().status(status).body(Empty::<Bytes>::new()).unwrap())
+                }
+            }
+        });
+        let server = tokio::spawn(hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(server), service));
+        let (mut sender, connection) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client)).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let make_request = |body: BoxBody<Bytes, Infallible>| Request::builder().method("POST").uri("http://localhost/").body(body).unwrap();
+        let (frames, upload) = mpsc::channel(1);
+        frames.send(Ok(Frame::data(Bytes::from_static(b"hold")))).await.unwrap();
+        let response = sender.send_request(make_request(StreamBody::new(ReceiverStream::new(upload)).boxed()));
+        let stalled = tokio::spawn(response);
+        assert_budget_usage(&budget, 0).await;
+
+        let start = tokio::time::Instant::now();
+        let full = Full::new(Bytes::from_static(b"data"));
+        let status = sender.send_request(make_request(full.clone().boxed())).await.unwrap().status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let status = sender.send_request(make_request(Empty::new().boxed())).await.unwrap().status();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(budget.available_bytes(), 0);
+
+        stalled.abort();
+        assert!(stalled.await.unwrap_err().is_cancelled());
+        assert_budget_usage(&budget, 4).await;
+        let status = sender.send_request(make_request(full.boxed())).await.unwrap().status();
+        assert_eq!(status, StatusCode::OK);
+        drop(frames);
+        connection.abort();
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forwarded_upload_expires_even_when_its_body_is_never_polled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, server) = tokio::io::duplex(512);
+        let service = hyper::service::service_fn(|request| async {
+            let mut request = GruxiRequest::from_hyper_with_deadlines(request, Duration::from_secs(5), Duration::from_secs(12));
+            let mut upstream = request.get_streaming_http_request().unwrap().into_body();
+            let error = request.forwarded_upload().unwrap().wait_failed().await;
+            assert_eq!(error, RequestBodyError::Timeout);
+            assert!(upstream.frame().await.unwrap().is_err());
+            assert!(upstream.frame().await.is_none());
+            Ok::<_, Infallible>(http::Response::builder().status(error.status()).body(Empty::<Bytes>::new()).unwrap())
+        });
+        let server = tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server), service));
+        client.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 8\r\n\r\na").await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), client.read_to_end(&mut response)).await.unwrap().unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 408"));
+        server.await.unwrap().unwrap();
     }
 
     fn make_request_with_accept_encoding(value: &str) -> GruxiRequest {

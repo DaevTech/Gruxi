@@ -44,7 +44,8 @@ const stats = reactive({
     uptime: '...',
     requests: 0,
     requestsPerSec: 0,
-    activeConnections: 0,
+    activeConnections: null,
+    maxConnections: null,
     memoryUsage: 0,
     listeners: [],
     sites: [],
@@ -66,6 +67,11 @@ const compareListeners = (left, right) =>
     left.ip.localeCompare(right.ip, undefined, { numeric: true, sensitivity: 'base' }) ||
     left.port - right.port ||
     left.protocol.localeCompare(right.protocol);
+
+const formatConnectionUsage = (active, limit) => {
+    if (active == null) return '—';
+    return limit == null ? String(active) : `${active} / ${limit}`;
+};
 
 const formatListenerAddress = (listener) => {
     const ip = listener.ip.includes(':') ? `[${listener.ip}]` : listener.ip;
@@ -121,7 +127,8 @@ const updateStats = async () => {
             // Update stats with real monitoring data
             stats.requests = data.requests_served || 0;
             stats.requestsPerSec = data.requests_per_sec || 0;
-            stats.activeConnections = data.active_connections || 0;
+            stats.activeConnections = data.active_connections ?? null;
+            stats.maxConnections = data.max_connections ?? null;
             stats.memoryUsage = data.memory_usage || 0;
             stats.totalMemory = data.total_memory || 0;
             stats.cpuUsage = data.cpu_usage || 0;
@@ -131,6 +138,8 @@ const updateStats = async () => {
                 ip: binding.ip,
                 port: binding.port,
                 protocol: String(binding.protocol || '').toUpperCase(),
+                activeConnections: binding.active_connections ?? null,
+                maxConnections: binding.max_connections ?? null,
                 requests: binding.requests_served || 0,
                 requestsPerSec: binding.requests_per_sec || 0,
                 uptime: binding.uptime_seconds || 0,
@@ -412,7 +421,7 @@ onUnmounted(() => {
                         </article>
                         <article class="server-kpi-card">
                             <div class="kpi-heading"><h2>Active Conns</h2><span class="kpi-icon" aria-hidden="true">⇌</span></div>
-                            <p class="kpi-value">{{ stats.activeConnections }}</p>
+                            <p class="kpi-value connection-usage">{{ formatConnectionUsage(stats.activeConnections, stats.maxConnections) }}</p>
                         </article>
                     </section>
 
@@ -453,6 +462,7 @@ onUnmounted(() => {
                                     <div><h3>Req / sec</h3><p>{{ listener.requestsPerSec }}</p></div>
                                     <div><h3>Served</h3><p>{{ formatRequestCount(listener.requests) }}</p></div>
                                     <div><h3>Uptime</h3><p>{{ formatDuration(listener.uptime) }}</p></div>
+                                    <div><h3>Active Conns</h3><p class="connection-usage">{{ formatConnectionUsage(listener.activeConnections, listener.maxConnections) }}</p></div>
                                 </div>
                             </article>
                         </div>
@@ -1060,7 +1070,7 @@ onUnmounted(() => {
 
 .listener-metrics {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0.5rem;
     padding-top: 0.8rem;
     border-top: 1px solid #e2e8f0;
@@ -1080,6 +1090,12 @@ onUnmounted(() => {
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+}
+
+.kpi-value.connection-usage,
+.listener-metrics .connection-usage {
+    overflow-wrap: anywhere;
+    white-space: normal;
 }
 
 .sites-table-wrap {
