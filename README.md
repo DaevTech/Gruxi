@@ -23,7 +23,7 @@ Designed for operational simplicity and predictable behavior, Gruxi runs on Wind
 Start Gruxi with Docker and read the generated admin password from the container output.
 
 ```sh
-docker run -d --name gruxi -p 80:80 -p 443:443 -p 127.0.0.1:8000:8000 -v gruxi-db:/app/db -v gruxi-certs:/app/certs ghcr.io/daevtech/gruxi:latest
+docker run -d --name gruxi -p 80:80 -p 443:443 -p 8000:8000 -v gruxi-db:/app/db -v gruxi-certs:/app/certs ghcr.io/daevtech/gruxi:latest
 
 docker logs gruxi
 ```

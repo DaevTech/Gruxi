@@ -211,6 +211,10 @@ impl PhpCgi {
                     Ok(status) => {
                         warn!("PHP-CGI process {} exited with {}; restarting", self.id, status);
                         self.process = None;
+                        let port = self.shared_port.swap(0, Ordering::SeqCst);
+                        if port != 0 {
+                            self.port_manager.release_port(port).await;
+                        }
                     }
                     Err(e) => error!("Failed to wait for PHP-CGI process {}: {}", self.id, e),
                 }
@@ -251,6 +255,7 @@ mod tests {
         // Keep the child alive on stdin without answering any FastCGI probes.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        drop(listener);
         let mut instance = PhpCgi::new("test".into(), "PHP".into(), 1, String::new());
         instance.port_manager = PortManager::new(port, port);
         assert_eq!(instance.port_manager.allocate_port(instance.id.clone()).await, Some(port));
@@ -275,5 +280,33 @@ mod tests {
         monitor.await.unwrap();
         assert_eq!(shared_port.load(Ordering::SeqCst), 0);
         assert_eq!(port_manager.available_port_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn monitor_releases_port_when_child_exits() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut instance = PhpCgi::new("test".into(), "PHP".into(), 1, String::new());
+        instance.port_manager = PortManager::new(port, port);
+        assert_eq!(instance.port_manager.allocate_port(instance.id.clone()).await, Some(port));
+        instance.shared_port.store(port, Ordering::SeqCst);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        instance.process = Some(Command::new("cmd.exe").args(["/d", "/c", "exit", "0"]).kill_on_drop(true).spawn().unwrap());
+
+        let shared_port = instance.get_shared_port();
+        let port_manager = instance.port_manager.clone();
+        let monitor = tokio::spawn(async move { instance.monitor_process().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while shared_port.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(port_manager.get_allocation_info().await.is_empty());
+        assert_eq!(port_manager.allocate_port("other".into()).await, None);
+        monitor.abort();
+        drop(listener);
     }
 }
