@@ -1,0 +1,112 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:firewall="http://wixtoolset.org/schemas/v4/wxs/firewall"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Gruxi Web Server" Manufacturer="DaevTech" Version="$(var.Version)"
+           UpgradeCode="D4E1E0A7-54F0-4C5A-B9DA-4B5DEB2C5708" Scope="perMachine">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Gruxi is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKLM"
+                      Key="SOFTWARE\DaevTech\Gruxi" Name="InstallFolder" Type="raw" />
+    </Property>
+    <Property Id="EXISTINGGRUXISERVICE">
+      <RegistrySearch Id="ExistingGruxiService" Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Services\gruxi" Name="ImagePath" Type="raw" />
+    </Property>
+    <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR NOT EXISTINGGRUXISERVICE"
+            Message="A Gruxi service already exists. Remove the existing service before installing this package." />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Gruxi">
+        <Directory Id="DBDIR" Name="db" />
+        <Directory Id="LOGSDIR" Name="logs" />
+        <Directory Id="CERTSDIR" Name="certs" />
+        <Directory Id="ADMINDIR" Name="www-admin" />
+        <Directory Id="DEFAULTDIR" Name="www-default" />
+      </Directory>
+    </StandardDirectory>
+
+    <Component Id="Application" Directory="INSTALLFOLDER">
+      <File Id="GruxiExe" Source="$(var.GruxiExePath)" KeyPath="yes">
+        <firewall:FirewallException Name="Gruxi HTTP (TCP 80)" Port="80" Protocol="tcp" Scope="any" Profile="all" />
+        <firewall:FirewallException Name="Gruxi HTTPS (TCP 443)" Port="443" Protocol="tcp" Scope="any" Profile="all" />
+        <firewall:FirewallException Name="Gruxi remote admin (TCP 8000)" Port="8000" Protocol="tcp" Scope="any" Profile="all" />
+      </File>
+      <ServiceInstall Id="GruxiService" Name="gruxi" DisplayName="Gruxi Web Server"
+                      Description="High performance web server" Type="ownProcess" Start="auto"
+                      ErrorControl="normal" Account="NT AUTHORITY\NetworkService" Arguments="--service" />
+      <ServiceControl Id="ControlGruxiService" Name="gruxi" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\DaevTech\Gruxi" Name="InstallFolder"
+                     Type="string" Value="[INSTALLFOLDER]" />
+      <RegistryValue Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\gruxi\Parameters"
+                     Name="WorkDir" Type="string" Value="[INSTALLFOLDER]" />
+      <RegistryValue Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\gruxi"
+                     Name="EventMessageFile" Type="string" Value="[#GruxiExe]" />
+    </Component>
+
+    <Component Id="DatabaseDirectory" Directory="DBDIR" Guid="259BB7FD-BE7D-41D3-860C-BEE8D351DC35" KeyPath="yes">
+      <CreateFolder>
+        <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;NS)" />
+      </CreateFolder>
+    </Component>
+    <Component Id="LogsDirectory" Directory="LOGSDIR" Guid="4E0EF64D-0AA5-4770-AAB5-BBC1AF94C70F" KeyPath="yes">
+      <CreateFolder>
+        <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;NS)" />
+      </CreateFolder>
+    </Component>
+    <Component Id="CertificatesDirectory" Directory="CERTSDIR" Guid="C9F69C2A-642F-4F85-9B22-9C36F53440B2" KeyPath="yes">
+      <CreateFolder>
+        <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;NS)" />
+      </CreateFolder>
+    </Component>
+    <Component Id="DefaultWebsite" Directory="DEFAULTDIR" Permanent="yes" NeverOverwrite="yes">
+      <File Id="DefaultIndex" Source="$(var.RepoRoot)\www-default\index.html" KeyPath="yes" />
+    </Component>
+    <Component Id="ReadmeFile" Directory="INSTALLFOLDER">
+      <File Id="Readme" Source="$(var.RepoRoot)\README.md" KeyPath="yes" />
+    </Component>
+    <Component Id="LicenseFile" Directory="INSTALLFOLDER">
+      <File Id="License" Source="$(var.RepoRoot)\LICENSE" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Gruxi" Title="Gruxi" Level="1">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="DatabaseDirectory" />
+      <ComponentRef Id="LogsDirectory" />
+      <ComponentRef Id="CertificatesDirectory" />
+      <ComponentRef Id="DefaultWebsite" />
+      <ComponentRef Id="ReadmeFile" />
+      <ComponentRef Id="LicenseFile" />
+      <Files Directory="ADMINDIR" Include="$(var.RepoRoot)\www-admin\**" />
+    </Feature>
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Dialog Id="GruxiPasswordDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="20" Y="20" Width="330" Height="30"
+                 Text="{\WixUI_Font_Title}Get your admin password" />
+        <Control Id="Instructions" Type="Text" X="20" Y="55" Width="330" Height="50"
+                 Text="Gruxi is installed and running. Open PowerShell as administrator and change to this directory:" />
+        <Control Id="InstallPath" Type="Text" X="20" Y="105" Width="330" Height="30" Text="cd '[INSTALLFOLDER]'" />
+        <Control Id="Command" Type="Text" X="20" Y="140" Width="330" Height="35"
+                 Text="Run: .\gruxi.exe --reset-admin-password" />
+        <Control Id="SignIn" Type="Text" X="20" Y="180" Width="330" Height="40"
+                 Text="Sign in as 'admin' with the displayed password at https://localhost:8000." />
+        <Control Id="Next" Type="PushButton" X="290" Y="243" Width="60" Height="17" Default="yes" Text="Next">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg"
+               Order="2" Condition="LicenseAccepted = &quot;1&quot; AND WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg"
+               Order="3" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+    </UI>
+    <InstallUISequence>
+      <Show Dialog="GruxiPasswordDlg" After="ExecuteAction"
+            Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND UILevel = 5" />
+    </InstallUISequence>
+  </Package>
+</Wix>
