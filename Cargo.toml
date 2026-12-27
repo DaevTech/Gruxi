@@ -33,7 +33,6 @@ bcrypt = "0.19"
 uuid = { version = "1.0", features = ["v4", "serde"] }
 jiff = { version = "0.2", features = ["serde"] }
 flate2 = { version = "1.0", features = ["zlib-rs"], default-features = false }
-rand = "0.10"
 clap = "4.5"
 num_cpus = "1.17"
 random_password_generator = "0.1"

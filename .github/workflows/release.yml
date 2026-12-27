@@ -119,7 +119,7 @@ jobs:
 
     - name: Setup .NET for WiX
       if: runner.os == 'Windows'
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: '8.0.x'
 
@@ -166,7 +166,7 @@ jobs:
       run: cargo generate-rpm --target ${{ matrix.target }}
 
     - name: Upload Release Artifact
-      uses: actions/upload-artifact@v5
+      uses: actions/upload-artifact@v6
       with:
         name: gruxi-${{ matrix.archive_suffix }}
         path: release/gruxi-*.${{ matrix.archive_ext }}
@@ -174,7 +174,7 @@ jobs:
 
     - name: Upload MSI Artifact (Windows only)
       if: runner.os == 'Windows'
-      uses: actions/upload-artifact@v5
+      uses: actions/upload-artifact@v6
       with:
         name: gruxi-msi-${{ matrix.archive_suffix }}
         path: target/wix/gruxi-${{ steps.version.outputs.version }}-windows-x64.msi
@@ -182,7 +182,7 @@ jobs:
 
     - name: Upload .deb Artifact (Linux only)
       if: runner.os == 'Linux'
-      uses: actions/upload-artifact@v5
+      uses: actions/upload-artifact@v6
       with:
         name: gruxi-deb-${{ matrix.archive_suffix }}
         path: target/${{ matrix.target }}/debian/*.deb
@@ -190,7 +190,7 @@ jobs:
 
     - name: Upload .rpm Artifact (Linux only)
       if: runner.os == 'Linux'
-      uses: actions/upload-artifact@v5
+      uses: actions/upload-artifact@v6
       with:
         name: gruxi-rpm-${{ matrix.archive_suffix }}
         path: target/${{ matrix.target }}/generate-rpm/*.rpm
