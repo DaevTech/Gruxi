@@ -69,10 +69,14 @@ impl PortManager {
     /// * `Some(port)` - If a port was successfully allocated
     /// * `None` - If no ports are available
     pub async fn allocate_port(&self, service_id: String) -> Option<u16> {
+        self.allocate_port_with(service_id, port_is_available).await
+    }
+
+    async fn allocate_port_with(&self, service_id: String, mut is_available: impl FnMut(u16) -> bool) -> Option<u16> {
         let mut inner = self.inner.lock().await;
 
         while let Some(port) = inner.available_ports.pop() {
-            if port_is_available(port) {
+            if is_available(port) {
                 inner.allocated_ports.insert(port, service_id.clone());
                 info!("Allocated reused port {} to service '{}'", port, service_id);
                 return Some(port);
@@ -88,7 +92,7 @@ impl PortManager {
                 inner.next_port += 1;
             }
 
-            if !inner.allocated_ports.contains_key(&port) && port_is_available(port) {
+            if !inner.allocated_ports.contains_key(&port) && is_available(port) {
                 inner.allocated_ports.insert(port, service_id.clone());
                 debug!("Allocated new port {} to service '{}'", port, service_id);
                 return Some(port);
@@ -180,104 +184,100 @@ impl Default for PortManager {
 mod tests {
     use super::*;
 
-    fn free_port_range(count: u16) -> u16 {
-        loop {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let start = listener.local_addr().unwrap().port();
-            if let Some(end) = start.checked_add(count - 1) {
-                let additional: Result<Vec<_>, _> = (start + 1..=end).map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port))).collect();
-                if additional.is_ok() {
-                    return start;
-                }
-            }
-        }
-    }
-
     #[tokio::test]
     async fn test_port_allocation() {
-        let start = free_port_range(3);
+        let start = 10000;
         let manager = PortManager::new(start, start + 2);
 
         // Test basic allocation
-        let port1 = manager.allocate_port("service1".to_string()).await;
+        let port1 = manager.allocate_port_with("service1".to_string(), |_| true).await;
         assert_eq!(port1, Some(start));
 
-        let port2 = manager.allocate_port("service2".to_string()).await;
+        let port2 = manager.allocate_port_with("service2".to_string(), |_| true).await;
         assert_eq!(port2, Some(start + 1));
 
-        let port3 = manager.allocate_port("service3".to_string()).await;
+        let port3 = manager.allocate_port_with("service3".to_string(), |_| true).await;
         assert_eq!(port3, Some(start + 2));
 
         // Should return None when no more ports available
-        let port4 = manager.allocate_port("service4".to_string()).await;
+        let port4 = manager.allocate_port_with("service4".to_string(), |_| true).await;
         assert_eq!(port4, None);
     }
 
     #[tokio::test]
     async fn test_port_release_and_reuse() {
-        let start = free_port_range(2);
+        let start = 10000;
         let manager = PortManager::new(start, start + 1);
 
         // Allocate all ports
-        let port1 = manager.allocate_port("service1".to_string()).await;
-        let port2 = manager.allocate_port("service2".to_string()).await;
+        let port1 = manager.allocate_port_with("service1".to_string(), |_| true).await;
+        let port2 = manager.allocate_port_with("service2".to_string(), |_| true).await;
         assert_eq!(port1, Some(start));
         assert_eq!(port2, Some(start + 1));
 
         // No more ports available
-        let port3 = manager.allocate_port("service3".to_string()).await;
+        let port3 = manager.allocate_port_with("service3".to_string(), |_| true).await;
         assert_eq!(port3, None);
 
         // Release a port
         manager.release_port(start).await;
 
         // Should be able to reuse the released port
-        let port4 = manager.allocate_port("service4".to_string()).await;
+        let port4 = manager.allocate_port_with("service4".to_string(), |_| true).await;
         assert_eq!(port4, Some(start));
     }
 
     #[tokio::test]
     async fn test_release_all_ports_for_service() {
-        let start = free_port_range(3);
+        let start = 10000;
         let manager = PortManager::new(start, start + 2);
 
         // Allocate ports to different services
-        manager.allocate_port("service1".to_string()).await;
-        manager.allocate_port("service1".to_string()).await;
-        manager.allocate_port("service2".to_string()).await;
+        manager.allocate_port_with("service1".to_string(), |_| true).await;
+        manager.allocate_port_with("service1".to_string(), |_| true).await;
+        manager.allocate_port_with("service2".to_string(), |_| true).await;
 
         // Release all ports for service1
         let released = manager.release_all_ports_for_service("service1").await;
         assert_eq!(released.len(), 2);
 
         // Should be able to allocate new ports now
-        let port = manager.allocate_port("service3".to_string()).await;
+        let port = manager.allocate_port_with("service3".to_string(), |_| true).await;
         assert!(port.is_some());
     }
 
     #[tokio::test]
     async fn skips_occupied_ports_and_retries_them_later() {
-        let start = free_port_range(2);
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, start)).unwrap();
+        let start = 10000;
         let manager = PortManager::new(start, start + 1);
 
-        assert_eq!(manager.allocate_port("first".into()).await, Some(start + 1));
-        assert_eq!(manager.allocate_port("second".into()).await, None);
-        drop(listener);
-        assert_eq!(manager.allocate_port("second".into()).await, Some(start));
+        assert_eq!(manager.allocate_port_with("first".into(), |port| port != start).await, Some(start + 1));
+        assert_eq!(manager.allocate_port_with("second".into(), |port| port != start).await, None);
+        assert_eq!(manager.allocate_port_with("second".into(), |_| true).await, Some(start));
     }
 
     #[tokio::test]
     async fn checks_released_ports_before_reusing_them() {
-        let start = free_port_range(2);
+        let start = 10000;
         let manager = PortManager::new(start, start + 1);
-        assert_eq!(manager.allocate_port("first".into()).await, Some(start));
+        assert_eq!(manager.allocate_port_with("first".into(), |_| true).await, Some(start));
         manager.release_port(start).await;
 
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, start)).unwrap();
-        assert_eq!(manager.allocate_port("second".into()).await, Some(start + 1));
-        drop(listener);
-        assert_eq!(manager.allocate_port("third".into()).await, Some(start));
+        assert_eq!(manager.allocate_port_with("second".into(), |port| port != start).await, Some(start + 1));
+        assert_eq!(manager.allocate_port_with("third".into(), |port| port != start).await, None);
+        assert_eq!(manager.allocate_port_with("third".into(), |_| true).await, Some(start));
+    }
+
+    #[tokio::test]
+    async fn rejects_port_bound_by_another_listener() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let manager = PortManager::new(port, port);
+
+        assert_eq!(manager.allocate_port("service".into()).await, None);
+        assert_eq!(manager.allocate_port_with("first".into(), |_| true).await, Some(port));
+        manager.release_port(port).await;
+        assert_eq!(manager.allocate_port("service".into()).await, None);
     }
 
     #[tokio::test]

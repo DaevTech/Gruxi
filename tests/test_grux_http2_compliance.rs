@@ -1154,23 +1154,20 @@ async fn test_max_frame_size_setting() {
 async fn test_continuation_frame_handling() {
     let server_addr = get_http2_server_addr();
 
-    let mut conn = match Http2Connection::new(server_addr).await {
-        Ok(c) => c,
-        Err(_) => return,
-    };
+    let mut conn = Http2Connection::new(server_addr).await.expect("HTTP/2 test server must be available");
 
     conn.send_preface().await.unwrap();
 
     let settings_frame = Http2Connection::create_settings_frame(vec![], false);
     conn.send_frame(settings_frame).await.unwrap();
 
-    // Send HEADERS frame without END_HEADERS flag
-    let header_fragment1 = vec![0x00, 0x01, 0x02];
+    // Split a valid HPACK block in the middle of the :authority value.
+    let header_fragment1 = vec![0x82, 0x87, 0x84, 0x01, 0x09, b'l', b'o'];
     let headers_frame = Http2Connection::create_headers_frame(1, header_fragment1, false, false);
     conn.send_frame(headers_frame).await.unwrap();
 
     // Send CONTINUATION frame with END_HEADERS flag
-    let header_fragment2 = vec![0x03, 0x04, 0x05];
+    let header_fragment2 = b"calhost".to_vec();
     let continuation_frame = Http2Frame::new(FRAME_TYPE_CONTINUATION, FLAG_END_HEADERS, 1, header_fragment2);
     conn.send_frame(continuation_frame).await.unwrap();
 
@@ -1178,25 +1175,31 @@ async fn test_continuation_frame_handling() {
     let data_frame = Http2Connection::create_data_frame(1, b"test".to_vec(), true);
     conn.send_frame(data_frame).await.unwrap();
 
-    let frames = conn.receive_frames(Duration::from_secs(2)).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let mut bytes = vec![0; HTTP2_FRAME_HEADER_SIZE];
+            conn.stream.read_exact(&mut bytes).await.expect("Failed to read response frame header");
+            let length = ((bytes[0] as usize) << 16) | ((bytes[1] as usize) << 8) | bytes[2] as usize;
+            assert!(length <= HTTP2_MAX_FRAME_SIZE as usize, "Server sent an oversized frame: {length}");
+            bytes.resize(HTTP2_FRAME_HEADER_SIZE + length, 0);
+            conn.stream.read_exact(&mut bytes[HTTP2_FRAME_HEADER_SIZE..]).await.expect("Failed to read response frame payload");
+            let (frame, _) = Http2Frame::from_bytes(&bytes).expect("Invalid response frame");
 
-    // Server should handle CONTINUATION frames properly
-    let no_protocol_errors = !frames.iter().any(|f| {
-        if (f.frame_type == FRAME_TYPE_RST_STREAM || f.frame_type == FRAME_TYPE_GOAWAY) && f.payload.len() >= 4 {
-            let error_code_start = if f.frame_type == FRAME_TYPE_GOAWAY { 4 } else { 0 };
-            let error_code = u32::from_be_bytes([
-                f.payload[error_code_start],
-                f.payload[error_code_start + 1],
-                f.payload[error_code_start + 2],
-                f.payload[error_code_start + 3]
-            ]);
-            error_code == ERROR_PROTOCOL_ERROR
-        } else {
-            false
+            assert_ne!(frame.frame_type, FRAME_TYPE_GOAWAY, "Server closed the connection: {frame:?}");
+            assert!(
+                frame.frame_type != FRAME_TYPE_RST_STREAM || frame.stream_id != 1,
+                "Server reset the request stream: {frame:?}"
+            );
+            if frame.frame_type == FRAME_TYPE_SETTINGS && frame.flags & FLAG_ACK == 0 {
+                conn.send_frame(Http2Connection::create_settings_frame(vec![], true)).await.expect("Failed to acknowledge server SETTINGS");
+            }
+            if frame.frame_type == FRAME_TYPE_HEADERS && frame.stream_id == 1 {
+                break;
+            }
         }
-    });
-
-    assert!(no_protocol_errors, "Server should handle CONTINUATION frames without protocol errors");
+    })
+    .await
+    .expect("Timed out waiting for response headers to the fragmented request");
 }
 
 // ============================================================================

@@ -248,6 +248,8 @@ fn create_session_if_current(connection: &Connection, user: &User) -> Result<Opt
     let created_at_str = format_admin_timestamp(session.created_at);
 
     let created = write_transaction(connection, || {
+        cleanup_expired_sessions(connection)?;
+
         // Every password write generates a fresh salted hash. Compare the verified hash under the write lock.
         let mut insert = connection
             .prepare(
@@ -283,10 +285,10 @@ fn create_session_if_current(connection: &Connection, user: &User) -> Result<Opt
 
 pub fn verify_session_token(token: &str) -> Result<Option<Session>, String> {
     let connection = get_database_connection()?;
+    verify_session_token_on(&connection, token)
+}
 
-    // Clean up expired sessions first
-    cleanup_expired_sessions(&connection)?;
-
+fn verify_session_token_on(connection: &Connection, token: &str) -> Result<Option<Session>, String> {
     let mut statement = connection
         .prepare("SELECT id, user_id, username, token, expires_at, created_at FROM sessions WHERE token = ?")
         .map_err(|e| format!("Failed to prepare session verification statement: {}", e))?;
@@ -470,8 +472,8 @@ mod tests {
         stmt.read(0).unwrap()
     }
 
-    #[test]
-    fn reset_rejects_a_login_that_verified_before_the_password_changed() {
+    #[tokio::test]
+    async fn reset_rejects_a_login_that_verified_before_the_password_changed() {
         let path = std::env::temp_dir().join(format!("gruxi-credentials-{}.db", Uuid::new_v4()));
         let login_connection = sqlite::open(&path).unwrap();
         let reset_connection = sqlite::open(&path).unwrap();
@@ -493,8 +495,8 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    #[test]
-    fn revocation_failure_rolls_back_password_change_and_reset() {
+    #[tokio::test]
+    async fn revocation_failure_rolls_back_password_change_and_reset() {
         let connection = sqlite::open(":memory:").unwrap();
         let old_hash = seed_admin(&connection);
         let verified = authenticate_user_on(&connection, "admin", "old-password", true).unwrap().unwrap();
@@ -510,6 +512,39 @@ mod tests {
             assert!(authenticate_user_on(&connection, "admin", "old-password", true).unwrap().is_some());
             assert_eq!(session_count(&connection), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn verification_remains_read_only_and_rejects_expired_sessions() {
+        let path = std::env::temp_dir().join(format!("gruxi-sessions-{}.db", Uuid::new_v4()));
+        let connection = sqlite::open(&path).unwrap();
+        connection.execute("PRAGMA journal_mode=WAL").unwrap();
+        seed_admin(&connection);
+        let user = authenticate_user_on(&connection, "admin", "old-password", true).unwrap().unwrap();
+        let valid = create_session_if_current(&connection, &user).unwrap().unwrap();
+        let expired = create_session_if_current(&connection, &user).unwrap().unwrap();
+        let mut statement = connection.prepare("UPDATE sessions SET expires_at = '2000-01-01T00:00:00+00:00' WHERE token = ?").unwrap();
+        statement.bind((1, expired.token.as_str())).unwrap();
+        statement.next().unwrap();
+        drop(statement);
+
+        let writer = sqlite::open(&path).unwrap();
+        writer.execute("BEGIN IMMEDIATE").unwrap();
+        let mut reader = sqlite::open(&path).unwrap();
+        reader.set_busy_timeout(500).unwrap();
+        reader.execute("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;").unwrap();
+        assert!(verify_session_token_on(&reader, &valid.token).unwrap().is_some());
+        assert!(verify_session_token_on(&reader, &expired.token).unwrap().is_none());
+        assert!(verify_session_token_on(&reader, "missing").unwrap().is_none());
+        drop(reader);
+        writer.execute("ROLLBACK").unwrap();
+
+        assert!(create_session_if_current(&connection, &user).unwrap().is_some());
+        assert_eq!(session_count(&connection), 2);
+        assert!(verify_session_token_on(&connection, &expired.token).unwrap().is_none());
+        drop(writer);
+        drop(connection);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

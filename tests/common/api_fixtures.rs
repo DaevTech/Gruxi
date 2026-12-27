@@ -124,6 +124,7 @@ pub fn site_payload() -> Value {
         "request_handlers": [],
         "header_config": null,
         "access_log_config": null,
+        "rate_limit_config": null,
         "force_tls": false,
         "force_tls_port": 443,
         "canonical_host": ""
