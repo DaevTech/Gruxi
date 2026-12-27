@@ -720,8 +720,8 @@ pub async fn admin_post_cache_clear_endpoint(gruxi_request: &mut GruxiRequest, _
     }
 
     // Clear the file reader cache
-    for site in crate::runtime::site_manager::get_site_manager().get_sites() {
-        site.file_cache.clear_cache().await;
+    for site_runtime in crate::runtime::site_manager::get_site_manager().get_sites() {
+        site_runtime.site.file_cache.clear_cache().await;
     }
     get_compression_cache().clear_cache().await;
 

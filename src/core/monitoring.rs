@@ -210,26 +210,26 @@ impl MonitoringState {
         }
 
         let mut sites_existing_ids = HashMap::new();
-        for site in site_manager.get_sites() {
-            if site.id == TELEMETRY_SITE_ID || (site.id == ADMIN_PORTAL_SITE_ID && !site.tls_automatic_enabled) {
+        for site_runtime in site_manager.get_sites() {
+            if site_runtime.site.id == TELEMETRY_SITE_ID || (site_runtime.site.id == ADMIN_PORTAL_SITE_ID && !site_runtime.site.tls_automatic_enabled) {
                 continue;
             }
 
-            self.site_states.entry(site.id.clone()).or_default();
-            sites_existing_ids.insert(site.id.clone(), true);
+            self.site_states.entry(site_runtime.site.id.clone()).or_default();
+            sites_existing_ids.insert(site_runtime.site.id.clone(), true);
 
-            if let Some(mut site_state) = self.site_states.get_mut(&site.id) {
-                site_state.site_id.clone_from(&site.id);
-                site_state.site_hostnames = site.hostnames.clone();
-                site_state.tls = site_tls_health(&site, tls_bindings.get(&site.id).map_or(&[], Vec::as_slice), has_validation_binding);
-                site_state.file_cache_stats.enabled.store(site.file_cache_config.is_some(), Ordering::Relaxed);
+            if let Some(mut site_state) = self.site_states.get_mut(&site_runtime.site.id) {
+                site_state.site_id.clone_from(&site_runtime.site.id);
+                site_state.site_hostnames = site_runtime.site.hostnames.clone();
+                site_state.tls = site_tls_health(&site_runtime.site, tls_bindings.get(&site_runtime.site.id).map_or(&[], Vec::as_slice), has_validation_binding);
+                site_state.file_cache_stats.enabled.store(site_runtime.site.file_cache_config.is_some(), Ordering::Relaxed);
 
-                if site.file_cache_config.is_some() {
-                    site_state.file_cache_stats.max_items.store(site.file_cache.get_cache_max_capacity() as usize, Ordering::Relaxed);
+                if site_runtime.site.file_cache_config.is_some() {
+                    site_state.file_cache_stats.max_items.store(site_runtime.site.file_cache.get_cache_max_capacity() as usize, Ordering::Relaxed);
                     site_state
                         .file_cache_stats
                         .not_found_cache_max_items
-                        .store(site.file_cache.get_404_cache_max_capacity() as usize, Ordering::Relaxed);
+                        .store(site_runtime.site.file_cache.get_404_cache_max_capacity() as usize, Ordering::Relaxed);
                 } else {
                     site_state.file_cache_stats.max_items.store(0, Ordering::Relaxed);
                     site_state.file_cache_stats.not_found_cache_max_items.store(0, Ordering::Relaxed);
@@ -242,17 +242,17 @@ impl MonitoringState {
 
     fn update_cache_for_sites(&self) {
         let site_manager = get_site_manager();
-        for site in site_manager.get_sites() {
-            if let Some(site_state) = self.site_states.get_mut(&site.id) {
-                if site.file_cache_config.is_none() {
+        for site_runtime in site_manager.get_sites() {
+            if let Some(site_state) = self.site_states.get_mut(&site_runtime.site.id) {
+                if site_runtime.site.file_cache_config.is_none() {
                     continue;
                 }
                 // runtime updated
-                site_state.file_cache_stats.current_items.store(site.file_cache.get_current_item_count() as usize, Ordering::Relaxed);
+                site_state.file_cache_stats.current_items.store(site_runtime.site.file_cache.get_current_item_count() as usize, Ordering::Relaxed);
                 site_state
                     .file_cache_stats
                     .not_found_cache_items
-                    .store(site.file_cache.get_404_cache_item_count() as usize, Ordering::Relaxed);
+                    .store(site_runtime.site.file_cache.get_404_cache_item_count() as usize, Ordering::Relaxed);
             }
         }
     }

@@ -31,6 +31,26 @@ test('editing one site cache saves only that site with its complete settings', a
     assert.deepEqual(draft[1], original[1]);
 });
 
+test('adding, editing and removing site rate limits saves the owning site', async () => {
+    let original = [{ id: 'one', rate_limit_config: null }, { id: 'two', rate_limit_config: null }];
+    const updates = [];
+    const api = { update: async (site) => { updates.push(structuredClone(site)); return site; } };
+
+    for (const rateLimit of [
+        { site_rate_limit: 0, ip_rate_limit: 0 },
+        { site_rate_limit: 100, ip_rate_limit: 5 },
+        null,
+    ]) {
+        const draft = structuredClone(original);
+        draft[0].rate_limit_config = rateLimit;
+        await saveResourceChanges(api, original, draft, () => {});
+        assert.deepEqual(updates.at(-1), draft[0]);
+        original = draft;
+    }
+
+    assert.equal(updates.length, 3);
+});
+
 test('editor loads resources without prefetching site relationships', async () => {
     const originalFetch = globalThis.fetch;
     const calls = [];

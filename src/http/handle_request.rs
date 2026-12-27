@@ -49,20 +49,29 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
         }
     };
 
-     // Count the request in monitoring
+    // Count the request in monitoring
     if binding_runtime.should_be_monitored {
         get_monitoring_state().increment_requests_served_with_site(&binding_runtime.binding.id, &site_runtime.site.id);
     }
 
-    let mut response = handle_site_request(&mut gruxi_request, &binding_runtime, &site_runtime).await;
-    if matches!(gruxi_request.get_http_version(), "HTTP/1.0" | "HTTP/1.1")
-        && (gruxi_request.body_failed() || response.get_status() == 413)
-    {
+    Ok(handle_matched_site_request(&mut gruxi_request, &binding_runtime, &site_runtime).await)
+}
+
+async fn handle_matched_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: &Arc<BindingRuntime>, site_runtime: &SiteRuntime) -> GruxiResponse {
+    let mut response = handle_site_request(gruxi_request, binding_runtime, site_runtime).await;
+
+    // Add any extra headers configured for the site to the response
+    for (name, value) in &site_runtime.extra_headers {
+        response.headers_mut().insert(name.clone(), value.clone());
+    }
+
+    if matches!(gruxi_request.get_http_version(), "HTTP/1.0" | "HTTP/1.1") && (gruxi_request.body_failed() || response.get_status() == 413) {
         response.headers_mut().insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
     }
     if gruxi_request.get_http_method() == "HEAD" {
         response.omit_head_body();
     }
+
     if site_runtime.site.access_log_config.is_some() {
         let entry = AccessLogEntry {
             site_id: site_runtime.site.id.clone(),
@@ -77,13 +86,24 @@ pub async fn handle_request(mut gruxi_request: GruxiRequest, binding_runtime: Ar
         response.log_access(entry);
     }
 
-    Ok(response)
+    response
 }
 
 async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: &Arc<BindingRuntime>, site_runtime: &SiteRuntime) -> GruxiResponse {
     let site = &site_runtime.site;
 
     trace!("Matched site for binding {}: {:?}", binding_runtime.binding.id, site);
+
+    // Consider rate limiting for the request
+    if let Some(rate_limiter) = &site.rate_limiter {
+        if let Err(retry_after_seconds) = rate_limiter.is_request_allowed(gruxi_request.get_remote_ip()) {
+            let mut response = GruxiResponse::new_empty_with_status(hyper::StatusCode::TOO_MANY_REQUESTS.as_u16());
+            response
+                .headers_mut()
+                .insert(hyper::header::RETRY_AFTER, HeaderValue::from_str(&retry_after_seconds.to_string()).unwrap());
+            return response;
+        }
+    }
 
     // Validate the request
     if let Err(gruxi_response) = validate_request(gruxi_request, &binding_runtime.binding, site).await {
@@ -120,29 +140,27 @@ async fn handle_site_request(gruxi_request: &mut GruxiRequest, binding_runtime: 
             .insert(hyper::header::ALLOW, HeaderValue::from_static("GET, HEAD, POST, PUT, DELETE, OPTIONS, TRACE, CONNECT, PATCH"));
     }
 
-    for (name, value) in &site_runtime.extra_headers {
-        response.headers_mut().insert(name.clone(), value.clone());
-    }
-
     response
 }
 
-async fn dispatch_site_request(
-    request: &mut GruxiRequest,
-    binding: &Arc<BindingRuntime>,
-    runtime: &SiteRuntime,
-) -> Result<Option<GruxiResponse>, GruxiError> {
+async fn dispatch_site_request(request: &mut GruxiRequest, binding: &Arc<BindingRuntime>, runtime: &SiteRuntime) -> Result<Option<GruxiResponse>, GruxiError> {
     let site = &runtime.site;
     if binding.binding.is_telemetry {
         match handle_telemetry_routes(request, site, binding).await {
-            Err(GruxiError { kind: GruxiErrorKind::TelemetryApi(TelemetryApiError::NoRouteMatched), .. }) => {}
+            Err(GruxiError {
+                kind: GruxiErrorKind::TelemetryApi(TelemetryApiError::NoRouteMatched),
+                ..
+            }) => {}
             result => return result.map(Some),
         }
     }
 
     if binding.binding.is_admin {
         match handle_api_routes(request, site, binding).await {
-            Err(GruxiError { kind: GruxiErrorKind::AdminApi(AdminApiError::NoRouteMatched), .. }) => {}
+            Err(GruxiError {
+                kind: GruxiErrorKind::AdminApi(AdminApiError::NoRouteMatched),
+                ..
+            }) => {}
             result => return result.map(Some),
         }
     }
@@ -165,6 +183,8 @@ mod tests {
     use super::*;
     use crate::config::{
         binding::Binding,
+        header::{HeaderConfig, HeaderKV},
+        rate_limit::RateLimitConfig,
         request_handler::{Processor, RequestHandler},
         site::Site,
     };
@@ -225,7 +245,8 @@ mod tests {
             let binding = binding.clone();
             async move {
                 let mut request = GruxiRequest::from_hyper(request);
-                let response = handle_site_request(&mut request, &binding, &runtime).await;
+                request.set_remote_ip("192.0.2.1:1234".parse().unwrap());
+                let response = handle_matched_site_request(&mut request, &binding, &runtime).await;
                 Ok::<_, Infallible>(response.into_hyper())
             }
         });
@@ -239,6 +260,40 @@ mod tests {
         assert!(response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()), "{}", String::from_utf8_lossy(&response));
     }
 
+    #[tokio::test]
+    async fn rate_limited_response_includes_retry_after_and_site_headers() {
+        for (site_rate_limit, ip_rate_limit) in [(1, 0), (0, 1), (1, 1)] {
+            let mut site = Site::new();
+            site.rate_limit_config = Some(RateLimitConfig { site_rate_limit, ip_rate_limit });
+            site.header_config = Some(HeaderConfig {
+                extra_headers: vec![HeaderKV {
+                    key: "Access-Control-Allow-Origin".into(),
+                    value: "*".into(),
+                }],
+            });
+            site.init();
+            let (mut client, server) = serve_site(SiteRuntime::new(site));
+            client
+                .write_all(
+                    b"OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n\
+                  OPTIONS * HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+
+            let mut bytes = Vec::new();
+            timeout(Duration::from_secs(5), client.read_to_end(&mut bytes)).await.unwrap().unwrap();
+            server.await.unwrap().unwrap();
+            let response = String::from_utf8(bytes).unwrap().to_ascii_lowercase();
+            let mut messages = response.split("\r\n\r\n");
+            assert!(messages.next().unwrap().starts_with("http/1.1 200 "));
+            let rejected = messages.next().unwrap();
+            assert!(rejected.starts_with("http/1.1 429 "), "{response}");
+            assert!(rejected.lines().any(|line| line == "retry-after: 1"), "{response}");
+            assert!(rejected.lines().any(|line| line == "access-control-allow-origin: *"), "{response}");
+        }
+    }
+
     async fn reply_once(listener: TcpListener, response: &[u8]) {
         let (mut stream, _) = listener.accept().await.unwrap();
         assert_ne!(stream.read(&mut [0; 1024]).await.unwrap(), 0);
@@ -250,7 +305,10 @@ mod tests {
         let web_root = WebRoot::new("index.php");
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (mut client, server) = serve_site(site_with_processors([php_handler(&web_root.dir, &upstream)]));
-        client.write_all(b"POST /index.php HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 8\r\n\r\na").await.unwrap();
+        client
+            .write_all(b"POST /index.php HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 8\r\n\r\na")
+            .await
+            .unwrap();
         client.shutdown().await.unwrap();
 
         assert_wire_status(&mut client, 400).await;

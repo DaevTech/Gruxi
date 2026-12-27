@@ -71,8 +71,8 @@ impl SiteManager {
         }
     }
 
-    pub fn get_sites(&self) -> Vec<Site> {
-        self.sites.iter().map(|slot| slot.load_full().site.clone()).collect()
+    pub fn get_sites(&self) -> Vec<Arc<SiteRuntime>> {
+        self.sites.iter().map(|slot| slot.load_full()).collect()
     }
 
     pub fn create_site(&self, site: Site) -> Result<(), GruxiError> {

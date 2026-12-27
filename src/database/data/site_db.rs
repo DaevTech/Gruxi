@@ -2,7 +2,7 @@ use sqlite::{Connection, State};
 
 use crate::{
     config::{
-        access_log::AccessLogConfig, file_cache::FileCache, header::{HeaderConfig, HeaderKV}, http_caching::HttpCaching, request_handler::{Processor, RequestHandler}, rewrite::RewriteConfig, short_caches::ShortCaches, site::Site,
+        access_log::AccessLogConfig, file_cache::FileCache, header::{HeaderConfig, HeaderKV}, http_caching::HttpCaching, rate_limit::RateLimitConfig, request_handler::{Processor, RequestHandler}, rewrite::RewriteConfig, short_caches::ShortCaches, site::Site,
     }, file::file_reader_cache::FileReaderCache, http::request_handlers::processors::{php_processor::PHPProcessor, proxy_processor::ProxyProcessor, static_files_processor::StaticFileProcessor}, util::string_manipulation::{parse_comma_separated_list, parse_key_value_pairs},
 };
 use std::sync::Arc;
@@ -13,7 +13,8 @@ pub fn load_sites_from_db(connection: &sqlite::Connection) -> Result<Vec<Site>, 
              tls_key_content, request_handlers, rewrite_functions, access_log_file, \
              extra_headers, tls_automatic_enabled, force_tls, force_tls_port, canonical_host, \
              is_short_lived_caches_allowed, file_cache_is_enabled, file_cache_cache_item_size, \
-             file_cache_max_size_per_file, file_cache_max_item_lifetime, http_caching_is_enabled, rewrite_is_enabled, header_is_enabled FROM sites",
+             file_cache_max_size_per_file, file_cache_max_item_lifetime, http_caching_is_enabled, rewrite_is_enabled, header_is_enabled, \
+             rate_limit_is_enabled, site_rate_limit, ip_rate_limit FROM sites",
     )?;
 
     let mut sites = Vec::new();
@@ -70,6 +71,11 @@ pub fn load_sites_from_db(connection: &sqlite::Connection) -> Result<Vec<Site>, 
         let http_caching_enabled = statement.read::<i64, _>(21)? != 0;
         let rewrite_enabled = statement.read::<i64, _>(22)? != 0;
         let header_enabled = statement.read::<i64, _>(23)? != 0;
+        let rate_limit_enabled = statement.read::<i64, _>(24)? != 0;
+        let site_rate_limit = u32::try_from(statement.read::<i64, _>(25)?)
+            .map_err(|e| load_error(e.to_string()))?;
+        let ip_rate_limit = u32::try_from(statement.read::<i64, _>(26)?)
+            .map_err(|e| load_error(e.to_string()))?;
 
         sites.push(Site {
             id: site_id,
@@ -89,6 +95,11 @@ pub fn load_sites_from_db(connection: &sqlite::Connection) -> Result<Vec<Site>, 
             rewrite_config: rewrite_enabled.then_some(RewriteConfig { rewrite_functions }),
             access_log_config: access_log_file.map(|file_path| AccessLogConfig { file_path }),
             header_config: header_enabled.then_some(HeaderConfig { extra_headers }),
+            rate_limit_config: rate_limit_enabled.then_some(RateLimitConfig {
+                site_rate_limit,
+                ip_rate_limit,
+            }),
+            rate_limiter: None,
             force_tls: force_tls != 0,
             force_tls_port: force_tls_port as u16,
             canonical_host,
@@ -210,8 +221,9 @@ pub fn save_site_to_db(site: &Site, connection: &Connection) -> Result<(), sqlit
              tls_key_path, tls_key_content, request_handlers, rewrite_functions, access_log_file, \
              extra_headers, tls_automatic_enabled, force_tls, force_tls_port, canonical_host, \
              is_short_lived_caches_allowed, file_cache_is_enabled, file_cache_cache_item_size, \
-             file_cache_max_size_per_file, file_cache_max_item_lifetime, http_caching_is_enabled, rewrite_is_enabled, header_is_enabled) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             file_cache_max_size_per_file, file_cache_max_item_lifetime, http_caching_is_enabled, rewrite_is_enabled, header_is_enabled, \
+             rate_limit_is_enabled, site_rate_limit, ip_rate_limit) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(id) DO UPDATE SET \
              is_default=excluded.is_default, is_enabled=excluded.is_enabled, hostnames=excluded.hostnames, \
              tls_cert_path=excluded.tls_cert_path, tls_cert_content=excluded.tls_cert_content, \
@@ -225,7 +237,8 @@ pub fn save_site_to_db(site: &Site, connection: &Connection) -> Result<(), sqlit
              file_cache_max_size_per_file=CASE WHEN excluded.file_cache_is_enabled = 1 THEN excluded.file_cache_max_size_per_file ELSE sites.file_cache_max_size_per_file END, \
              file_cache_max_item_lifetime=CASE WHEN excluded.file_cache_is_enabled = 1 THEN excluded.file_cache_max_item_lifetime ELSE sites.file_cache_max_item_lifetime END, \
              http_caching_is_enabled=excluded.http_caching_is_enabled, \
-             rewrite_is_enabled=excluded.rewrite_is_enabled, header_is_enabled=excluded.header_is_enabled",
+             rewrite_is_enabled=excluded.rewrite_is_enabled, header_is_enabled=excluded.header_is_enabled, \
+             rate_limit_is_enabled=excluded.rate_limit_is_enabled, site_rate_limit=excluded.site_rate_limit, ip_rate_limit=excluded.ip_rate_limit",
     )?;
     statement.bind((1, site.id.as_str()))?;
     statement.bind((2, site.is_default as i64))?;
@@ -254,6 +267,10 @@ pub fn save_site_to_db(site: &Site, connection: &Connection) -> Result<(), sqlit
     statement.bind((22, site.http_caching_config.is_some() as i64))?;
     statement.bind((23, site.rewrite_config.is_some() as i64))?;
     statement.bind((24, site.header_config.is_some() as i64))?;
+    let rate_limit = site.rate_limit_config.as_ref();
+    statement.bind((25, rate_limit.is_some() as i64))?;
+    statement.bind((26, rate_limit.map_or(0, |config| config.site_rate_limit) as i64))?;
+    statement.bind((27, rate_limit.map_or(0, |config| config.ip_rate_limit) as i64))?;
     statement.next()?;
     Ok(())
 }
@@ -396,6 +413,27 @@ mod tests {
             connection.execute(sql).unwrap();
         }
         connection
+    }
+
+    #[test]
+    fn site_rate_limits_round_trip_through_database() {
+        let connection = connection();
+        let mut site = Site::new();
+        site.rate_limit_config = Some(RateLimitConfig {
+            site_rate_limit: 37,
+            ip_rate_limit: 11,
+        });
+
+        save_site_to_db(&site, &connection).unwrap();
+        assert_eq!(load_sites_from_db(&connection).unwrap()[0].rate_limit_config, site.rate_limit_config);
+
+        site.rate_limit_config = Some(RateLimitConfig::default());
+        save_site_to_db(&site, &connection).unwrap();
+        assert_eq!(load_sites_from_db(&connection).unwrap()[0].rate_limit_config, site.rate_limit_config);
+
+        site.rate_limit_config = None;
+        save_site_to_db(&site, &connection).unwrap();
+        assert_eq!(load_sites_from_db(&connection).unwrap()[0].rate_limit_config, None);
     }
 
     #[test]

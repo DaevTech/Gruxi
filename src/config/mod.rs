@@ -17,3 +17,4 @@ pub mod logging;
 pub mod telemetry;
 pub mod rewrite;
 pub mod header;
+pub mod rate_limit;

@@ -5,6 +5,7 @@ use crate::config::file_cache::FileCache;
 use crate::config::gzip::Gzip;
 use crate::config::header::HeaderConfig;
 use crate::config::http_caching::HttpCaching;
+use crate::config::rate_limit::RateLimitConfig;
 use crate::config::request_handler::{Processor, RequestHandler};
 use crate::config::rewrite::RewriteConfig;
 use crate::config::short_caches::ShortCaches;
@@ -19,6 +20,7 @@ use crate::file::app_paths::get_app_paths;
 use crate::file::file_reader_cache::FileReaderCache;
 use crate::http::request_handlers::processors::static_files_processor::StaticFileProcessor;
 use crate::logging::access_logging::get_access_logging;
+use crate::network::rate_limiter::RateLimiter;
 use serde::{Deserialize, Serialize};
 use sqlite::Connection;
 use std::{fmt, sync::Arc};
@@ -53,9 +55,13 @@ pub struct Site {
     pub http_caching_config: Option<HttpCaching>,
     pub rewrite_config: Option<RewriteConfig>,
     pub header_config: Option<HeaderConfig>,
+    pub rate_limit_config: Option<RateLimitConfig>,
+
     // Derived structures, started based on the configuration
     #[serde(skip)]
     pub file_cache: Arc<FileReaderCache>,
+    #[serde(skip)]
+    pub rate_limiter: Option<Arc<RateLimiter>>,
 }
 
 impl fmt::Debug for Site {
@@ -99,7 +105,9 @@ impl Site {
             short_caches_config: None,
             file_cache_config: None,
             http_caching_config: None,
+            rate_limit_config: None,
             file_cache: Arc::new(FileReaderCache::new()),
+            rate_limiter: None,
         }
     }
 
@@ -122,6 +130,14 @@ impl Site {
         {
             error!("Failed to initialize access log for site {}: {:?}", self.id, err);
         }
+
+        // Init rate limiter
+        if let Some(rate_limit) = &self.rate_limit_config {
+            self.rate_limiter = Some(Arc::new(RateLimiter::new(
+                rate_limit.site_rate_limit,
+                rate_limit.ip_rate_limit,
+            )));
+        }
     }
 
     pub fn sanitize(&mut self) {
@@ -136,6 +152,9 @@ impl Site {
         }
         if let Some(http_caching) = &mut self.http_caching_config {
             http_caching.sanitize();
+        }
+        if let Some(rate_limit) = &mut self.rate_limit_config {
+            rate_limit.sanitize();
         }
 
         // Trim whitespace from hostnames
@@ -194,6 +213,11 @@ impl Site {
             && let Err(caching_errors) = http_caching.validate()
         {
             errors.extend(caching_errors.into_iter().map(|error| format!("HTTP caching : {}", error)));
+        }
+        if let Some(rate_limit) = &self.rate_limit_config
+            && let Err(rate_limit_errors) = rate_limit.validate()
+        {
+            errors.extend(rate_limit_errors.into_iter().map(|error| format!("Rate limit: {}", error)));
         }
 
         if self.id.is_empty() || self.id == "." || self.id == ".." || !self.id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)) {

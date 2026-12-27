@@ -391,6 +391,7 @@ const addSite = () => {
         short_caches_config: null,
         file_cache_config: null,
         http_caching_config: null,
+        rate_limit_config: null,
     });
 };
 
@@ -423,6 +424,13 @@ const addSiteHttpCaching = (site) => {
     expandSiteFeatures(site);
     expandedItems.siteSubsections[`${site.id}-configuration`] = true;
     expandedItems.siteSubsections[`${site.id}-http-caching`] = true;
+};
+
+const addSiteRateLimit = (site) => {
+    site.rate_limit_config = { site_rate_limit: 1000, ip_rate_limit: 100 };
+    expandSiteFeatures(site);
+    expandedItems.siteSubsections[`${site.id}-configuration`] = true;
+    expandedItems.siteSubsections[`${site.id}-rate-limit`] = true;
 };
 
 const addSiteRewrite = (site) => {
@@ -1235,12 +1243,14 @@ onMounted(() => {
                                             <span v-if="site.access_log_config" class="feature-badge"><span aria-hidden="true">📝</span> Access Log <span class="visually-hidden">enabled</span></span>
                                             <span v-if="site.file_cache_config" class="feature-badge"><span aria-hidden="true">📁</span> File Cache <span class="visually-hidden">enabled</span></span>
                                             <span v-if="site.http_caching_config" class="feature-badge"><span aria-hidden="true">🌐</span> HTTP Caching <span class="visually-hidden">enabled</span></span>
+                                            <span v-if="site.rate_limit_config" class="feature-badge"><span aria-hidden="true">🚦</span> Rate Limiting <span class="visually-hidden">enabled</span></span>
                                             <span v-if="site.short_caches_config" class="feature-badge"><span aria-hidden="true">⏱️</span> Short Caches <span class="visually-hidden">enabled</span></span>
                                             <span v-if="site.rewrite_config" class="feature-badge"><span aria-hidden="true">🔀</span> Rewrite <span class="visually-hidden">enabled</span></span>
                                             <span v-if="site.header_config" class="feature-badge"><span aria-hidden="true">🏷️</span> Headers <span class="visually-hidden">enabled</span></span>
                                             <button v-if="!site.access_log_config" @click.stop="addSiteAccessLog(site)" class="add-button small">+ Access Log</button>
                                             <button v-if="!site.file_cache_config" @click.stop="addSiteFileCache(site)" class="add-button small">+ File Cache</button>
                                             <button v-if="!site.http_caching_config" @click.stop="addSiteHttpCaching(site)" class="add-button small">+ HTTP Caching</button>
+                                            <button v-if="!site.rate_limit_config" @click.stop="addSiteRateLimit(site)" class="add-button small">+ Rate Limiting</button>
                                             <button v-if="!site.short_caches_config" @click.stop="addSiteShortCaches(site)" class="add-button small">+ Short Caches</button>
                                             <button v-if="!site.rewrite_config" @click.stop="addSiteRewrite(site)" class="add-button small">+ Rewrite</button>
                                             <button v-if="!site.header_config" @click.stop="addSiteHeaders(site)" class="add-button small">+ Headers</button>
@@ -1364,6 +1374,34 @@ onMounted(() => {
                                                 <div class="form-grid compact">
                                                     <div class="form-grid">
                                                         <p>Enables ETag, Last-Modified, Expires and Cache-Control headers for static files.</p>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div v-if="site.rate_limit_config" class="processor-item">
+                                            <div class="item-header compact" @click="toggleSiteSubsection(site.id, 'rate-limit')">
+                                                <div class="header-left">
+                                                    <span class="section-icon" :class="{ expanded: isSiteSubsectionExpanded(site.id, 'rate-limit') }">▶</span>
+                                                    <span class="hierarchy-indicator" aria-hidden="true">🚦</span>
+                                                    <h6>Rate Limiting</h6>
+                                                    <span class="default-badge">ENABLED</span>
+                                                </div>
+                                                <button @click.stop="site.rate_limit_config = null" class="remove-button compact small">Remove</button>
+                                            </div>
+                                            <div v-if="isSiteSubsectionExpanded(site.id, 'rate-limit')" class="item-content">
+                                                <div class="form-grid compact">
+                                                    <div class="form-grid">
+                                                        <p>Rate limiting helps control the average request rate to prevent abuse.</p>
+                                                        <p>Make sure to only enable per-IP rate limiting on edge servers, otherwise all requests will be limited by the per-IP rate limit.</p>
+                                                        <div class="form-field">
+                                                            <label>Site Limit (requests per second) <span class="help-icon" data-tooltip="Maximum average request rate across the site. 0 means no limit.">?</span></label>
+                                                            <input v-model.number="site.rate_limit_config.site_rate_limit" type="number" min="0" max="4294967295" step="1" />
+                                                        </div>
+                                                        <div class="form-field">
+                                                            <label>Per-IP Limit (requests per second) <span class="help-icon" data-tooltip="Maximum average request rate per IP address. 0 means no limit.">?</span></label>
+                                                            <input v-model.number="site.rate_limit_config.ip_rate_limit" type="number" min="0" max="4294967295" step="1" />
+                                                        </div>
+                                                        <p>Set either limit to 0 for no limit.</p>
                                                     </div>
                                                 </div>
                                             </div>

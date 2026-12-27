@@ -134,7 +134,10 @@ fn get_init_sql() -> Vec<String> {
         file_cache_max_item_lifetime INTEGER NOT NULL DEFAULT 60 CHECK(typeof(file_cache_max_item_lifetime) = 'integer' AND file_cache_max_item_lifetime > 0),
         http_caching_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(http_caching_is_enabled IN (0, 1)),
         rewrite_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(rewrite_is_enabled IN (0, 1)),
-        header_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(header_is_enabled IN (0, 1))
+        header_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(header_is_enabled IN (0, 1)),
+        rate_limit_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(rate_limit_is_enabled IN (0, 1)),
+        site_rate_limit INTEGER NOT NULL DEFAULT 0 CHECK(typeof(site_rate_limit) = 'integer' AND site_rate_limit BETWEEN 0 AND 4294967295),
+        ip_rate_limit INTEGER NOT NULL DEFAULT 0 CHECK(typeof(ip_rate_limit) = 'integer' AND ip_rate_limit BETWEEN 0 AND 4294967295)
     );"
         .to_string(),
         // A row marks the pair as Gruxi-generated; configured certificates remain in sites/server_settings.

@@ -7,3 +7,4 @@ pub mod background_tasks;
 pub mod os_signal;
 pub mod triggers;
 pub mod service;
+pub mod maintenance_manager;

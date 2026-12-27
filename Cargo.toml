@@ -72,6 +72,9 @@ opentelemetry_sdk = { version = "0.32", features = ["metrics", "rt-tokio"] }
 opentelemetry-prometheus = "0.32"
 prometheus = "0.14"
 
+# Rate limiting
+governor = "0.10"
+
 [lib]
 name = "gruxi"
 path = "src/lib.rs"

@@ -22,6 +22,7 @@ const MIGRATIONS: &[Migration] = &[
     (16, 17, migrate_db_16_to_17),
     (17, 18, migrate_db_17_to_18),
     (18, 19, migrate_db_18_to_19),
+    (19, 20, migrate_db_19_to_20),
 ];
 
 pub fn migrate_database() -> i32 {
@@ -227,6 +228,12 @@ fn migrate_db_18_to_19(connection: &Connection) -> Result<(), sqlite::Error> {
     connection.execute("ALTER TABLE bindings ADD COLUMN max_connections INTEGER NOT NULL DEFAULT 4096 CHECK(max_connections BETWEEN 1 AND 4294967295);")
 }
 
+fn migrate_db_19_to_20(connection: &Connection) -> Result<(), sqlite::Error> {
+    connection.execute("ALTER TABLE sites ADD COLUMN rate_limit_is_enabled INTEGER NOT NULL DEFAULT 0 CHECK(rate_limit_is_enabled IN (0, 1));")?;
+    connection.execute("ALTER TABLE sites ADD COLUMN site_rate_limit INTEGER NOT NULL DEFAULT 0 CHECK(typeof(site_rate_limit) = 'integer' AND site_rate_limit BETWEEN 0 AND 4294967295);")?;
+    connection.execute("ALTER TABLE sites ADD COLUMN ip_rate_limit INTEGER NOT NULL DEFAULT 0 CHECK(typeof(ip_rate_limit) = 'integer' AND ip_rate_limit BETWEEN 0 AND 4294967295);")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,11 +276,11 @@ mod tests {
 
         connection.execute("INSERT INTO bindings (id) VALUES ('binding-1');").unwrap();
 
-        assert_eq!(apply_migrations(&connection, 2), 19);
+        assert_eq!(apply_migrations(&connection, 2), 20);
 
         let mut version = connection.prepare("SELECT gruxi_value FROM gruxi WHERE gruxi_key = 'schema_version'").unwrap();
         assert_eq!(version.next().unwrap(), sqlite::State::Row);
-        assert_eq!(version.read::<String, _>(0).unwrap(), "19");
+        assert_eq!(version.read::<String, _>(0).unwrap(), "20");
         let mut settings = connection.prepare("SELECT setting_key, setting_value FROM server_settings").unwrap();
         assert_eq!(settings.next().unwrap(), sqlite::State::Row);
         assert_eq!(settings.read::<String, _>(0).unwrap(), "max_body_size");
@@ -285,6 +292,11 @@ mod tests {
         assert_eq!(site.read::<String, _>(1).unwrap(), "key.pem");
         assert_eq!(site.read::<i64, _>(2).unwrap(), 443);
         for index in 3..=5 { assert_eq!(site.read::<i64, _>(index).unwrap(), 1); }
+        let mut rate_limit = connection.prepare("SELECT rate_limit_is_enabled, site_rate_limit, ip_rate_limit FROM sites").unwrap();
+        assert_eq!(rate_limit.next().unwrap(), sqlite::State::Row);
+        assert_eq!(rate_limit.read::<i64, _>(0).unwrap(), 0);
+        assert_eq!(rate_limit.read::<i64, _>(1).unwrap(), 0);
+        assert_eq!(rate_limit.read::<i64, _>(2).unwrap(), 0);
         assert!(connection.prepare("SELECT server_software_spoof FROM php_processors").is_ok());
         let mut binding = connection.prepare("SELECT protocol, max_connections FROM bindings WHERE id = 'binding-1'").unwrap();
         assert_eq!(binding.next().unwrap(), sqlite::State::Row);
@@ -299,7 +311,7 @@ mod tests {
     fn migrations_leave_unmatched_versions_unchanged() {
         let connection = sqlite::open(":memory:").unwrap();
         assert_eq!(apply_migrations(&connection, 1), 1);
-        assert_eq!(apply_migrations(&connection, 19), 19);
+        assert_eq!(apply_migrations(&connection, 20), 20);
     }
 
     #[test]
