@@ -16,7 +16,7 @@ use crate::{
         gruxi_error::GruxiError,
         gruxi_error_enums::{DatabaseError, GruxiErrorKind, GruxiRuntimeError::RequestHandling, SiteError},
     },
-    http::{request_handlers::processors::processor_manager::ProcessorManager, site_match::site_matcher::find_best_match_site},
+    http::{request_handlers::processors::processor_manager::ProcessorManager, site_match::site_matcher::SiteIndex},
     runtime::{binding_manager::BindingManager, configuration_manager::get_configuration_manager},
     telemetry::init::{get_telemetry_binding, get_telemetry_site},
     warn,
@@ -57,7 +57,7 @@ pub struct SiteManager {
     sites: DashMap<String, Arc<ArcSwap<SiteRuntime>>>,
     // Serialize database changes and publication of site and binding snapshots.
     update_lock: Mutex<()>,
-    binding_to_sites_lookup: ArcSwap<HashMap<String, Vec<Arc<ArcSwap<SiteRuntime>>>>>,
+    binding_to_sites_lookup: ArcSwap<HashMap<String, Arc<SiteIndex>>>,
     changes: watch::Sender<u64>,
 }
 
@@ -141,7 +141,9 @@ impl SiteManager {
         let runtime = SiteRuntime::with_processors(site, processors);
         runtime.site.save_in_connection(connection, create)?;
         if let Some(slot) = sites.get(&runtime.site.id) {
+            let site_id = runtime.site.id.clone();
             slot.store(Arc::new(runtime));
+            self.rebuild_site_indexes(|index| index.sites().iter().any(|slot| slot.load().site.id == site_id));
         } else {
             sites.insert(runtime.site.id.clone(), Arc::new(ArcSwap::from_pointee(runtime)));
         }
@@ -180,7 +182,7 @@ impl SiteManager {
         let lookup = self.binding_to_sites_lookup.load();
         lookup
             .get(binding_id)
-            .and_then(|sites| find_best_match_site(sites, hostname))
+            .and_then(|sites| sites.find(hostname))
             .ok_or_else(|| GruxiError::new_with_kind_only(GruxiErrorKind::Runtime(RequestHandling)))
     }
 
@@ -193,7 +195,17 @@ impl SiteManager {
 
     pub fn get_sites_for_binding(&self, binding_id: &str) -> Vec<Arc<SiteRuntime>> {
         let lookup = self.binding_to_sites_lookup.load();
-        lookup.get(binding_id).into_iter().flatten().map(|site| site.load_full()).collect()
+        lookup.get(binding_id).into_iter().flat_map(|index| index.sites()).map(|site| site.load_full()).collect()
+    }
+
+    fn rebuild_site_indexes(&self, affected: impl Fn(&SiteIndex) -> bool) {
+        let mut lookup = (**self.binding_to_sites_lookup.load()).clone();
+        for index in lookup.values_mut() {
+            if affected(index) {
+                *index = Arc::new(SiteIndex::new(index.sites().to_vec()));
+            }
+        }
+        self.binding_to_sites_lookup.store(Arc::new(lookup));
     }
 
     pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
@@ -219,6 +231,7 @@ impl SiteManager {
             site.rebuild_file_cache(gzip);
             slot.store(Arc::new(SiteRuntime::with_processors(site, Arc::clone(&previous.processors))));
         }
+        self.rebuild_site_indexes(|_| true);
         Ok(())
     }
 
@@ -246,7 +259,7 @@ impl SiteManager {
             let site_id = site.id.clone();
             let slot = Arc::new(ArcSwap::from_pointee(SiteRuntime::new(site)));
             self.sites.insert(site_id.clone(), Arc::clone(&slot));
-            lookup.insert(binding.id.clone(), vec![slot]);
+            lookup.insert(binding.id.clone(), Arc::new(SiteIndex::new(vec![slot])));
             self.binding_to_sites_lookup.store(Arc::new(lookup));
             if let Err(error) = bindings.add_binding(binding.clone()) {
                 let mut lookup = (**self.binding_to_sites_lookup.load()).clone();
@@ -257,8 +270,8 @@ impl SiteManager {
             }
         } else {
             bindings.remove_binding(&binding.id);
-            if let Some(slots) = lookup.remove(&binding.id) {
-                for slot in slots {
+            if let Some(index) = lookup.remove(&binding.id) {
+                for slot in index.sites() {
                     self.sites.remove(&slot.load().site.id);
                 }
             }
@@ -284,14 +297,21 @@ impl SiteManager {
         let telemetry_id = get_telemetry_binding().id;
         let admin_slots = lookup
             .get(&admin_id)
+            .map(|index| index.sites())
             .filter(|slots| slots.len() == 1)
             .ok_or_else(|| GruxiError::new(GruxiErrorKind::Internal("admin site missing from runtime"), admin_id))?;
-        for slot in admin_slots.iter().chain(lookup.get(&telemetry_id).into_iter().flatten()) {
+        for slot in admin_slots.iter().chain(lookup.get(&telemetry_id).into_iter().flat_map(|index| index.sites())) {
             let previous = slot.load_full();
             let mut site = previous.site.clone();
             admin.apply_site_tls(&mut site);
             slot.store(Arc::new(SiteRuntime::with_processors(site, Arc::clone(&previous.processors))));
         }
+        self.rebuild_site_indexes(|index| {
+            index.sites().iter().any(|slot| {
+                admin_slots.iter().any(|admin_slot| Arc::ptr_eq(admin_slot, slot))
+                    || lookup.get(&telemetry_id).is_some_and(|telemetry| telemetry.sites().iter().any(|entry| Arc::ptr_eq(entry, slot)))
+            })
+        });
         Ok(())
     }
 
@@ -362,14 +382,15 @@ impl SiteManager {
             statement.bind((2, site_id)).map_err(db_error)?;
             statement.next().map_err(db_error)?;
             let mut lookup = (**self.binding_to_sites_lookup.load()).clone();
+            let mut entries = lookup.get(binding_id).map_or_else(Vec::new, |index| index.sites().to_vec());
             if attach {
-                let entries = lookup.entry(binding_id.to_string()).or_default();
                 if !entries.iter().any(|entry| entry.load().site.id == site_id) {
                     entries.push(site);
                 }
-            } else if let Some(entries) = lookup.get_mut(binding_id) {
+            } else {
                 entries.retain(|entry| entry.load().site.id != site_id);
             }
+            lookup.insert(binding_id.to_string(), Arc::new(SiteIndex::new(entries)));
             self.binding_to_sites_lookup.store(Arc::new(lookup));
             self.notify_change();
             Ok(())
@@ -482,13 +503,18 @@ impl SiteManager {
 
     fn add_site_relationships(&mut self, relationships: Vec<BindingSiteRelationship>) {
         let mut lookup = (**self.binding_to_sites_lookup.load()).clone();
+        let mut grouped: HashMap<String, Vec<Arc<ArcSwap<SiteRuntime>>>> = HashMap::new();
         for rel in relationships {
             if let Some(site_runtime) = self.sites.get(&rel.site_id) {
-                // Found the binding's associated site,
-                lookup.entry(rel.binding_id.clone()).or_default().push(Arc::clone(site_runtime.value()));
+                grouped.entry(rel.binding_id).or_default().push(Arc::clone(site_runtime.value()));
             } else {
                 warn!("Binding with ID {} has no associated site with ID {} - skipping", rel.binding_id, rel.site_id);
             }
+        }
+        for (binding_id, added) in grouped {
+            let mut sites = lookup.get(&binding_id).map_or_else(Vec::new, |index| index.sites().to_vec());
+            sites.extend(added);
+            lookup.insert(binding_id, Arc::new(SiteIndex::new(sites)));
         }
         self.binding_to_sites_lookup.store(Arc::new(lookup));
     }
@@ -845,6 +871,8 @@ mod tests {
             assert_eq!(after.site.tls_cert_path, "cert.pem");
             assert_eq!(after.site.tls_key_path, "key.pem");
             assert!(Arc::ptr_eq(&after.processors, &before.processors));
+            assert_eq!(manager.get_site_for_request(binding_id, "admin.example.com").unwrap().site.id, after.site.id);
+            assert!(manager.get_site_for_request(binding_id, "unknown.example").is_err());
         }
         assert_eq!(before_admin.site.hostnames, vec!["*"]);
         admin.tls_automatic_enabled = false;
@@ -854,7 +882,65 @@ mod tests {
             let site = manager.get_sites_for_binding(binding_id).remove(0);
             assert_eq!(site.site.hostnames, vec!["admin.example.com", "*"]);
             assert!(!site.site.tls_automatic_enabled);
+            assert_eq!(manager.get_site_for_request(binding_id, "unknown.example").unwrap().site.id, site.site.id);
         }
+    }
+
+    #[test]
+    fn routing_index_tracks_site_updates_and_relationship_order() {
+        let connection = sqlite::open(":memory:").unwrap();
+        for sql in DatabaseSchema::new().init_sql {
+            connection.execute(sql).unwrap();
+        }
+        connection
+            .execute("INSERT INTO bindings (id, ip, port) VALUES ('first', '127.0.0.1', 1234), ('second', '127.0.0.1', 1235)")
+            .unwrap();
+        let manager = SiteManager::new();
+        let mut first = Site::new();
+        first.hostnames = vec!["shared.example".into(), "first.example".into()];
+        let mut second = Site::new();
+        second.hostnames = vec!["shared.example".into()];
+        let mut fallback = Site::new();
+        fallback.hostnames = vec!["*".into()];
+        let mut default = Site::new();
+        default.hostnames = vec!["default.example".into()];
+        default.is_default = true;
+        for site in [&first, &second, &fallback, &default] {
+            manager.change_site_in_connection(&connection, &manager.sites, site.clone(), true).unwrap();
+            manager.change_relationship_in_connection(&connection, &manager.sites, &site.id, "first", true).unwrap();
+        }
+        manager.change_relationship_in_connection(&connection, &manager.sites, &first.id, "second", true).unwrap();
+        let previous = manager.binding_to_sites_lookup.load_full();
+        assert_eq!(manager.get_site_for_request("first", "shared.example").unwrap().site.id, first.id);
+
+        first.is_enabled = false;
+        manager.change_site_in_connection(&connection, &manager.sites, first.clone(), false).unwrap();
+        assert_eq!(previous["first"].find("shared.example").unwrap().site.id, first.id);
+        assert_eq!(manager.get_site_for_request("first", "shared.example").unwrap().site.id, second.id);
+        assert_eq!(manager.get_site_for_request("first", "first.example").unwrap().site.id, fallback.id);
+        assert!(manager.get_site_for_request("second", "first.example").is_err());
+
+        first.is_enabled = true;
+        first.hostnames = vec!["renamed.example".into()];
+        manager.change_site_in_connection(&connection, &manager.sites, first.clone(), false).unwrap();
+        assert_eq!(manager.get_site_for_request("first", "shared.example").unwrap().site.id, second.id);
+        assert_eq!(manager.get_site_for_request("second", "renamed.example").unwrap().site.id, first.id);
+        manager.change_relationship_in_connection(&connection, &manager.sites, &second.id, "first", false).unwrap();
+        assert_eq!(manager.get_site_for_request("first", "shared.example").unwrap().site.id, fallback.id);
+        fallback.is_enabled = false;
+        manager.change_site_in_connection(&connection, &manager.sites, fallback, false).unwrap();
+        assert_eq!(manager.get_site_for_request("first", "shared.example").unwrap().site.id, default.id);
+        default.is_default = false;
+        manager.change_site_in_connection(&connection, &manager.sites, default, false).unwrap();
+        assert!(manager.get_site_for_request("first", "shared.example").is_err());
+        manager.change_relationship_in_connection(&connection, &manager.sites, &second.id, "first", true).unwrap();
+        assert_eq!(manager.get_site_for_request("first", "shared.example").unwrap().site.id, second.id);
+
+        manager.refresh_caches(&crate::config::gzip::Gzip::new()).unwrap();
+        assert!(Arc::ptr_eq(
+            &manager.get_site_for_request("second", "renamed.example").unwrap(),
+            &manager.get_site_by_id(&first.id).unwrap()
+        ));
     }
 
     #[test]
@@ -880,20 +966,25 @@ mod tests {
 
     #[test]
     fn site_reads_do_not_wait_for_update_lock() {
-        let manager = Arc::new(SiteManager::new());
+        let mut manager = SiteManager::new();
         let site = Site::new();
         let id = site.id.clone();
         manager.sites.insert(id.clone(), Arc::new(ArcSwap::from_pointee(SiteRuntime::new(site))));
+        manager.add_site_relationships(vec![BindingSiteRelationship {
+            binding_id: "binding".into(),
+            site_id: id.clone(),
+        }]);
+        let manager = Arc::new(manager);
         let guard = manager.update_lock.lock().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         let reader = Arc::clone(&manager);
         let handle = std::thread::spawn(move || {
-            sender.send((reader.get_site_by_id(&id).is_ok(), reader.get_sites().len())).unwrap();
+            sender.send((reader.get_site_by_id(&id).is_ok(), reader.get_sites().len(), reader.get_site_for_request("binding", "example.com").is_ok())).unwrap();
         });
         let result = receiver.recv_timeout(std::time::Duration::from_secs(2));
         drop(guard);
         handle.join().unwrap();
-        assert_eq!(result.unwrap(), (true, 1));
+        assert_eq!(result.unwrap(), (true, 1, true));
     }
 
     #[test]
@@ -957,7 +1048,7 @@ mod tests {
 
         for binding_id in ["first", "second"] {
             let lookup = manager.binding_to_sites_lookup.load();
-            let site = lookup[binding_id][0].load();
+            let site = lookup[binding_id].sites()[0].load();
             assert_eq!(site.site.id, site_id);
             assert!(!site.site.is_enabled);
         }
@@ -1054,7 +1145,9 @@ mod tests {
         for sql in DatabaseSchema::new().init_sql {
             connection.execute(sql).unwrap();
         }
+        connection.execute("INSERT INTO bindings (id, ip, port) VALUES ('binding-1', '127.0.0.1', 1234)").unwrap();
         insert_test_site(&connection);
+        connection.execute("INSERT INTO binding_sites (binding_id, site_id) VALUES ('binding-1', 'site-1')").unwrap();
         let manager = manager_from_connection(&connection);
 
         connection
@@ -1072,6 +1165,8 @@ mod tests {
         ));
         assert_eq!(sites.get("site-1").unwrap().load().site.hostnames, vec!["example.com"]);
         assert_eq!(load_sites_from_db(&connection).unwrap()[0].hostnames, vec!["example.com"]);
+        assert_eq!(manager.get_site_for_request("binding-1", "example.com").unwrap().site.id, "site-1");
+        assert!(manager.get_site_for_request("binding-1", "changed.example").is_err());
     }
 
     #[test]

@@ -1,44 +1,112 @@
 use arc_swap::ArcSwap;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::runtime::site_manager::SiteRuntime;
 
-/// Find a best match site for the requested hostname using direct comparison.
-/// Expects hostname to already be lowercase, as site hostnames are stored lowercase
-/// to avoid repeated lowercasing on each request.
-///
-/// Match priority: exact hostname > wildcard ("*") > is_default
-pub fn find_best_match_site(sites: &[Arc<ArcSwap<SiteRuntime>>], hostname: &str) -> Option<Arc<SiteRuntime>> {
-    let mut wildcard = None;
-    let mut default = None;
+/// Immutable routing snapshot; rebuild it whenever any site's runtime changes.
+pub struct SiteIndex {
+    sites: Vec<Arc<ArcSwap<SiteRuntime>>>,
+    // Keep routing decisions and their runtimes in the same immutable snapshot.
+    exact: HashMap<String, Arc<SiteRuntime>>,
+    wildcard: Option<Arc<SiteRuntime>>,
+    default: Option<Arc<SiteRuntime>>,
+}
 
-    for slot in sites {
-        let runtime = slot.load();
-        let site = &runtime.site;
-
-        if !site.is_enabled {
-            continue;
+impl SiteIndex {
+    pub fn new(sites: Vec<Arc<ArcSwap<SiteRuntime>>>) -> Self {
+        let mut exact = HashMap::new();
+        let mut wildcard = None;
+        let mut default = None;
+        for slot in &sites {
+            let runtime = slot.load_full();
+            if !runtime.site.is_enabled {
+                continue;
+            }
+            for hostname in &runtime.site.hostnames {
+                exact.entry(hostname.clone()).or_insert_with(|| Arc::clone(&runtime));
+                if hostname == "*" && wildcard.is_none() {
+                    wildcard = Some(Arc::clone(&runtime));
+                }
+            }
+            if runtime.site.is_default && default.is_none() {
+                default = Some(runtime);
+            }
         }
-        if site.hostnames.iter().any(|h| h == hostname) {
-            return Some(Arc::clone(&runtime));
-        }
-        if wildcard.is_none() && site.hostnames.iter().any(|h| h == "*") {
-            wildcard = Some(runtime);
-        } else if default.is_none() && site.is_default {
-            default = Some(runtime);
-        }
+        Self { sites, exact, wildcard, default }
     }
 
-    wildcard.or(default).map(|runtime| Arc::clone(&runtime))
+    pub(crate) fn sites(&self) -> &[Arc<ArcSwap<SiteRuntime>>] {
+        &self.sites
+    }
+
+    /// Find a site for an already-lowercased hostname.
+    pub fn find(&self, hostname: &str) -> Option<Arc<SiteRuntime>> {
+        self.exact.get(hostname).or(self.wildcard.as_ref()).or(self.default.as_ref()).cloned()
+    }
 }
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::site::Site;
 
+    fn find_best_match_site(sites: &[Arc<ArcSwap<SiteRuntime>>], hostname: &str) -> Option<Arc<SiteRuntime>> {
+        let mut wildcard = None;
+        let mut default = None;
+
+        for slot in sites {
+            let runtime = slot.load();
+            let site = &runtime.site;
+
+            if !site.is_enabled {
+                continue;
+            }
+            if site.hostnames.iter().any(|h| h == hostname) {
+                return Some(Arc::clone(&runtime));
+            }
+            if wildcard.is_none() && site.hostnames.iter().any(|h| h == "*") {
+                wildcard = Some(runtime);
+            } else if default.is_none() && site.is_default {
+                default = Some(runtime);
+            }
+        }
+
+        wildcard.or(default).map(|runtime| Arc::clone(&runtime))
+    }
+
     fn site_runtimes(sites: Vec<Site>) -> Vec<Arc<ArcSwap<SiteRuntime>>> {
         sites.into_iter().map(|site| Arc::new(ArcSwap::from_pointee(SiteRuntime::new(site)))).collect()
+    }
+
+    #[test]
+    fn indexed_matching_preserves_linear_match_precedence() {
+        let mut disabled = Site::new();
+        disabled.hostnames = vec!["shared.example".into(), "*".into()];
+        disabled.is_enabled = false;
+        let mut first = Site::new();
+        first.hostnames = vec!["shared.example".into(), "first.example".into()];
+        first.is_default = true;
+        let mut second = Site::new();
+        second.hostnames = vec!["shared.example".into(), "*".into()];
+        let mut third = Site::new();
+        third.hostnames = vec!["*".into()];
+        let sites = site_runtimes(vec![disabled, first, second, third]);
+        let index = SiteIndex::new(sites.clone());
+        for hostname in ["shared.example", "first.example", "missing.example", "*"] {
+            assert_eq!(
+                index.find(hostname).map(|site| site.site.id.clone()),
+                find_best_match_site(&sites, hostname).map(|site| site.site.id.clone())
+            );
+        }
+
+        let mut default = Site::new();
+        default.hostnames = vec!["default.example".into()];
+        default.is_default = true;
+        let default_sites = site_runtimes(vec![default]);
+        let index = SiteIndex::new(default_sites.clone());
+        assert_eq!(index.find("missing.example").unwrap().site.id, default_sites[0].load().site.id);
+        assert!(SiteIndex::new(Vec::new()).find("missing.example").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
