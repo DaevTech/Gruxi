@@ -29,6 +29,7 @@ const defaultRefreshRate = 5;
 const refreshRate = ref(defaultRefreshRate); // Default 5 seconds
 let statsInterval = null;
 let healthInterval = null;
+let basicDataInterval = null;
 const isRefreshing = ref(false);
 
 // Menu items
@@ -56,6 +57,7 @@ const stats = reactive({
 const basicData = reactive({
     gruxiVersion: '...',
     appPaths: null,
+    versionCheck: null,
 });
 
 // Handle logout
@@ -94,6 +96,7 @@ const updateBasicData = async () => {
             const data = await response.json();
             basicData.gruxiVersion = data.gruxi_version || '...';
             basicData.appPaths = data.app_paths || null;
+            basicData.versionCheck = data.version_check || null;
             props.user.username = data.username || props.user.username;
         } else if (response.status === 401) {
             emit('logout');
@@ -301,6 +304,7 @@ watch(refreshRate, (value) => {
 onMounted(() => {
     refreshRate.value = loadStoredRefreshRate();
     updateBasicData();
+    basicDataInterval = setInterval(updateBasicData, 5 * 60 * 1000);
     refreshStats();
     startStatsInterval();
     healthInterval = setInterval(checkHealth, 5 * 1000);
@@ -313,6 +317,9 @@ onUnmounted(() => {
     }
     if (healthInterval) {
         clearInterval(healthInterval);
+    }
+    if (basicDataInterval) {
+        clearInterval(basicDataInterval);
     }
 });
 </script>
@@ -351,7 +358,12 @@ onUnmounted(() => {
                 </ul>
             </nav>
 
-            <div class="gruxi-version">Gruxi version: {{ basicData.gruxiVersion }}</div>
+            <div :class="['gruxi-version', { 'has-update': basicData.versionCheck?.should_update }]">
+                Gruxi version: {{ basicData.gruxiVersion }}
+                <a v-if="basicData.versionCheck?.should_update" class="update-badge" href="https://github.com/DaevTech/Gruxi/releases/latest" target="_blank" rel="noopener noreferrer">
+                    {{ basicData.versionCheck.latest_version ? `v${basicData.versionCheck.latest_version} available` : 'Update available' }}
+                </a>
+            </div>
             <div class="sidebar-footer">
                 <!-- Operation Mode Selector -->
                 <OperationModeSelector :user="user" />
@@ -400,6 +412,14 @@ onUnmounted(() => {
 
             <!-- Content Area -->
             <main class="content-area">
+                <section v-if="basicData.versionCheck?.critical_message" class="version-notice critical-notice" role="alert">
+                    <h2>Critical notice</h2>
+                    <p>{{ basicData.versionCheck.critical_message }}</p>
+                </section>
+                <section v-if="basicData.versionCheck?.message" class="version-notice important-notice" aria-label="Important notice">
+                    <h2>Notice</h2>
+                    <p>{{ basicData.versionCheck.message }}</p>
+                </section>
                 <!-- Server Status -->
                 <div v-if="activeView === 'server-status'" class="view-content server-status-view">
                     <section class="server-kpis" aria-label="Global server metrics">
@@ -684,6 +704,53 @@ onUnmounted(() => {
     color: #94a3b8;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 0.75rem;
+}
+
+.update-badge {
+    display: inline-block;
+    margin-top: 0.4rem;
+    padding: 0.2rem 0.4rem;
+    border-radius: 4px;
+    background: #92400e;
+    color: #fff;
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-weight: 700;
+    text-decoration: none;
+}
+
+.update-badge:hover,
+.update-badge:focus-visible {
+    text-decoration: underline;
+}
+
+.version-notice {
+    margin-bottom: 1rem;
+    padding: 1rem;
+    border: 1px solid;
+    border-radius: 8px;
+    overflow-wrap: anywhere;
+}
+
+.version-notice h2 {
+    margin: 0 0 0.4rem;
+    font-size: 1rem;
+}
+
+.version-notice p {
+    margin: 0;
+    white-space: pre-wrap;
+}
+
+.critical-notice {
+    border-color: #b91c1c;
+    background: #fee2e2;
+    color: #7f1d1d;
+}
+
+.important-notice {
+    border-color: #d97706;
+    background: #fffbeb;
+    color: #78350f;
 }
 
 .sidebar-footer {
@@ -1258,7 +1325,7 @@ onUnmounted(() => {
         padding: 0.55rem 0.7rem;
     }
 
-    .gruxi-version,
+    .gruxi-version:not(.has-update),
     .sidebar-footer {
         display: none;
     }

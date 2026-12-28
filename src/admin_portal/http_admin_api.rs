@@ -5,6 +5,7 @@ use crate::core::admin_user::{
     LoginRequest, Session, authenticate_and_create_session, change_user_password, create_unauthenticated_admin_session, format_admin_timestamp, invalidate_session, verify_session_token,
 };
 use crate::core::monitoring::get_monitoring_state;
+use crate::core::maintenance_manager::get_maintenance_manager;
 use crate::core::operation_mode::{get_operation_mode_as_string, is_valid_operation_mode, set_new_operation_mode};
 use crate::error::gruxi_error::GruxiError;
 use crate::error::gruxi_error_enums::{AdminApiError, GruxiErrorKind};
@@ -372,6 +373,7 @@ pub async fn admin_get_basic_data_endpoint(gruxi_request: &mut GruxiRequest, _ad
 
     let response_json = serde_json::json!({
         "gruxi_version": env!("CARGO_PKG_VERSION"),
+        "version_check": get_maintenance_manager().version_checker.result().await,
         "app_paths": app_paths,
         "username": session.username
     });

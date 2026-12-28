@@ -1,16 +1,30 @@
 use std::sync::OnceLock;
 
-use crate::{runtime::site_manager::get_site_manager, trace};
+use crate::{core::triggers::get_trigger_handler, core::version_check::VersionChecker, error, runtime::site_manager::get_site_manager, trace};
 
-pub struct MaintenanceManager {}
+pub struct MaintenanceManager {
+    pub version_checker: VersionChecker,
+}
 
 impl MaintenanceManager {
     pub fn new() -> Self {
-        MaintenanceManager {}
+        MaintenanceManager {
+            version_checker: VersionChecker::default(),
+        }
     }
 
     pub async fn initiate_maintenance(&self) {
+        // Do internal maintenance tasks asynchronously
         tokio::spawn(Self::perform_maintenance());
+
+        // Start version check asynchronously
+        tokio::spawn(async {
+            let Some(shutdown) = get_trigger_handler().get_token("shutdown").await else {
+                error!("Failed to get shutdown trigger for version checks");
+                return;
+            };
+            get_maintenance_manager().version_checker.run(shutdown).await;
+        });
     }
 
     async fn perform_maintenance() {
